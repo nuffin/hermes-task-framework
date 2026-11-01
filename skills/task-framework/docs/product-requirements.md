@@ -18,7 +18,7 @@ Task Framework 是 Hermes 的核心技能之一，提供从任务创建、执行
 
 | 阶段 | 能力 | 入口 |
 |------|------|------|
-| 提议 | 收件箱接收任务 idea | `tasks/inbox/` |
+| 提议 | 任务创建说明 | 由外部入口在其自身边界处理 |
 | 创建 | 自动生成时间戳目录、README、TASK.md | `task_create` |
 | 执行 | 支持 4 种执行策略 | Inline / Script / Subagent / Cron |
 | 跟踪 | CHECKLIST 逐项推进，BREAK 暂停点 | TASK.md |

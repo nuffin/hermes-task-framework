@@ -145,7 +145,7 @@ entrypoints directly.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `HERMES_TASKS_ROOT` | `$HERMES_TASKS_ROOT` | Task container root (`tasks/2*/`, `tasks/inbox/`) |
+| `HERMES_TASKS_ROOT` | `$HERMES_TASKS_ROOT` | Task container root (recognised task directories, `inbox/`, `declined/`, and optional `archive/`) |
 | `HERMES_PROJECTS_ROOT` | `$HERMES_PROJECTS_ROOT` | Project repos root |
 
 **Usage rule:** All inline shell examples in this SKILL.md use
@@ -182,11 +182,11 @@ The canonical tasks root is defined by `$HERMES_TASKS_ROOT` or configuration (de
 
 🔴 **Semantic disambiguation (important):** When the user says "任务" or "task", first determine whether they mean (a) a task-framework managed task (in `tasks/YY.../` directories) or (b) a generic concept. Clues: specific name/timestamp, operating on a task directory → (a); abstract discussion → (b). For (a), always use task-framework tools (task_create, task_set_status, etc.) — never raw `mv`/`cp`/`rm` on task directories. For (b), handle as normal conversation.
 
-```\ntasks/\n├── README.md                  ← summary index (directory façade)\n├── TASKS.md                   ← aggregated checklist view (done/total per task)\n├── YYYYMMDD-HHMMSS.<task-name>-<hash6>/\n│   ├── README.md              ← goal, scope, key findings\n│   ├── TASK.md                ← checklist with status + checkboxes\n│   ├── CHANGELOG.md           ← per-task chronological decisions, state, and findings\n│   ├── MEMORY.md              ← compact §-delimited durable facts; REQUIRED\n│   ├── runtime/               ← resumable execution state — one dir per requirement/\n│   │   │                          bugfix/phase; subtasks may nest their own runtime/\n│   │   ├── runtime/INDEX.md   ← master index: done / todo / blocked (+why)\n│   │   └── runtime/<item>/    ← TODO.md (事项) + LOG.md (执行日志) + MEMORY.md (发现)\n│   ├── memories/              ← optional for long-running multi-subsystem tasks\n│   │   └── <sub-system>/\n│   │       ├── MEMORY.md      ← stable subsystem facts and constraints\n│   │       └── CHANGELOG.md   ← subsystem operations, decisions, and verification
+```\ntasks/\n├── README.md                  ← directory contract and file responsibilities\n├── TASKS.md                   ← generated global task summary (status/goal/counts)\n├── inbox/                     ← task-framework source files and complete task briefs\n├── declined/                  ← rejected task-framework input with evidence\n├── YYYYMMDD-HHMMSS.<task-name>-<hash6>/\n│   ├── README.md              ← goal, scope, key findings\n│   ├── TASK.md                ← sole authoritative checklist and status source\n│   ├── CHANGELOG.md           ← per-task chronological decisions, state, and findings\n│   ├── MEMORY.md              ← compact §-delimited durable facts; REQUIRED\n│   ├── runtime/               ← resumable execution state — one dir per requirement/\n│   │   │                          bugfix/phase; subtasks may nest their own runtime/\n│   │   ├── runtime/INDEX.md   ← master index: done / todo / blocked (+why)\n│   │   └── runtime/<item>/    ← TODO.md (事项) + LOG.md (执行日志) + MEMORY.md (发现)\n│   ├── memories/              ← optional for long-running multi-subsystem tasks\n│   │   └── <sub-system>/\n│   │       ├── MEMORY.md      ← stable subsystem facts and constraints\n│   │       └── CHANGELOG.md   ← subsystem operations, decisions, and verification
 │   ├── tmp/                   ← **task-local scratch** — the ONLY sanctioned place for temporary files created while working this task
-│   ├── input/                 ← **source files** — NEVER deleted by cleanup operations\n│   │                           (PDF, DOCX, images, REQUIREMENTS.md copied from inbox)\n│   ├── output/                ← **generated files** — CAN be safely deleted entirely\n│   │   ├── docs/              ← analysis documents, reports (for analysis tasks)\n│   │   ├── logs/              ← execution logs\n│   │   ├── tts-<hash6>/       ← pipeline phase dirs (for pipeline tasks)\n│   │   ├── RECORDING.md       ← pipeline generated specs\n│   │   ├── COMPOSITING.md\n│   │   └── ...\n│   ├── inbox/                 ← proposal inbox (one file/dir per idea)\n│   └── declined/              ← rejected proposals (with DECLINED.md)\n```
+│   ├── input/                 ← **source files** — NEVER deleted by cleanup operations\n│   │                           (PDF, DOCX, images, REQUIREMENTS.md declared by the task)\n│   ├── output/                ← **generated files** — CAN be safely deleted entirely\n│   │   ├── docs/              ← analysis documents, reports (for analysis tasks)\n│   │   ├── logs/              ← execution logs\n│   │   ├── tts-<hash6>/       ← pipeline phase dirs (for pipeline tasks)\n│   │   ├── RECORDING.md       ← pipeline generated specs\n│   │   ├── COMPOSITING.md\n│   │   └── ...\n├── archive/                   ← optional completed task directories\n```
 
-**`input/` 目录** — 存放从 inbox 复制来的源文件（PDF、DOCX、图片、REQUIREMENTS.md 等）。**核心规则：所有删除操作不得触及 `input/`。**
+**`input/` 目录** — 存放任务声明的源文件（可由 `tasks/inbox/` 中的文件或目录复制而来），包括 PDF、DOCX、图片、REQUIREMENTS.md 等。**核心规则：所有删除操作不得触及 `input/`。**
 
 **`output/` 目录** — 存放所有生成文件（分析文档、执行日志、pipeline 产物如 tts-*/RECORDING.md/COMPOSITING.md 等）。**核心规则：所有删除操作只针对 `output/`。**
 
@@ -677,16 +677,16 @@ or a material decision with no safe default.
 
 ### task_list
 
-List all active tasks, inbox proposals, and declined items:
+List all recognised tasks and task-framework input items:
 
 ```bash
 python3 scripts/manage_task.py list
-# Reads index.md (generated by reindex/update-index.py)
-
-# Inbox and declined (quick check):
-ls "$HERMES_TASKS_ROOT/inbox/"
-ls "$HERMES_TASKS_ROOT/declined/"
 ```
+
+`tasks/inbox/` is the task-framework input staging area for source files,
+directories, and complete task briefs. `tasks/declined/` retains rejected
+input with evidence. These are not task directories and are not expanded into
+`TASKS.md`.
 
 For the full generated index (README.md + TASKS.md), see [Root Index Files](#root-index-files).
 
@@ -704,11 +704,15 @@ Before creation, load `task-lifecycle-discipline` and use `task_api.py search` t
 # Create task with directory + hash + meta + templates + auto index update
 python3 scripts/manage_task.py create <name> [--desc "<goal text>"]
 
-# Create task AND move an inbox file/dir into input/
+# Create task and copy one task-framework inbox file or directory into input/
 python3 scripts/manage_task.py create <name> --from-inbox <inbox-file-or-dir>
 ```
 
-The script handles: directory creation (`<ts>.<name>-<hash6>/`), subdirs (`input/ output/docs output/logs scripts/`), `.hermes-task.json`, TASK.md (from `templates/TASK.md`), MEMORY.md, CHANGELOG.md, README.md, and index regeneration. Inbox source is moved via cp + verify + rm (never raw `mv`).
+The script handles directory creation, task metadata, templates, optional
+consumption of one item from `tasks/inbox/`, and index regeneration. An inbox
+item may be a file or directory, including a complete task brief. The item is
+copied and verified into the new task's `input/` before the source is removed;
+`REQUIREMENTS.md` remains user-owned and is never rewritten.
 
 ### Creation-to-execution continuity
 
@@ -855,45 +859,48 @@ Valid statuses:
 
 ### task_inbox
 
-List all inbox proposals. Inbox items are files or subdirectories under `tasks/inbox/`:
+`tasks/inbox/` is task-framework input staging. It accepts either a single
+source file or a directory. A directory may contain `REQUIREMENTS.md`, a
+complete task brief, and supporting files. The contents remain outside the
+active task set until explicitly accepted.
 
-```markdown
+```text
 tasks/inbox/
-├── 20260510-生物年龄检测与逆转干预技术（深圳）.pdf   ← raw source file
-├── feature-login/                                      ← directory with REQUIREMENTS.md
-│   └── REQUIREMENTS.md
-└── ...
+├── source.pdf
+├── task-brief/
+│   ├── REQUIREMENTS.md
+│   └── supporting-file.md
+└── complete-task-brief.md
 ```
 
-Inbox items can be:
-- **Raw files** (`.pdf`, `.docx`, `.xlsx`, `.md`, etc.) — treated as the task's input source material
-- **Directories** with `REQUIREMENTS.md` — the directory may also contain additional source files
-
-每个 inbox 子目录可以包含 `REQUIREMENTS.md`（可选），由人手工编写，描述任务的目标、输入、输出等。task-framework **不修改** REQUIREMENTS.md 的内容，只读取它作为任务创建的输入。
+Task-framework does not rewrite `REQUIREMENTS.md` or any other user-owned
+source file.
 
 ### task_inbox_accept <inbox_item> [--name <task-name>]
 
-将 inbox 条目转换为正式任务。脚本自动处理文件和目录两种场景：
+Accept one task-framework input item into a new task:
 
 ```bash
 python3 scripts/manage_task.py accept <inbox_item> [--name <task-name>]
 ```
 
-**文件场景**（`.pdf`、`.docx` 等）：脚本创建任务目录 → cp 文件到 `input/` → 校验大小 → rm inbox 原件 → 生成 TASK.md + CHANGELOG.md + README.md + .hermes-task.json → 更新索引。
+For a file, the script creates the task and copies the file into `input/`.
+For a directory, it copies the directory into `input/`. Each copy is verified
+before the original inbox item is removed. The generated task receives its
+own `TASK.md`, `CHANGELOG.md`, `README.md`, `MEMORY.md`, metadata, and indexes.
 
-**目录场景**（含 REQUIREMENTS.md 或其他文件的目录）：脚本创建任务目录 → cp 整个目录到 `input/` → 逐文件校验大小 → rm inbox 原目录 → 生成元数据 → 更新索引。
-
-如未指定 `--name`，从 inbox 条目名自动派生（去日期前缀、转 kebab-case）。
-
-创建后，agent 应读取 `input/` 中的 REQUIREMENTS.md / DESCRIPTION.md，据此完善 TASK.md 的 checklist。
+If `--name` is omitted, the task name is derived from the input item name.
 
 ### task_inbox_decline <inbox_item> [reason]
+
+Reject one task-framework input item while retaining evidence:
 
 ```bash
 python3 scripts/manage_task.py decline <inbox_item> [--reason "<text>"]
 ```
 
-Moves inbox item to `tasks/declined/<ts>.<name>/` with DECLINED.md. Files get a sibling DECLINED markdown; directories get DECLINED.md inside.
+The item is moved to `tasks/declined/` with a `DECLINED.md` record. This is
+an input decision, not a task status and not an active task directory.
 
 ### task_run <name> <command...>
 
@@ -936,8 +943,8 @@ Two auto-generated root index files live in `tasks/`:
 
 | File | Purpose | Content |
 |------|---------|---------|
-| `tasks/README.md` | Directory façade | Summary table: timestamp, name, status, description |
-| `tasks/TASKS.md` | Aggregated deep view | Per-task: status, goal, full checklist with done/total counts |
+| `tasks/README.md` | Directory contract | Task-framework-owned tree and file responsibilities |
+| `tasks/TASKS.md` | Generated summary | Per-task status, goal, and checklist counts only; details remain in `TASK.md` |
 
 Both become stale when tasks are created, updated, or change status — **always regenerate after any task operation**.
 
@@ -957,7 +964,7 @@ Updated:
   Found 9 active tasks
 ```
 
-The script reads all `tasks/2*/TASK.md` files, extracts status/goal/checklist/notes, and writes both files with consistent formatting.
+The script recognises only valid timestamp/name/hash task directories directly under the configured root (and direct children of an existing `archive/`). It reads each task's `TASK.md` for status, goal, and checklist count, then atomically writes only the task-framework-owned `README.md` and `TASKS.md`; `inbox/` and `declined/` are task-framework input areas and are not expanded into the summary.
 
 ### 🔴 Pitfall: forgot to update indexes
 
@@ -1041,14 +1048,14 @@ Core metadata is read-only through this adapter surface. Writes are namespaced u
 ### 命令
 
 ```bash
-# ── 任务创建与 inbox ──
-# 创建新任务（目录 + hash + 元数据 + 模板 + 索引更新）
+# ── 任务创建与 task-framework input ──
+# 创建新任务（目录 + hash + 元数据 + 模板）
 python3 scripts/manage_task.py create <name> [--desc "<goal>"] [--from-inbox <file-or-dir>]
 
-# 从 inbox 条目创建任务（自动派生名称，移动 inbox 文件/目录到 input/）
+# 从 task-framework inbox 条目创建任务
 python3 scripts/manage_task.py accept <inbox_item> [--name <task-name>]
 
-# 拒绝 inbox 条目，移到 declined/
+# 拒绝 task-framework inbox 条目并保留证据
 python3 scripts/manage_task.py decline <inbox_item> [--reason "<text>"]
 
 # ── 任务操作 ──
@@ -1456,11 +1463,11 @@ CHANGELOG.md 的创建和维护是 post-flight 后置链的固定组成部分。
 | 🔴 Log accumulation | Clean old logs with `rm tasks/*.<name>/logs/*.YYYYMMDD-*.log`. |
 | 🔴 Root index files stale | After creating/updating/deleting any task, run `python3 scripts/update-index.py  # from the skill directory` to regenerate both `tasks/README.md` and `tasks/TASKS.md`. Users rely on these indexes for overview. |
 | **🔴 Data Flow table not consulted** | In cross-skill composite tasks, a phase that produces a file (e.g. TTS → `audio_manifest.json`) must write it in the format expected by the consumer phase. The `## Data Flow` table's `格式说明` column tells you where to find that format spec. Don't guess the schema — load the referenced skill/reference file and read it. Corrected in discussion about how compositing finds audio manifest format. |
-| **`tasks/2*/` glob matches active tasks only** | Inbox/declined don't start with `2` — natural filtering. |
+| **Task directory recognition is explicit** | Only valid timestamp/name/hash task directories are indexed; `inbox/` and `declined/` remain task-framework input areas and are not expanded into the task summary. |
 | **`## Status` empty line matters** | `grep -A2` not `-A1` to skip blank line after header. |
 | LLM reasoning where a script would do | If you've repeated the same manual sequence twice, write a script. The LLM should handle judgment, not memorized mechanical steps. |
 | **🔴 Don't stop & ask between checklist items unless there's a BREAK** | Execution Logic says: `[ ] BREAK:` → pause; `[ ]` → execute immediately. After completing one item, scan for the next unchecked `[ ]`. If there's no BREAK between them, execute it right away — do NOT ask 'do you want to continue?'. Parallel dependencies (e.g. 'and Phase 1 同步进行') don't imply you should wait for instructions — check if the dependency is already resolved and act. |
 | **🔴 Never modify REQUIREMENTS.md** | REQUIREMENTS.md is user-owned. If changes are needed, tell the user what to change and let them do it themselves. Do NOT edit it directly — the user won't know what changed. Corrected twice in one session. |
 | **🔴 Input source files go in input/, output/ is for generated files** | `task_reset --hard` does `rm -rf output/`. Any source file (PDF, DOCX, images, REQUIREMENTS.md) placed in `output/` will be lost. Always put source material in `input/`. |
-| **🔴 Inbox source files must be copied to task** | When creating a task from an inbox file (PDF/DOCX/etc.), copy the file into the task's `input/` directory. A Data Flow reference to `tasks/inbox/...` is fragile — the inbox item could be moved or deleted independently of the task. The task must be self-contained. |
+| **🔴 Declared source files must be copied to task** | When a task uses a source file (PDF/DOCX/etc.), copy it into the task's `input/` directory. Do not reference an unrelated sibling path; the task must be self-contained. |
 | **🔴 Design discussion ≠ execution signal** | When the user makes observations, suggestions, or asks how a system/skill/process should work (e.g. "在从 REQUIREMENTS.md 生成 RECORDING.md 的时候，xxx 应该 yyy"), they are in **design/discussion mode**. Do NOT start executing pipeline steps or making code changes based on a design opinion. Wait for explicit go-ahead. This pattern has caused confusion in practice. |

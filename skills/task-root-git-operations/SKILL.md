@@ -87,7 +87,7 @@ Before any mutation:
    YYYYMMDD-HHMMSS.<name>-<hash6>/
    ```
 
-   Keep root `README.md`, root `TASKS.md`, `inbox/`, `declined/`, and any other
+   Keep root `README.md`, root `TASKS.md`, and any other
    root-level path as independent groups. Never attach a root index to an
    arbitrary task commit merely to make a commit succeed.
 5. Read the target task's `TASK.md`, `MEMORY.md`, and recent `CHANGELOG.md`

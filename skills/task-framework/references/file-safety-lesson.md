@@ -2,7 +2,10 @@
 
 ## What happened
 
-A 50MB PPT file (`灵泽——心脑血管主动健康示范（5.18）.pptx`) was lost during `task_inbox_accept`. The `mv` command appeared to succeed (no error output, `ls -la` immediately after showed the file at the destination), but the file was later found to be gone — neither at source nor destination.
+A 50MB PPT file was lost during a legacy source-transfer command. The command
+appeared to succeed, but the source and destination were later empty. The
+lesson applies to any external source boundary: copy, verify size and content,
+then remove only the verified source.
 
 ## Root cause
 

@@ -3,15 +3,15 @@
 update-index.py — Update tasks/ root index files.
 
 Regenerates both:
-  1. tasks/README.md  — summary table (directory façade)
-  2. tasks/TASKS.md   — aggregated checklist view (deep overview)
+  1. tasks/README.md  — task-framework directory contract
+  2. tasks/TASKS.md   — status/goal/checklist-count summary
 
 Usage:
   python3 scripts/update-index.py                     # default: configured root or ~/studio/hermes/tasks
   python3 scripts/update-index.py --tasks-dir /path   # custom path
 """
 
-import os, sys, re, glob
+import os, sys, re
 
 
 # ── config resolution (shared with manage_task.py) ──
@@ -67,19 +67,41 @@ def _resolve_tasks_root() -> str:
 
 TASKS_ROOT = _resolve_tasks_root()
 
+TASK_DIR_PATTERN = re.compile(r"^\d{8}-\d{6}\.[^/]+-[a-z0-9]{6}$")
+
+
+def _allowed_task_dirs(tasks_root):
+    """Yield only marked, direct task directories and direct archive children."""
+    if os.path.islink(tasks_root) or not os.path.isdir(tasks_root):
+        raise ValueError(f"task root must be a real directory: {tasks_root}")
+    root = os.path.realpath(tasks_root)
+    locations = [root]
+    archive = os.path.join(root, "archive")
+    if os.path.isdir(archive) and not os.path.islink(archive):
+        locations.append(archive)
+    for location in locations:
+        for entry in sorted(os.scandir(location), key=lambda item: item.name):
+            if (entry.is_symlink() or not entry.is_dir(follow_symlinks=False)
+                    or not TASK_DIR_PATTERN.fullmatch(entry.name)):
+                continue
+            task_md = os.path.join(entry.path, "TASK.md")
+            if os.path.islink(task_md) or not os.path.isfile(task_md):
+                continue
+            yield entry.path, os.path.relpath(entry.path, root)
+
+
 def gather_tasks(tasks_root):
-    """Return sorted list of (dirname, ts, name, title, status, desc, checklist, notes, related_tasks, related_tickets, cluster_info)."""
-    task_dirs = sorted(glob.glob(os.path.join(tasks_root, "2*/")))
+    """Return summaries for explicitly recognised task directories only."""
     results = []
-    for d in task_dirs:
+    for d, relative_name in _allowed_task_dirs(tasks_root):
         if os.path.islink(d.rstrip('/')):
             raise ValueError(f'symlinked task directory refused: {d}')
         for input_name in ('TASK.md', '.hermes-task.json'):
             candidate = os.path.join(d, input_name)
             if os.path.islink(candidate):
                 raise ValueError(f'symlinked index input refused: {candidate}')
-        dirname = os.path.basename(d.rstrip('/'))
-        parts = dirname.split('.', 1)
+        dirname = relative_name
+        parts = os.path.basename(relative_name).split('.', 1)
         ts = parts[0]
         name = parts[1] if len(parts) > 1 else dirname
 
@@ -212,170 +234,66 @@ def gather_tasks(tasks_root):
     return results
 
 def gen_readme(tasks):
-    """Generate README.md — summary table with ticket links."""
+    """Generate README.md as the task-framework directory contract."""
+    return "\n".join([
+        "# Task Framework Directory",
+        "",
+        "This root is owned by task-framework.",
+        "",
+        "```text",
+        "README.md       directory and file responsibilities (this file)",
+        "TASKS.md        generated task summary",
+        "inbox/          task-framework input files and complete task briefs",
+        "declined/       task-framework rejected input retained with evidence",
+        "<timestamp>.../ recognised task directories",
+        "archive/        optional completed task directories",
+        "```",
+        "",
+        "`inbox/` accepts a source file or directory, including a complete task "
+        "brief. It is task-framework input staging and is excluded from "
+        "the generated task summary.",
+        "",
+        "Each recognised task directory contains TASK.md, the canonical "
+        "checklist and status source. Other root entries are ignored and "
+        "are never read, created, moved, or deleted by this indexer.",
+        "",
+    ])
+
+def gen_tasks_md(tasks, tasks_root=None):
+    """Generate a summary; TASK.md remains the only detailed source."""
+    tasks_root = tasks_root or TASKS_ROOT
     lines = ["# Tasks", "",
-             "Project tasks managed under `tasks/`. Each task is a self-contained unit of work.",
-             "",
-             "| Timestamp | Name | Status | Ticket | Description |",
-             "|---|---|---|---|---|"]
-    for dirname, ts, name, title, status, desc, _, _, _, related_tickets, cluster_info in tasks:
-        s = status.replace('\n', ' ').strip()
-        d = desc.replace('\n', ' ').strip()[:60]
-        if not d:
-            d = title[:60]
-        ticket_tag = ""
-        if related_tickets:
-            ids = ", ".join(f"#{t['ticket_id']}" for t in related_tickets)
-            ticket_tag = f"{ids}"
-        cl_tag = ""
-        if cluster_info.get("affinity") and cluster_info["affinity"] != "any":
-            cl_tag = f"[{cluster_info['affinity']}]"
-            if cluster_info.get("claimed_by"):
-                cl_tag += f" →{cluster_info['claimed_by']}"
-        lines.append(f"| {ts} | {name} | {s} {cl_tag} | {ticket_tag} | {d} |")
-
-    # Inbox
-    inbox_dir = os.path.join(TASKS_ROOT, "inbox")
-    inbox_items = []
-    if os.path.isdir(inbox_dir):
-        inbox_items = sorted(os.listdir(inbox_dir))
-    if inbox_items:
-        lines.extend(["", "### Inbox"] + [f"- {item}" for item in inbox_items])
-
+             "Generated summary. TASK.md is the only checklist and notes source.",
+             "", "| Task directory | Status | Goal | Checklist |", "|---|---|---|---:|"]
+    for dirname, ts, name, title, status, desc, checklist, notes, related_tasks, related_tickets, cluster_info in tasks:
+        done = sum(1 for item in checklist if re.match(r"- \[[xX]\]", item))
+        goal = (desc or title).replace('\n', ' ').strip()[:120]
+        lines.append(f"| `{dirname}/` | {status.replace(chr(10), ' ').strip()} | {goal} | {done}/{len(checklist)} |")
+        child_root = os.path.join(tasks_root, dirname, "subtasks")
+        if os.path.isdir(child_root) and not os.path.islink(child_root):
+            children = [entry.name for entry in os.scandir(child_root)
+                        if (entry.is_dir(follow_symlinks=False) and not entry.is_symlink()
+                            and TASK_DIR_PATTERN.fullmatch(entry.name)
+                            and os.path.isfile(os.path.join(entry.path, "TASK.md")))]
+            if children:
+                lines.append(f"| Subtasks: {', '.join(sorted(children))} | | | |")
     lines.append("")
     return '\n'.join(lines)
-
-def gen_tasks_md(tasks):
-    """Generate TASKS.md — aggregated checklist view with relationship display."""
-    lines = ["# Tasks 聚合索引", "",
-             "所有任务的状态、Checklist 和关联关系汇总。由 `scripts/update-index.py` 自动生成，无需手动编辑。",
-             "", "---", ""]
-    for dirname, ts, name, title, status, desc, checklist, notes, related_tasks, related_tickets, cluster_info in tasks:
-        lines.append(f"## [{name}]({dirname}/)")
-        lines.append("")
-        lines.append(f"**状态:** {status.replace(chr(10), ' ').strip()}")
-        if cluster_info.get("affinity"):
-            cl_line = f"**Cluster:** affinity={cluster_info['affinity']}"
-            if cluster_info.get("claimed_by"):
-                cl_line += f", claimed_by={cluster_info['claimed_by']}"
-            lines.append(cl_line)
-            lines.append("")
-        if desc:
-            lines.append("")
-            lines.append(f"**目标:** {desc}")
-        lines.append("")
-        lines.append(f"**目录:** `{dirname}/`")
-
-        # TODO intake is shown separately from the executable checklist.
-        task_path = os.path.join(TASKS_ROOT, dirname, "TASK.md")
-        try:
-            from todo_lifecycle import parse_todos, validate_todos
-            todo_text = open(task_path, encoding="utf-8").read()
-            todo_items = parse_todos(todo_text)
-            todo_errors = validate_todos(todo_text)
-        except (OSError, ImportError):
-            todo_items, todo_errors = [], []
-        if todo_items or todo_errors:
-            unresolved = sum(item["status"] == "open" for item in todo_items) + len(todo_errors)
-            lines.append("")
-            lines.append(f"### TODO ({unresolved}/{len(todo_items) + len(todo_errors)} unresolved)")
-            for item in todo_items:
-                lines.append(f"- `{item['id']}` [{item['status']}; {item['scope']}] {item['requirement']} → {item['route'] or 'needs routing'}")
-            for error in todo_errors:
-                lines.append(f"- ⚠ invalid TODO: {error}")
-
-        # Related tasks display
-        if related_tasks:
-            lines.append("")
-            lines.append("**关联任务:**")
-            lines.append("")
-            lines.append("| 关系 | 任务 | 说明 |")
-            lines.append("|------|------|------|")
-            for rt in related_tasks:
-                t = rt['type']
-                p = rt['task_path']
-                d = rt['description']
-                lines.append(f"| {t} | `{p}` | {d} |")
-
-        # Related tickets display
-        if related_tickets:
-            lines.append("")
-            lines.append("**关联 Ticket:**")
-            for rti in related_tickets:
-                tid = rti['ticket_id']
-                td = rti['description']
-                lines.append(f"- #{tid} — {td}")
-
-        # Nested subtasks are shown under their root parent, never as root rows.
-        child_root = os.path.join(TASKS_ROOT, dirname, "subtasks")
-        # Legacy children may not have a timestamp prefix.  Only enumerate
-        # real, marked direct children; never follow symlinks outside parent.
-        child_dirs = []
-        if os.path.isdir(child_root) and not os.path.islink(child_root):
-            expected = os.path.realpath(child_root)
-            for entry in os.scandir(child_root):
-                if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
-                    continue
-                real = os.path.realpath(entry.path)
-                try:
-                    contained = os.path.commonpath([expected, real]) == expected
-                except ValueError:
-                    contained = False
-                if (contained and real != expected and os.path.dirname(real) == expected
-                        and (os.path.isfile(os.path.join(entry.path, "TASK.md"))
-                             or os.path.isfile(os.path.join(entry.path, ".hermes-task.json")))):
-                    child_dirs.append(entry.path)
-        child_dirs.sort()
-        if child_dirs:
-            lines.append("")
-            lines.append("### Subtasks")
-            for child in child_dirs:
-                child_name = os.path.basename(child)
-                child_status = "—"
-                child_md = os.path.join(child, "TASK.md")
-                if os.path.islink(child_md):
-                    raise ValueError(f'symlinked child index input refused: {child_md}')
-                if os.path.exists(child_md):
-                    cm = re.search(r'^## (?:Status|状态)\s*\n\s*(.+?)\s*$', open(child_md, encoding='utf-8').read(), re.MULTILINE)
-                    if cm:
-                        child_status = cm.group(1).strip()
-                lines.append(f"- [{child_name}]({dirname}/subtasks/{child_name}/) — {child_status}")
-
-        if checklist:
-            done = sum(1 for c in checklist if c.startswith('- [x]'))
-            total = len(checklist)
-            lines.append("")
-            lines.append(f"### Checklist ({done}/{total} done)")
-            for item in checklist:
-                lines.append(f"- {item}")
-
-        if notes:
-            lines.append("")
-            lines.append("### Notes")
-            for n in notes[:5]:
-                lines.append(f"- {n}")
-
-        lines.extend(["", "---", ""])
-    return '\n'.join(lines)
-
-def get_inbox(tasks_root):
-    inbox_dir = os.path.join(tasks_root, "inbox")
-    items = []
-    if os.path.isdir(inbox_dir):
-        items = [f for f in os.listdir(inbox_dir)
-                 if os.path.isfile(os.path.join(inbox_dir, f)) or os.path.isdir(os.path.join(inbox_dir, f))]
-    return sorted(items)
 
 def _write_index_atomically(tasks_root, name, content):
     """Replace a regular root index without following symlinks or hardlinks."""
     import tempfile
     import stat
     root = os.path.realpath(tasks_root)
+    if os.path.islink(tasks_root) or not os.path.isdir(root):
+        raise ValueError(f"task root must be a real directory: {tasks_root}")
+    if name not in {"README.md", "TASKS.md"}:
+        raise ValueError(f"refusing to write non-owned index: {name}")
     path = os.path.join(root, name)
     if os.path.lexists(path):
         mode = os.lstat(path).st_mode
-        if not stat.S_ISREG(mode):
-            raise ValueError(f'index target must be a regular file: {path}')
+        if not stat.S_ISREG(mode) or os.lstat(path).st_nlink != 1:
+            raise ValueError(f'index target must be a regular unlinked file: {path}')
     descriptor, temporary = tempfile.mkstemp(prefix='.task-index-', dir=root)
     try:
         with os.fdopen(descriptor, 'w', encoding='utf-8') as output:
@@ -399,7 +317,7 @@ def write_readme(tasks_root):
 
 def write_tasks_md(tasks_root):
     tasks = gather_tasks(tasks_root)
-    content = gen_tasks_md(tasks)
+    content = gen_tasks_md(tasks, tasks_root)
     path = _write_index_atomically(tasks_root, 'TASKS.md', content)
     return path, len(content)
 

@@ -2,15 +2,12 @@
 
 ## 2026-08-06 (v1.1.0)
 
-### feat: manage_task.py — 6 new lifecycle commands
-- `create` — directory + hash + meta + templates + optional inbox move
-- `accept` — create task from inbox file/dir (auto-derives name)
-- `decline` — move inbox item to declined/ with DECLINED.md
-- `status` — update ## Status line + auto index update
+### feat: manage_task.py — task lifecycle commands
+- `create` — directory + hash + metadata + templates
+- `status` — update `## Status` and regenerate the indexes
 - `view` — print README.md + TASK.md (hash/dir/name resolution)
-- `reset` — clear output/ + reset checkboxes + set status active (--no-hard for soft reset)
-- All commands use cp+verify+rm for file moves (never raw mv)
-- All commands auto-run update-index.py after changes
+- `reset` — clear output/ + reset checkboxes + set status active (`--no-hard` for soft reset)
+- All commands regenerate task-framework-owned root indexes
 
 ### fix: code quality (A1-A4, B1/B4/B6, C2/C3/C6)
 - A1: replace 4 stale ~/.hermes/skills/ hardcoded paths with relative scripts/ paths
@@ -19,7 +16,7 @@
 - A4: task-runner.sh log path logs/ → output/logs/ (matches task_reset cleanup scope)
 - B1: hash6() uses secrets.token_hex(3) instead of md5(random) across all 3 scripts
 - B4: _safe_move_file/_safe_move_dir rollback on failure (clean dst, preserve src)
-- B6: cmd_decline uses os.path.basename() to prevent path injection
+- B6: path handling rejects traversal and preserves task-root boundaries
 - C2: remove stale "Skill 文件结构一览" section (listed 3 scripts, actually 5)
 - C3: add .gitignore, remove tracked __pycache__/*.pyc
 - C6: unify env var resolution — all 3 scripts share _resolve_tasks_root() (HERMES_TASKS_ROOT | HERMES_TASKS_DIR → profile config → global config → fallback)
@@ -43,7 +40,7 @@
 - feat: timeline chart preview — Phase 3 generate_timeline_chart() shows text bar chart before compositing (c1c0b24)
 - refactor: phase dir naming — name-hash6/ instead of phase_NN_name-hash6/ (f3adf22)
 - refactor: hash naming — random 6-char hash instead of sequential naming (f4adfb5)
-- feat: inbox REQUIREMENTS.md — human-only input file, task-framework never modifies (723c68b)
+- feat: user-owned REQUIREMENTS.md handling — task-framework never modifies it (723c68b)
 - refactor: skill architecture — generic utils/ in scripts/, skill-local .venv, script generation pattern (26e1383)
 - feat: TASK.md validation — pre-execution format check, no auto-fix, ask first (2d24006)
 - feat: personal/standards symlink support (3ed3c85)
@@ -70,6 +67,6 @@
 - Operation catalog: info-search, code-write, paper-reproduce, document-write, code-review, data-analysis
 - Composite patterns: software-dev, research, code-review-session
 - Task directory structure: tasks/<ts>.<name>-<hash6>/ with TASK.md, README.md, logs/, docs/, scripts/
-- Task lifecycle: task_create, task_view, task_list, task_setstatus, task_inbox, task_inbox_accept, task_inbox_decline, task_run, task_submit, task_reset
+- Task lifecycle: task_create, task_view, task_list, task_setstatus, task_run, task_submit, task_reset
 - Execution strategies: Inline / Script / Subagent / Cron
 - Merge from project-tasks skill

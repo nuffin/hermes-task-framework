@@ -3,7 +3,7 @@
 ## 创建
 
 1. 创建 `tasks/<ts>.<name>-<hash6>/` 目录，含 `input/` `output/` `cache/` `scripts/`
-2. 从 inbox 复制源文件（PDF、DOCX、图片等）到 `input/`
+2. 从 external source 复制源文件（PDF、DOCX、图片等）到 `input/`
 3. 写入 `TASK.md`，Data Flow 中将源文件路径写为 `input/<filename>`
 4. 写入 `.hermes-task.json`
 

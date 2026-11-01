@@ -46,7 +46,7 @@ Place cloned repos in a top-level `repos/` directory inside the task:
 
 ```
 tasks/<ts>.<name>-<hash6>/
-├── input/                 ← inbox source files (PDFs, REQUIREMENTS.md)
+├── input/                 ← declared source files (PDFs, REQUIREMENTS.md)
 ├── output/                ← generated files (reports, docs, logs)
 │   ├── docs/
 │   └── logs/
@@ -64,9 +64,9 @@ tasks/<ts>.<name>-<hash6>/
 
 | Directory | Nature | `task_reset --hard` | Example content |
 |-----------|--------|---------------------|-----------------|
-| `input/` | Source materials (copied from inbox) | ❌ Never deleted | PDFs, REQUIREMENTS.md, images |
+| `input/` | Source materials (copied from external source) | ❌ Never deleted | PDFs, REQUIREMENTS.md, images |
 | `output/` | Generated artifacts | ✅ **Deleted** | Reports, logs, compiled files |
-| `repos/` | External git clones (not inbox, not generated) | ❌ Never deleted | Cloned `.git/` trees |
+| `repos/` | External git clones (not external source, not generated) | ❌ Never deleted | Cloned `.git/` trees |
 
 **Key rule:** `repos/` is treated like `input/` — never deleted by cleanup operations. When `scripts/clean.sh` exists in the task, it explicitly declares `repos/` as PRESERVED. When no clean.sh exists, `task_reset --hard` still only touches `output/`, so repos/ survives regardless — but adding an explicit clean.sh makes the intent auditable.
 
@@ -119,7 +119,7 @@ In the checklist:
 ## Pitfalls
 
 - **Don't put cloned repos in `output/`** — they'd be wiped by `task_reset --hard`, losing `.git/` history and requiring a full reclone.
-- **Don't put them in `input/`** — `input/` is for inbox-sourced files (PDFs, REQUIREMENTS.md). Cloned repos are a different category.
+- **Don't put them in `input/`** — `input/` is for declared source files (PDFs, REQUIREMENTS.md). Cloned repos are a different category.
 - **Beware submodules** — use `git clone --recursive` if the repo uses submodules; expect larger clones.
 - **Disk space** — for massive repos (OSSU CS at GBs, dotnet docs), consider `--depth 1` shallow clone unless full history is needed.
 - **Path length on Windows/WSL** — very deep paths in cloned repos may cause issues under WSL. Keep task names short enough.
