@@ -202,6 +202,52 @@ A stash conflict in a task `CHANGELOG.md` normally means later entries exist.
 Preserve a historically meaningful missing entry by appending it chronologically;
 do not replace later entries with the stash version.
 
+## Execution Focus: Git is not task-framework lifecycle
+
+Git `reset --hard`, `clean`, stash, checkout/restore, rebase, merge, and
+cherry-pick are Git worktree, branch, recovery, or transport operations only.
+They are not task-framework `reset`, task cleanup, projection/index mutation,
+state mutation, or canonical event/receipt/readback. Do not use them to bypass
+task-root scope, an authorized target, task-artifact preservation, or a
+canonical lifecycle write.
+
+Before any Git mutation, resolve the authorized task root and target, read the
+relevant task context, and preserve `TASK.md`, `MEMORY.md`, `CHANGELOG.md`,
+`runtime/`, `runtime/INDEX.md`, evidence, and dirty WIP. Never destroy or hide
+unsaved task artifacts merely to make the worktree clean. If lifecycle state
+must change, use the guarded task-framework surface and its event, receipt, and
+readback contract ([canonical runtime contract](../task-framework/references/canonical-runtime-contract.md)
+and [lifecycle state machine](../task-framework/references/lifecycle-and-state-machine.md));
+Git status, commits, branches, rebases, merges, cherry-picks, remote refs, and
+push authorization are Git observations or permissions only: none establishes
+task completion, acceptance, or release. Release additionally requires the
+task-framework acceptance/evidence/readback contract and an independent,
+explicitly authorized release flow; a push or remote ref read-back is not a
+release. A partial or failed canonical write remains a recovery condition;
+preserve its evidence and handle recovery separately rather than masking it
+with Git cleanup. Push or deploy requires explicit authorization for the named
+remote, branch, or deployment target.
+
+## Git recovery and Execution Focus
+
+Apply the canonical [Execution Focus and Convergence](../task-framework/references/lifecycle-and-state-machine.md#execution-focus-and-convergence)
+reference to every Git recovery attempt. Keep one bounded objective, one
+explicit acceptance boundary, and one evidence artifact. Before attempting
+recovery, state a finite budget for iterations, elapsed time, and review
+rounds. Never retry indefinitely and never expand scope, redesign the
+workflow, or redefine the task-framework contract because Git recovery is
+unpleasant.
+
+When a conflict or other failure reaches any budget, or cannot be resolved
+semantically within that budget, end the attempt as blocked or hand off with
+scope, completed work, remaining blockers, evidence, and next command. A
+handoff is not permission to repeat the same attempt without a new decision.
+“Fetch/rebase before retry” is not an automatic retry loop: it is a separate,
+user-authorized follow-up operation that must re-read the target and establish
+a new bounded budget before it runs. Preserve conflict evidence and active
+worktree state while blocked; do not use Git cleanup to manufacture
+acceptance or completion.
+
 ## Completion evidence
 
 For every task group report:
@@ -217,7 +263,7 @@ For every task group report:
 
 | Failure | Required response |
 |---|---|
-| `git push` rejected because remote advanced | Fetch/rebase before retrying; use an isolated worktree if the shared root is not clean. |
+| `git push` rejected because remote advanced | Treat fetch/rebase before retry as a separate, user-authorized follow-up with a new bounded budget; use an isolated worktree if the shared root is not clean. |
 | A normal `git commit` includes another task's staged paths | Do not push. Rebuild the commit with exact path scoping before publication. |
 | `git diff --check` flags archived raw logs | Preserve evidence bytes; document the exception instead of rewriting history. |
 | A stash contains multiple tasks | Audit in an isolated worktree and recover only useful task-owned fragments. |

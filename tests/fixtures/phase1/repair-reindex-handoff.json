@@ -1,0 +1,1 @@
+{"repair_modes":["--check","--fill-plan","--dry-run","--apply"],"reindex_modes":["Q","W"],"q_writes":false,"w_requires_apply":true,"handoff":{"reason":"BUDGET_EXHAUSTED","bounded":true,"remaining_tokens":0},"budget":{"tokens":1000,"deadline":"2026-01-01T01:00:00Z"}}

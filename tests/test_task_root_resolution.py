@@ -1,13 +1,12 @@
 import importlib.util
 import ntpath
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
-
+from pathlib import Path
 
 SCRIPT = (
     Path(__file__).resolve().parents[1]
@@ -33,8 +32,20 @@ class TaskRootResolutionTests(unittest.TestCase):
             "HERMES_TASKS_ROOT": os.environ.get("HERMES_TASKS_ROOT"),
             "HERMES_TASKS_DIR": os.environ.get("HERMES_TASKS_DIR"),
             "HERMES_HOME": os.environ.get("HERMES_HOME"),
+            "HERMES_SESSION_ID": os.environ.get("HERMES_SESSION_ID"),
+            "HERMES_DISPATCH_ID": os.environ.get("HERMES_DISPATCH_ID"),
+            "HERMES_INFERENCE_MODEL": os.environ.get("HERMES_INFERENCE_MODEL"),
+            "HERMES_INFERENCE_PROVIDER": os.environ.get("HERMES_INFERENCE_PROVIDER"),
+            "HERMES_MODEL_RESOLVER": os.environ.get("HERMES_MODEL_RESOLVER"),
         }
         os.environ["HERMES_HOME"] = "/tmp/hermes-task-framework-test-profile"
+        os.environ.update({
+            "HERMES_SESSION_ID": "test-session",
+            "HERMES_DISPATCH_ID": "test-dispatch",
+            "HERMES_INFERENCE_MODEL": "test/model",
+            "HERMES_INFERENCE_PROVIDER": "test-provider",
+            "HERMES_MODEL_RESOLVER": "test-resolver",
+        })
 
     def tearDown(self):
         for key, value in self.original.items():
@@ -90,26 +101,26 @@ class TaskRootResolutionTests(unittest.TestCase):
             env["HERMES_TASKS_ROOT"] = temp_dir
             first = subprocess.run(
                 [sys.executable, str(SCRIPT), "create", "duplicate-test"],
-                env=env, capture_output=True, text=True,
+                check=False, env=env, capture_output=True, text=True,
             )
             self.assertEqual(first.returncode, 0)
             rejected = subprocess.run(
                 [sys.executable, str(SCRIPT), "create", "duplicate-test"],
-                env=env, capture_output=True, text=True,
+                check=False, env=env, capture_output=True, text=True,
             )
-            self.assertEqual(rejected.returncode, 1)
+            self.assertEqual(rejected.returncode, 70)
             self.assertIn("already exists", rejected.stdout)
             allowed = subprocess.run(
                 [sys.executable, str(SCRIPT), "create", "duplicate-test", "--allow-duplicate"],
-                env=env, capture_output=True, text=True,
+                check=False, env=env, capture_output=True, text=True,
             )
             self.assertEqual(allowed.returncode, 0)
             self.assertEqual(len(list(Path(temp_dir).glob("*.duplicate-test-*"))), 2)
 
-    def test_import_accepts_zip_archive(self):
+    def test_import_is_structured_legacy_refusal(self):
         module = load_manage_task()
         with tempfile.TemporaryDirectory() as temp_dir:
-            setattr(module, "TASKS_ROOT", temp_dir)
+            module.__dict__["TASKS_ROOT"] = temp_dir
             task_name = "20260813-120000.zip-import-a1b2c3"
             task_dir = Path(temp_dir) / task_name
             staging = Path(temp_dir) / "staging" / task_name
@@ -123,13 +134,13 @@ class TaskRootResolutionTests(unittest.TestCase):
                 for path in staging.rglob("*"):
                     archive.write(path, path.relative_to(staging.parent))
 
-            self.assertTrue(module.cmd_import(str(archive_path)))
-            self.assertTrue((task_dir / "TASK.md").exists())
+            self.assertFalse(module.cmd_import(str(archive_path)))
+            self.assertFalse(task_dir.exists())
 
-    def test_rebuild_discovers_latest_zip_archive(self):
+    def test_rebuild_is_structured_legacy_refusal(self):
         module = load_manage_task()
         with tempfile.TemporaryDirectory() as temp_dir:
-            setattr(module, "TASKS_ROOT", temp_dir)
+            module.__dict__["TASKS_ROOT"] = temp_dir
             task_name = "20260813-120000.zip-rebuild-d4e5f6"
             archive_path = Path(temp_dir) / f"{task_name}.zip"
             staging = Path(temp_dir) / "staging" / task_name
@@ -142,8 +153,8 @@ class TaskRootResolutionTests(unittest.TestCase):
                 for path in staging.rglob("*"):
                     archive.write(path, path.relative_to(staging.parent))
 
-            self.assertTrue(module.cmd_rebuild("d4e5f6"))
-            self.assertTrue((Path(temp_dir) / task_name / "TASK.md").exists())
+            self.assertFalse(module.cmd_rebuild("d4e5f6"))
+            self.assertFalse((Path(temp_dir) / task_name / "TASK.md").exists())
     def test_windows_drive_and_case_insensitive_containment_seam(self):
         module = load_manage_task()
         self.assertTrue(module._paths_within(r"C:\\Tasks", r"c:\\tasks\\20260903.job-a1b2c3", ntpath))
@@ -158,12 +169,11 @@ class TaskRootResolutionTests(unittest.TestCase):
     def test_import_rejects_zip_path_traversal(self):
         module = load_manage_task()
         with tempfile.TemporaryDirectory() as temp_dir:
-            setattr(module, "TASKS_ROOT", temp_dir)
+            module.__dict__["TASKS_ROOT"] = temp_dir
             archive_path = Path(temp_dir) / "unsafe.zip"
             with zipfile.ZipFile(archive_path, "w") as archive:
                 archive.writestr("../../outside.txt", "must not extract")
-            with self.assertRaises(ValueError):
-                module.cmd_import(str(archive_path))
+            self.assertFalse(module.cmd_import(str(archive_path)))
             self.assertFalse((Path(temp_dir).parent / "outside.txt").exists())
 
 

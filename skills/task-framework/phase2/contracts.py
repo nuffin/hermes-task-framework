@@ -1,0 +1,69 @@
+"""Shared runtime contracts used by Phase 2, Phase 3, and legacy adapters."""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+# 11 was used by an early prototype but is intentionally not part of the
+# public contract.  Keep the values stable and central so every entrypoint
+# reports the same process status for the same result code.
+EXIT_SUCCESS = 0
+EXIT_INVALID_REQUEST = 2
+EXIT_DOMAIN = 13
+EXIT_NOT_IMPLEMENTED = 69
+EXIT_INTERNAL = 70
+
+_INVALID_CODES = frozenset({
+    "SCHEMA_INVALID", "IDENTITY_MISMATCH", "DIGEST_MISMATCH", "PATH_ESCAPE",
+    "TARGET_NOT_AUTHORIZED", "REPLAY_CONFLICT", "EPOCH_CONFLICT",
+})
+_DOMAIN_CODES = frozenset({
+    "BLOCKED", "REWORK_REQUIRED", "CLOSED_TASK", "QUARANTINED",
+    "PROVIDER_UNAVAILABLE",
+})
+_NOT_IMPLEMENTED_CODES = frozenset({"NOT_IMPLEMENTED", "LEGACY_ONLY", "LEGACY_BYPASS"})
+_INTERNAL_CODES = frozenset({"RECOVERY", "INTERNAL_ERROR", "CAS_CONFLICT"})
+
+
+def exit_code_for(code: str | None, *, eligible: bool | None = None,
+                  requested: int | None = None) -> int:
+    """Map a result code to the one public exit-code contract.
+
+    ``requested`` is accepted only for compatibility with old callers; the
+    prototype's 11 is never propagated.
+    """
+    normalized = str(code or "").upper()
+    if eligible is True or normalized in {"OK", "SUCCESS", "REPLAY_IDEMPOTENT"}:
+        return EXIT_SUCCESS
+    if normalized in _INVALID_CODES:
+        return EXIT_INVALID_REQUEST
+    if normalized in _NOT_IMPLEMENTED_CODES:
+        return EXIT_NOT_IMPLEMENTED
+    if normalized in _INTERNAL_CODES:
+        return EXIT_INTERNAL
+    if normalized in _DOMAIN_CODES:
+        return EXIT_DOMAIN
+    if requested is not None and requested not in {11}:
+        return int(requested)
+    return EXIT_INTERNAL
+
+
+def result_exit(result: Mapping[str, Any]) -> int:
+    """Return the contract exit code for a structured result."""
+    if result.get("ok") is True or (result.get("error_code") is None
+                                    and result.get("mutation_applied") is True):
+        return EXIT_SUCCESS
+    # Read-only query payloads are successful when they carry no error marker;
+    # they intentionally omit mutation_applied and ok because no write ran.
+    if result.get("error_code") is None and result.get("code") is None \
+            and result.get("ok") is not False:
+        return EXIT_SUCCESS
+    return exit_code_for(result.get("code") or result.get("error_code"),
+                         eligible=result.get("eligible"),
+                         requested=result.get("exit_code"))
+
+
+__all__ = [
+    "EXIT_DOMAIN", "EXIT_INTERNAL", "EXIT_INVALID_REQUEST", "EXIT_NOT_IMPLEMENTED",
+    "EXIT_SUCCESS", "exit_code_for", "result_exit",
+]

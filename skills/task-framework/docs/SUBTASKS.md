@@ -10,16 +10,32 @@ python3 scripts/manage_task.py create diagnostics --parent 6cff1e --desc "Bounde
 python3 scripts/manage_task.py list                         # roots only
 python3 scripts/task_api.py describe <child-hash>             # parent + children
 python3 scripts/manage_task.py view <parent-hash>             # includes child paths
-python3 scripts/manage_task.py status <child-hash> done
-python3 scripts/manage_task.py reset <child-hash>
-python3 scripts/manage_task.py reindex                        # migrate legacy children
+python3 scripts/manage_task.py status <child-hash> active      # guarded state event
+python3 scripts/manage_task.py reset <child-hash>              # legacy refusal unless an explicit plan exists
+python3 scripts/manage_task.py reindex                        # Q-mode read-only traversal
 ```
 
-Root list and root indexes intentionally exclude nested children as independent
-tasks. Parent `TASKS.md` sections list direct children. `reindex` backfills
-relationship metadata for legacy directories already physically located under
-`parent/subtasks/`; it does not move or delete files. `input/` is never copied
-into output or removed by reset; reset only clears the selected task's output.
+Root list and root projections intentionally exclude nested children as
+independent tasks. The legacy `TASKS.md` writer is not invoked; child
+relationships are read from canonical metadata/events and may be materialized
+only by an explicit guarded projection write. `reindex` is Q-mode only and
+never backfills, moves, deletes, or rewrites legacy directories. Mutations go
+through the guarded Phase 3 service and its typed write-set. `input/` is never
+copied into output or removed by reset; a legacy reset request is a structured
+refusal until an explicit mutation contract exists.
+
+`TASKS.md` is retained only as a real legacy human-index baseline. It is not
+created or refreshed by bootstrap, status, reset, or Q-mode reindex, and it is
+never a source of task state. The legacy `manage_task.py status`, `reset`, and
+`reindex` entrypoints therefore either forward to the canonical Phase 3 query/
+event surface or return `error-result/v1` with a zero write-set and no
+projection mutation.
+
+The canonical source is the task contract plus immutable step BRIEF bytes;
+runtime events, receipts, state, and INDEX are checked projections. A status
+or completion update must not rewrite `runtime/steps/<id>/BRIEF.yaml`. Repair
+and reindex Q/check/fill-plan/dry-run commands are read-only; apply and W-mode
+remain `NOT_IMPLEMENTED` and must be rejected without a write-set.
 
 A child is valid only while its real path is below the exact parent's
 `subtasks/` directory. Do not hand-edit metadata or move child directories.

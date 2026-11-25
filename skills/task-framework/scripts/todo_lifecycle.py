@@ -11,13 +11,29 @@ import argparse
 import json
 import re
 import sys
-from datetime import datetime
 from pathlib import Path
+
+_FRAMEWORK_ROOT = Path(__file__).resolve().parents[1]
+if str(_FRAMEWORK_ROOT) not in sys.path:
+    sys.path.insert(0, str(_FRAMEWORK_ROOT))
+from phase2.contracts import result_exit
 
 STATUSES = {"open", "decomposed", "routed", "cancelled", "blocked"}
 SCOPES = {"open", "continuous", "nested", "top-level", "cancelled", "blocked"}
 _TABLE_HEADER = "| ID | Requirement | Source | Timestamp | Status | Scope decision | Routed task / checklist |"
 _TABLE_SEPARATOR = "|---|---|---|---|---|---|---|"
+
+
+def _legacy_bypass(command: str, task_dir: str | Path) -> dict:
+    """Return a zero-mutation result for the old TASK.md writer API."""
+    return {
+        "schema": "error-result", "version": "v1", "ok": False,
+        "code": "NOT_IMPLEMENTED", "error_code": "NOT_IMPLEMENTED",
+        "message": f"legacy {command} writer is refused; use the guarded Phase 3 API (LEGACY_BYPASS)",
+        "details": {"command": command, "task_dir": str(task_dir), "legacy": True, "refusal": "LEGACY_BYPASS"},
+        "artifact_refs": [], "evidence": [f"{command} NOT_RUN"],
+        "write_set": [], "mutation_applied": False, "exit_code": 69,
+    }
 
 
 def _section(text: str) -> tuple[int, int, list[str]]:
@@ -65,7 +81,7 @@ def parse_todos(text: str) -> list[dict]:
 def validate_todos(text: str) -> list[str]:
     """Return validation errors; unresolved TODOs are valid, silently completed are not."""
     errors = []
-    start, end, _ = _section(text)
+    start, _end, _ = _section(text)
     if start < 0:
         return errors
     todos = parse_todos(text)
@@ -107,7 +123,7 @@ def _ensure_section(text: str) -> str:
 
 def _replace_rows(text: str, todos: list[dict]) -> str:
     text = _ensure_section(text)
-    start, end, lines = _section(text)
+    start, end, _lines = _section(text)
     body = "\n" + _TABLE_HEADER + "\n" + _TABLE_SEPARATOR
     if todos:
         body += "\n" + "\n".join(_render_row(item) for item in todos)
@@ -116,56 +132,15 @@ def _replace_rows(text: str, todos: list[dict]) -> str:
 
 
 def add_todo(task_dir: str | Path, requirement: str, source: str) -> dict:
-    path = Path(task_dir) / "TASK.md"
-    text = path.read_text(encoding="utf-8")
-    todos = parse_todos(text)
-    identifier = f"todo-{len(todos) + 1}"
-    while any(item["id"] == identifier for item in todos):
-        identifier = f"todo-{len(todos) + 2}"
-    item = {"id": identifier, "requirement": requirement, "source": source,
-            "timestamp": datetime.now().isoformat(timespec="seconds"), "status": "open", "scope": "open", "route": ""}
-    path.write_text(_replace_rows(text, todos + [item]), encoding="utf-8")
-    return item
+    return _legacy_bypass("todo-add", task_dir)
 
 
 def update_todo(task_dir: str | Path, todo_id: str, scope: str, outcome: str) -> dict:
-    if scope not in {"continuous", "nested", "top-level"}:
-        raise ValueError("scope must be continuous, nested, or top-level")
-    path = Path(task_dir) / "TASK.md"
-    text = path.read_text(encoding="utf-8")
-    todos = parse_todos(text)
-    for item in todos:
-        if item["id"] == todo_id:
-            if item["status"] != "open":
-                raise ValueError(f"TODO {todo_id} is already {item['status']}")
-            item["scope"], item["status"], item["route"] = scope, "decomposed" if scope == "continuous" else "routed", outcome
-            updated = _replace_rows(text, todos)
-            if scope == "continuous":
-                checklist = re.search(r"(^## Checklist\s*$.*?)(?=^## |\Z)", updated, re.MULTILINE | re.DOTALL)
-                phase = f"- [ ] TODO {todo_id} — {outcome}\n"
-                if checklist:
-                    updated = updated[:checklist.end()] + phase + updated[checklist.end():]
-                else:
-                    updated += "\n## Checklist\n\n" + phase
-            path.write_text(updated, encoding="utf-8")
-            return item
-    raise KeyError(f"TODO not found: {todo_id}")
+    return _legacy_bypass("todo-route", task_dir)
 
 
 def set_terminal(task_dir: str | Path, todo_id: str, status: str, outcome: str) -> dict:
-    if status not in {"cancelled", "blocked"} or not outcome:
-        raise ValueError("terminal TODO status must be cancelled or blocked with an outcome")
-    path = Path(task_dir) / "TASK.md"
-    text = path.read_text(encoding="utf-8")
-    todos = parse_todos(text)
-    for item in todos:
-        if item["id"] == todo_id:
-            if item["status"] != "open":
-                raise ValueError(f"TODO {todo_id} is already {item['status']}")
-            item["status"], item["scope"], item["route"] = status, status, outcome
-            path.write_text(_replace_rows(text, todos), encoding="utf-8")
-            return item
-    raise KeyError(f"TODO not found: {todo_id}")
+    return _legacy_bypass("todo-terminal", task_dir)
 
 
 def _has_unfinished_checklist(text: str) -> bool:
@@ -177,73 +152,21 @@ def _has_unfinished_checklist(text: str) -> bool:
 
 
 def reconcile_return(task_dir: str | Path, result: dict, classifier=None) -> dict:
-    """Reconcile one returned L1 result and select dependency-ready work.
-
-    The stable ``result_id`` makes processing idempotent. This planner does not
-    dispatch workers; callers execute returned routes and invoke it once per
-    result. A blocked result is terminal, while unresolved TODOs remain open.
-    """
-    if not isinstance(result, dict) or not result.get("result_id"):
-        raise ValueError("result_id is required for idempotent reconciliation")
-    result_id = str(result["result_id"])
-    state_path = Path(task_dir) / ".todo-continuation.json"
-    try:
-        state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"invalid continuation state: {exc}") from exc
-    processed = set(state.get("processed_results", []))
-    if result_id in processed:
-        return {"outcome": "IDEMPOTENT", "result_id": result_id, "routes": []}
-    status = str(result.get("status", "completed")).lower()
-    if status not in {"completed", "blocked"}:
-        raise ValueError("L1 result status must be completed or blocked")
-    discovered = result.get("discovered_todos", []) or []
-    if not isinstance(discovered, list):
-        raise ValueError("discovered_todos must be a list")
-    text = (Path(task_dir) / "TASK.md").read_text(encoding="utf-8")
-    existing = parse_todos(text)
-    by_key = {(item["requirement"], item["source"]): item for item in existing}
-    for row in discovered:
-        if not isinstance(row, dict) or not row.get("requirement"):
-            raise ValueError("each discovered TODO needs requirement")
-        source = str(row.get("source", f"L1 {result_id}"))
-        key = (str(row["requirement"]), source)
-        if key not in by_key:
-            by_key[key] = add_todo(task_dir, key[0], key[1])
-    if status == "blocked":
-        processed.add(result_id)
-        _write_continuation_state(state_path, processed)
-        return {"outcome": "HARD_BLOCK", "result_id": result_id,
-                "reason": result.get("reason", "L1 reported a hard block"), "routes": []}
-    checklist = "\\n".join(line for line in text.splitlines() if line.startswith("- [x]"))
-    routes = []
-    for row in discovered:
-        source = str(row.get("source", f"L1 {result_id}"))
-        item = by_key[(str(row["requirement"]), source)]
-        if item["status"] != "open":
-            continue
-        dependencies = [str(value) for value in row.get("depends_on", [])]
-        if dependencies and not all(re.search(re.escape(dep), checklist, re.IGNORECASE) for dep in dependencies):
-            continue
-        scope = classifier(item) if classifier else row.get("scope")
-        if scope in {"continuous", "nested", "top-level"}:
-            outcome = str(row.get("outcome") or {"continuous": "next checklist phase", "nested": "child task required", "top-level": "independent task required"}[scope])
-            update_todo(task_dir, item["id"], scope, outcome)
-            routes.append({"todo_id": item["id"], "scope": scope, "outcome": outcome})
-    current_text = (Path(task_dir) / "TASK.md").read_text(encoding="utf-8")
-    remaining = [item for item in parse_todos(current_text) if item["status"] == "open"]
-    checklist_pending = _has_unfinished_checklist(current_text)
-    processed.add(result_id)
-    _write_continuation_state(state_path, processed)
-    if (remaining or checklist_pending) and not routes:
-        return {"outcome": "CONTINUE_WAITING", "result_id": result_id, "routes": [], "todo_ids": [item["id"] for item in remaining], "checklist_pending": checklist_pending}
-    return {"outcome": "CONTINUE" if (remaining or checklist_pending or routes) else "COMPLETE", "result_id": result_id, "routes": routes, "checklist_pending": checklist_pending}
+    """Forward reconciliation to Phase 3; legacy TASK.md continuation writes are refused."""
+    root = Path(task_dir)
+    framework_root = Path(__file__).resolve().parents[1]
+    if str(framework_root) not in sys.path:
+        sys.path.insert(0, str(framework_root))
+    from phase3 import GuardedMutationService, invoke
+    service = GuardedMutationService(root)
+    if not service.canonical:
+        return service.legacy_refusal("reconcile")
+    actor = {"session_id": "todo-lifecycle", "dispatch_id": str(result.get("result_id", "reconcile")), "process_id": str(__import__("os").getpid())}
+    return invoke(service, "reconcile", result=result, actor=actor)
 
 
-def _write_continuation_state(path: Path, processed: set[str]) -> None:
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps({"processed_results": sorted(processed)}, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
+def _legacy_reconcile_return_disabled(task_dir: str | Path, result: dict, classifier=None) -> dict:
+    return _legacy_bypass("todo-reconcile", task_dir)
 
 
 def main() -> int:
@@ -258,10 +181,15 @@ def main() -> int:
         if args.command == "add": result = add_todo(args.task_dir, args.requirement, args.source)
         elif args.command == "route": result = update_todo(args.task_dir, args.todo_id, args.scope, args.outcome)
         else: result = set_terminal(args.task_dir, args.todo_id, args.status, args.outcome)
-        print(result)
-        return 0
+        print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+        return result_exit(result) if isinstance(result, dict) else 0
     except (OSError, KeyError, ValueError) as exc:
-        print(str(exc), file=sys.stderr); return 1
+        result = {"schema": "error-result", "version": "v1", "ok": False,
+                  "code": "SCHEMA_INVALID", "error_code": "SCHEMA_INVALID",
+                  "message": str(exc), "details": {}, "artifact_refs": [], "evidence": [],
+                  "write_set": [], "mutation_applied": False, "readback": False, "exit_code": 69}
+        print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+        return 1
 
 if __name__ == "__main__":
     raise SystemExit(main())

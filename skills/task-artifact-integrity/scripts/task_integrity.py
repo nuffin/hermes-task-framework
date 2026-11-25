@@ -12,11 +12,27 @@ from pathlib import Path
 
 TASK_SCRIPTS = Path(__file__).resolve().parents[2] / "task-framework" / "scripts"
 sys.path.insert(0, str(TASK_SCRIPTS))
-import task_api  # pyright: ignore[reportMissingImports]  # noqa: E402
-from task_symlink_policy import inspect_task  # pyright: ignore[reportMissingImports]  # noqa: E402
+import task_api  # pyright: ignore[reportMissingImports]
+from task_symlink_policy import inspect_task  # pyright: ignore[reportMissingImports]
 
 CANONICAL = ("TASK.md", "README.md", "MEMORY.md", "CHANGELOG.md", ".hermes-task.json")
 RELATION_KEYS = ("dependencies", "related", "supersedes", "requires", "required_by")
+
+
+class CanonicalRefusal(RuntimeError):
+    """A canonical read was refused and must remain a structured CLI result."""
+
+    def __init__(self, payload: dict):
+        self.payload = payload
+        super().__init__(payload.get("message", "canonical read refused"))
+
+
+def describe(identifier: str) -> dict:
+    """Read one task without treating a structured refusal as a description."""
+    result = task_api.command_describe(identifier)
+    if result.get("schema") == "error-result" or result.get("error_code"):
+        raise CanonicalRefusal(result)
+    return result
 
 
 def file_hash(path: Path) -> str:
@@ -97,7 +113,7 @@ def check_runtime_consistency(root: Path) -> tuple[list[str], list[str]]:
 
 
 def audit(identifier: str) -> dict:
-    description = task_api.command_describe(identifier)
+    description = describe(identifier)
     root = Path(description["path"])
     metadata = description["metadata"]
     errors: list[str] = []
@@ -129,8 +145,8 @@ def audit(identifier: str) -> dict:
     unresolved: list[str] = []
     for task_hash in relation_hashes(metadata):
         try:
-            task_api.command_describe(task_hash)
-        except FileNotFoundError:
+            describe(task_hash)
+        except (CanonicalRefusal, FileNotFoundError):
             unresolved.append(task_hash)
     if unresolved:
         errors.append(f"unresolved related task hashes: {', '.join(unresolved)}")
@@ -158,7 +174,7 @@ def audit(identifier: str) -> dict:
 
 
 def closure(identifier: str) -> dict:
-    root = task_api.command_describe(identifier)
+    root = describe(identifier)
     queue = [root["hash"]]
     seen: dict[str, dict] = {}
     unresolved: list[str] = []
@@ -167,8 +183,8 @@ def closure(identifier: str) -> dict:
         if current in seen:
             continue
         try:
-            item = task_api.command_describe(current)
-        except FileNotFoundError:
+            item = describe(current)
+        except (CanonicalRefusal, FileNotFoundError):
             unresolved.append(current)
             continue
         seen[current] = item
@@ -177,8 +193,14 @@ def closure(identifier: str) -> dict:
 
 
 def post_flight(identifier: str) -> dict:
-    description = task_api.command_describe(identifier)
+    description = describe(identifier)
     report = inspect_task(Path(description["path"]))
+    if not report["ok"]:
+        return task_api.error_result(
+            "BLOCKED",
+            "post-flight symlink policy rejected task paths",
+            details={"read_only": True, "symlinks": report},
+        )
     return {
         "scope": "task",
         "phase": "post-flight",
@@ -227,14 +249,22 @@ def main() -> int:
             result = closure(args.identifier)
             code = 0 if not result["unresolved"] else 1
         elif args.command == "symlinks":
-            description = task_api.command_describe(args.identifier)
-            result = inspect_task(Path(description["path"]))
-            code = 0 if result["ok"] else 1
+            result = inspect_task(task_api.resolve(args.identifier))
+            if result["ok"]:
+                code = 0
+            else:
+                result = task_api.error_result(
+                    "BLOCKED",
+                    "symlink policy rejected task paths",
+                    details={"read_only": True, "symlinks": result},
+                )
+                code = result["exit_code"]
         elif args.command == "post-flight":
-            result = post_flight(args.identifier)
-            code = 0 if result["ok"] else 1
+            root = task_api.resolve(args.identifier)
+            result = post_flight(str(root))
+            code = task_api.result_exit(result)
         elif args.command == "manifest":
-            root = Path(task_api.command_describe(args.identifier)["path"])
+            root = Path(describe(args.identifier)["path"])
             result = build_manifest(root)
             if args.output:
                 args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -244,6 +274,9 @@ def main() -> int:
             code = 0 if result["equal"] else 1
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return code
+    except CanonicalRefusal as exc:
+        print(json.dumps(exc.payload, ensure_ascii=False, indent=2))
+        return int(exc.payload.get("exit_code", 1))
     except (FileNotFoundError, json.JSONDecodeError, OSError) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 2

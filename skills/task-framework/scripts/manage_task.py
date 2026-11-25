@@ -15,20 +15,85 @@ Commands:
     create    创建新任务（目录 + hash + 元数据 + 模板 + 可选 inbox 移入；--parent 可创建受控子任务）
     accept    从 inbox 条目创建任务（文件/目录自动处理）
     decline   拒绝 inbox 条目，移到 declined/
-    status    更新任务状态
+    status    canonical Phase 3 event or legacy refusal; never direct projection write
     view      查看 README.md + TASK.md
-    reset     重置任务（清 output/、重置 checkbox、重设状态）
+    reset     legacy refusal; never clears output or rewrites status
     list      列出所有任务（直接扫描目录）
-    reindex   重建索引文件（README.md + TASKS.md）
+    reindex   Q-mode canonical read-only report; W/apply is NOT_IMPLEMENTED
     init      为任务创建目录 + TASK.md + MEMORY.md + CHANGELOG.md + .hermes-task.json
     export    将任务打包为可移植 tar.gz
     import    从 tar.gz 或 zip 恢复任务
     rebuild   按 hash 查找最近 tar.gz 或 zip 并导入
     ensure-all 全量注册所有现有任务
 """
-import os, sys, glob, json, shutil, re, tarfile, zipfile, tempfile, hashlib, random, argparse, secrets
+import argparse
+import glob
+import json
+import os
+import re
+import secrets
+import shutil
+import sys
 from datetime import datetime
 from pathlib import Path
+
+
+def _phase3_service(task_dir):
+    """Load the repository-local guarded API without importing legacy writers."""
+    framework_root = Path(__file__).resolve().parents[1]
+    if str(framework_root) not in sys.path:
+        sys.path.insert(0, str(framework_root))
+    from phase3 import GuardedMutationService
+    return GuardedMutationService(task_dir)
+
+
+def _phase3_actor(*, model=None, provider=None):
+    """Build a resolver-backed identity; never synthesize missing identity."""
+    try:
+        process_start = str(os.stat("/proc/self").st_ctime_ns)
+    except OSError as exc:
+        raise ValueError("process start identity is unavailable") from exc
+    try:
+        boot_generation = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise ValueError("boot identity is unavailable") from exc
+    values = {"session_id": os.environ.get("HERMES_SESSION_ID"),
+              "dispatch_id": os.environ.get("HERMES_DISPATCH_ID"),
+              "process_id": os.environ.get("HERMES_PROCESS_ID", str(os.getpid())),
+              "process_start_time": process_start, "boot_generation": boot_generation,
+              "provider": provider or os.environ.get("HERMES_INFERENCE_PROVIDER"),
+              "model": model or os.environ.get("HERMES_INFERENCE_MODEL") or os.environ.get("HERMES_MODEL"),
+              "resolver": os.environ.get("HERMES_MODEL_RESOLVER"),
+              "budget_snapshot": {"source": "resolver"}, "identity_source": "resolver"}
+    if any(not values.get(key) for key in ("session_id", "dispatch_id", "provider", "model", "resolver")):
+        raise ValueError("complete resolver-backed process/provider identity is required")
+    return values
+
+
+_PHASE3_EXIT = 0
+
+
+def _phase3_emit(result):
+    global _PHASE3_EXIT
+    framework_root = Path(__file__).resolve().parents[1]
+    if str(framework_root) not in sys.path:
+        sys.path.insert(0, str(framework_root))
+    from phase2.contracts import result_exit
+    _PHASE3_EXIT = result_exit(result)
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True, default=str))
+    return bool(result.get("ok", True)) and not result.get("error_code")
+
+
+def _legacy_bypass(command, message=None):
+    """Return a structured refusal for writers outside the Phase 3 API."""
+    return _phase3_emit({
+        "schema": "error-result", "version": "v1", "ok": False,
+        "code": "NOT_IMPLEMENTED", "error_code": "NOT_IMPLEMENTED",
+        "message": message or f"legacy {command} writer is refused; use the guarded Phase 3 API (LEGACY_BYPASS)",
+        "details": {"command": command, "legacy": True, "refusal": "LEGACY_BYPASS"},
+        "artifact_refs": [], "evidence": [f"{command} NOT_RUN"],
+        "write_set": [], "mutation_applied": False, "readback": False, "exit_code": 69,
+    })
 
 
 # ── config resolution ──
@@ -36,12 +101,19 @@ from pathlib import Path
 def _read_config_yaml(config_path):
     if not config_path or not os.path.exists(str(config_path)):
         return {}
+    framework_root = Path(__file__).resolve().parents[1]
+    if str(framework_root) not in sys.path:
+        sys.path.insert(0, str(framework_root))
+    from schema.core import parse_yaml
     try:
-        import yaml
-        with open(config_path) as fh:
-            return yaml.safe_load(fh) or {}
-    except Exception:
+        value = parse_yaml(Path(config_path).read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"invalid config metadata: {config_path}: {exc}") from exc
+    if value is None:
         return {}
+    if not isinstance(value, dict):
+        raise TypeError(f"invalid config metadata: {config_path}: root must be an object")
+    return value
 
 
 MODEL_IDENTIFIER_PATTERN = re.compile(r"^[^\s\x00]{1,256}$")
@@ -259,8 +331,8 @@ def _suggest_dir_name(h, task_dir=None):
         try:
             with open(meta_path) as f:
                 meta = json.load(f)
-        except Exception:
-            pass
+        except (OSError, json.JSONDecodeError, TypeError):
+            meta = {}
 
     ts = meta.get('created_at', '')
     if not ts:
@@ -269,7 +341,7 @@ def _suggest_dir_name(h, task_dir=None):
         try:
             dt = datetime.fromisoformat(ts)
             ts = dt.strftime('%Y%m%d-%H%M%S')
-        except Exception:
+        except (TypeError, ValueError):
             ts = str(ts).replace(' ', '-').replace(':', '')[:15]
 
     name = meta.get('name', '')
@@ -278,7 +350,9 @@ def _suggest_dir_name(h, task_dir=None):
             title = None
             task_md = os.path.join(task_dir, "TASK.md")
             if os.path.exists(task_md):
-                m = re.search(r'^# Task:\s*(.+)', open(task_md).read(), re.MULTILINE)
+                with open(task_md, encoding="utf-8") as handle:
+                    task_text = handle.read()
+                m = re.search(r'^# Task:\s*(.+)', task_text, re.MULTILINE)
                 if m:
                     title = m.group(1).strip()
             if title:
@@ -356,7 +430,7 @@ def _safe_move_file(src, dst):
     dst_size = os.path.getsize(dst)
     if src_size != dst_size:
         os.remove(dst)
-        raise IOError(f"Size mismatch: {src} ({src_size}) -> {dst} ({dst_size})")
+        raise OSError(f"Size mismatch: {src} ({src_size}) -> {dst} ({dst_size})")
     try:
         os.remove(src)
     except OSError as e:
@@ -371,7 +445,7 @@ def _safe_move_dir(src_dir, dst_dir):
     On src removal failure: warns but does not raise.
     """
     if os.path.exists(dst_dir):
-        raise IOError(f"Destination already exists: {dst_dir}")
+        raise OSError(f"Destination already exists: {dst_dir}")
     shutil.copytree(src_dir, dst_dir)
     # Verify every file in src exists in dst with matching size
     for root, dirs, files in os.walk(src_dir):
@@ -381,7 +455,7 @@ def _safe_move_dir(src_dir, dst_dir):
             dst_f = os.path.join(dst_dir, rel)
             if not os.path.exists(dst_f) or os.path.getsize(src_f) != os.path.getsize(dst_f):
                 shutil.rmtree(dst_dir, ignore_errors=True)
-                raise IOError(f"Verification failed: {src_f} -> {dst_f}")
+                raise OSError(f"Verification failed: {src_f} -> {dst_f}")
     try:
         shutil.rmtree(src_dir)
     except OSError as e:
@@ -396,14 +470,16 @@ def _rename_finished_legacy_child(child, parent):
     task_path = os.path.join(child, "TASK.md")
     if not os.path.isfile(task_path):
         return child
-    task_text = open(task_path, encoding="utf-8").read()
+    with open(task_path, encoding="utf-8") as handle:
+        task_text = handle.read()
     status_match = re.search(r'^## Status\s*\n\s*([^\s—]+)', task_text, re.MULTILINE)
     if not status_match or status_match.group(1).lower() not in {"completed", "done", "cancelled"}:
         return child
     h = _task_hash_from_dir(child)
     if not h:
         try:
-            h = json.load(open(os.path.join(child, ".hermes-task.json"), encoding="utf-8")).get("hash")
+            with open(os.path.join(child, ".hermes-task.json"), encoding="utf-8") as handle:
+                h = json.load(handle).get("hash")
         except (OSError, json.JSONDecodeError):
             h = None
     if not h:
@@ -421,7 +497,8 @@ def _rename_finished_legacy_child(child, parent):
         for filename in files:
             path = os.path.join(root, filename)
             try:
-                text = open(path, encoding="utf-8").read()
+                with open(path, encoding="utf-8") as handle:
+                    text = handle.read()
             except (OSError, UnicodeDecodeError):
                 continue
             placeholder = "__HERMES_LEGACY_CHILD_REF__"
@@ -476,7 +553,7 @@ def _resolve_task_dir(hash_or_dir):
         exact = [d for d in all_dirs
                  if os.path.basename(d).lower().find(hash_or_dir.lower()) >= 0]
     if exact:
-        return sorted(exact)[0]
+        return min(exact)
     return None
 
 
@@ -491,48 +568,13 @@ def _derive_name(inbox_item):
 # ── commands ──────────────────────────────────────────────────────
 
 def cmd_init(hash_or_dir):
-    if re.match(r'^[a-z0-9]{6}$', hash_or_dir):
-        h = hash_or_dir
-        task_dir = _find_task_dir_by_hash(h)
-        if not task_dir:
-            task_dir = os.path.join(TASKS_ROOT, _suggest_dir_name(h))
-    else:
-        task_dir = os.path.abspath(hash_or_dir)
-        h = _task_hash_from_dir(task_dir)
-    if not h:
-        print(f"Cannot determine hash from '{hash_or_dir}'")
-        return False
-    print(f"  hash={h}  task={task_dir}")
-    _ensure_task_files(task_dir, h)
-    return True
+    """Legacy initializer is fail-closed; it bypasses canonical bootstrap."""
+    return _legacy_bypass("init")
 
 
 def cmd_export(hash_or_dir):
-    if re.match(r'^[a-z0-9]{6}$', hash_or_dir):
-        h = hash_or_dir
-        task_dir = _find_task_dir_by_hash(h)
-    else:
-        task_dir = os.path.abspath(hash_or_dir)
-        h = _task_hash_from_dir(task_dir)
-    if not h:
-        print(f"Cannot determine hash from '{hash_or_dir}'")
-        return False
-    if not task_dir or not os.path.isdir(task_dir):
-        print(f"Task directory not found for hash {h}")
-        return False
-
-    dir_name = os.path.basename(task_dir)
-    with tempfile.TemporaryDirectory(prefix=f"task-export-{h}-") as tmp:
-        staging = os.path.join(tmp, dir_name)
-        _copytree_deref(task_dir, staging, ignore=['.git'])
-        archive_name = f"{dir_name}.tar.gz"
-        archive_path = os.path.join(os.path.dirname(task_dir), archive_name)
-        with tarfile.open(archive_path, 'w:gz') as tar:
-            tar.add(staging, arcname=os.path.basename(staging))
-        print(f"Exported: {archive_path}")
-    return True
-
-
+    """Legacy archive export is outside the Phase 3 write contract."""
+    return _legacy_bypass("export")
 def _copytree_deref(src, dst, ignore=None):
     os.makedirs(dst, exist_ok=True)
     for item in os.listdir(src):
@@ -551,133 +593,40 @@ def _copytree_deref(src, dst, ignore=None):
 
 
 def cmd_import(archive_path):
-    archive_path = os.path.abspath(archive_path)
-    if not os.path.exists(archive_path):
-        print(f"Archive not found: {archive_path}")
-        return False
-    with tempfile.TemporaryDirectory(prefix="task-import-") as tmp:
-        if tarfile.is_tarfile(archive_path):
-            with tarfile.open(archive_path, 'r:gz') as tar:
-                # Python 3.12's filter is not available everywhere; validate
-                # members explicitly for safe Linux/macOS/Windows imports.
-                destination = Path(tmp).resolve()
-                for member in tar.getmembers():
-                    target = (destination / member.name).resolve()
-                    if not _is_within(destination, target):
-                        raise ValueError(f"archive member escapes destination: {member.name}")
-                tar.extractall(path=tmp)
-        elif zipfile.is_zipfile(archive_path):
-            with zipfile.ZipFile(archive_path) as archive:
-                destination = Path(tmp).resolve()
-                for member in archive.infolist():
-                    target = (destination / member.filename).resolve()
-                    if not _is_within(destination, target):
-                        raise ValueError(f"archive member escapes destination: {member.filename}")
-                archive.extractall(path=tmp)
-        else:
-            print(f"Unsupported archive format: {archive_path}")
-            return False
-        extracted = os.listdir(tmp)
-        print(f"Extracted: {extracted}")
-
-        task_dir_name = None
-        for item in extracted:
-            item_path = os.path.join(tmp, item)
-            if os.path.isdir(item_path):
-                contents = os.listdir(item_path)
-                if any(f in contents for f in ['TASK.md', '.hermes-task.json']):
-                    task_dir_name = item
-                    break
-
-        if not task_dir_name:
-            print("No recognizable task directory found in archive")
-            return False
-
-        task_dir_path = os.path.join(tmp, task_dir_name)
-        h = _task_hash_from_dir(task_dir_path)
-        if not h:
-            # Try from meta.json
-            meta_path = os.path.join(task_dir_path, ".hermes-task.json")
-            if os.path.exists(meta_path):
-                try:
-                    meta = json.load(open(meta_path))
-                    h = meta.get('hash', '')
-                except Exception:
-                    pass
-        if not h:
-            print(f"Cannot determine hash from '{task_dir_name}'")
-            return False
-
-        dest_name = task_dir_name if _task_hash_from_dir(task_dir_name) == h else _suggest_dir_name(h, task_dir_path)
-        task_dest = os.path.join(TASKS_ROOT, dest_name)
-        if os.path.exists(task_dest):
-            alt = f"{dest_name}-imported-{hash6()}"
-            task_dest = os.path.join(TASKS_ROOT, alt)
-            print(f"Using alternative: {task_dest}")
-
-        os.makedirs(task_dest, exist_ok=True)
-        for item in os.listdir(task_dir_path):
-            s = os.path.join(task_dir_path, item)
-            d = os.path.join(task_dest, item)
-            if os.path.isdir(s):
-                if not os.path.exists(d):
-                    shutil.copytree(s, d)
-            else:
-                shutil.copy2(s, d)
-
-        print(f"\nImported: {task_dest}")
-    return True
+    """Legacy archive import is fail-closed; it bypasses canonical bootstrap."""
+    return _legacy_bypass("import")
 
 
 def cmd_rebuild(hash_or_archive):
-    if os.path.isfile(hash_or_archive) and (
-        tarfile.is_tarfile(hash_or_archive) or zipfile.is_zipfile(hash_or_archive)
-    ):
-        return cmd_import(hash_or_archive)
-    h = hash_or_archive
-    if not re.match(r'^[a-z0-9]{6}$', h):
-        print(f"Invalid hash: {h}")
-        return False
-    patterns = [
-        os.path.join(TASKS_ROOT, f"*{h}*.tar.gz"),
-        os.path.join(TASKS_ROOT, f"*{h}*.zip"),
-    ]
-    matches = sorted(
-        [match for pattern in patterns for match in glob.glob(pattern)],
-        key=os.path.getmtime,
-        reverse=True,
-    )
-    if not matches:
-        print(f"No tar.gz or zip found for hash {h} in {TASKS_ROOT}")
-        return False
-    archive = matches[0]
-    print(f"Found: {archive}")
-    return cmd_import(archive)
-
-
+    """Legacy archive rebuild/import is fail-closed."""
+    return _legacy_bypass("rebuild")
 def _migrate_subtasks():
-    """Backfill parent metadata for legacy physical subtasks without moving files."""
-    for parent in _find_all_task_dirs():
-        for child in _find_child_task_dirs(parent):
-            meta_path = os.path.join(child, ".hermes-task.json")
-            try:
-                meta = json.loads(open(meta_path, encoding="utf-8").read()) if os.path.exists(meta_path) else {}
-            except (OSError, json.JSONDecodeError):
-                meta = {}
-            expected = {"parent_hash": meta.get("parent_hash") or _task_hash_from_dir(parent),
-                        "parent_path": os.path.relpath(parent, TASKS_ROOT), "is_subtask": True, "depth": 1}
-            if any(meta.get(k) != v for k, v in expected.items()):
-                meta.update(expected)
-                with open(meta_path, "w", encoding="utf-8") as fh:
-                    json.dump(meta, fh, indent=2, ensure_ascii=False)
-            _rename_finished_legacy_child(child, parent)
+    """Legacy migration is fail-closed and never edits task metadata."""
+    return _legacy_bypass("migrate-subtasks")
 
 
 def cmd_reindex():
-    """Rebuild all index files: README.md + TASKS.md (via update-index.py)."""
-    _migrate_subtasks()
-    _run_update_index()
-    return True
+    """Default reindex is a read-only Q-mode traversal; migration is prohibited."""
+    root = Path(TASKS_ROOT)
+    if (root / "task-contract.yaml").is_file():
+        return _phase3_emit(_phase3_service(root).reindex(mode="Q"))
+    framework_root = Path(__file__).resolve().parents[1]
+    if str(framework_root) not in sys.path:
+        sys.path.insert(0, str(framework_root))
+    from schema.artifact import inspect_artifact_tree
+    contracts = sorted(root.rglob("task-contract.yaml")) if root.exists() else []
+    if not contracts:
+        return _legacy_bypass("reindex")
+    reports = []
+    for contract in contracts:
+        try:
+            reports.append(inspect_artifact_tree(contract.parent))
+        except (OSError, ValueError) as exc:
+            reports.append({"root": str(contract.parent), "valid": False, "findings": [str(exc)]})
+    def valid(report):
+        return report.valid if hasattr(report, "valid") else bool(report.get("valid", False))
+    result = {"schema": "runtime-result", "version": "v1", "ok": all(valid(r) for r in reports), "command": "reindex", "mode": "Q", "reports": [r.__dict__ if hasattr(r, "__dict__") else r for r in reports], "write_set": [], "mutation_applied": False, "readback": True, "exit_code": 0 if all(valid(r) for r in reports) else 1}
+    return _phase3_emit(result)
 
 
 def cmd_list(parent=None):
@@ -707,7 +656,8 @@ def cmd_list(parent=None):
         total_count = 0
         task_md = os.path.join(d, "TASK.md")
         if os.path.exists(task_md):
-            content = open(task_md, encoding='utf-8').read()
+            with open(task_md, encoding="utf-8") as handle:
+                content = handle.read()
             m = re.search(r'## Status\s*\n\s*(\w+)', content)
             if m:
                 status = m.group(1)
@@ -736,13 +686,7 @@ def cmd_list(parent=None):
 
 
 def cmd_ensure_all():
-    task_dirs = _find_all_task_dirs()
-    for d in task_dirs:
-        h = _task_hash_from_dir(d)
-        if h:
-            cmd_init(h)
-    cmd_reindex()
-    print(f"\nAll {len(task_dirs)} tasks registered.")
+    return _legacy_bypass("ensure-all")
 
 
 # ── create / accept / decline ─────────────────────────────────────
@@ -752,136 +696,82 @@ def _exact_name_matches(slug):
     for task_dir in _find_all_task_dirs():
         meta_path = os.path.join(task_dir, ".hermes-task.json")
         try:
-            meta = json.load(open(meta_path)) if os.path.exists(meta_path) else {}
-        except (OSError, json.JSONDecodeError):
-            meta = {}
+            if os.path.exists(meta_path):
+                with open(meta_path, encoding="utf-8") as handle:
+                    meta = json.load(handle)
+            else:
+                meta = {}
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"invalid task metadata: {meta_path}: {exc}") from exc
         if meta.get("name") == slug or re.search(rf"\.{re.escape(slug)}-[a-z0-9]{{6}}$", task_dir):
             matches.append(task_dir)
     return matches
 
 
+def _legacy_cmd_create(name, from_inbox=None, description=None, allow_duplicate=False, parent=None, model=None, provider=None):
+    """Legacy create implementation is retained only as a fail-closed entry."""
+    return _legacy_bypass("legacy-create")
 def cmd_create(name, from_inbox=None, description=None, allow_duplicate=False, parent=None, model=None, provider=None):
-    """Create a new task: directory + hash + meta + templates + (optional inbox file/dir move)."""
-    slug = re.sub(r'[^a-z0-9-]', '', name.lower().replace(' ', '-')).strip('-')
-    if not slug:
-        slug = 'task'
-    duplicates = _exact_name_matches(slug)
-    if duplicates and not allow_duplicate:
-        print(f"Task with exact name already exists: {slug}")
-        for duplicate in duplicates:
-            print(f"  {duplicate}")
-        print("Use --allow-duplicate only when a separate task is intentional.")
-        return False
-    h = hash6()
-    ts = datetime.now().strftime('%Y%m%d-%H%M%S')
-    dir_name = f"{ts}.{slug}-{h}"
-    parent_dir = _resolve_parent(parent) if parent else None
-    task_dir = (os.path.join(parent_dir, "subtasks", dir_name) if parent_dir
-                else os.path.join(TASKS_ROOT, dir_name))
-    if parent_dir:
-        os.makedirs(os.path.join(parent_dir, "subtasks"), exist_ok=True)
-        _assert_child_containment(task_dir, parent_dir)
-    os.makedirs(task_dir, exist_ok=True)
-
-    # Subdirs
-    for sub in [
-        'input',
-        os.path.join('output', 'docs'),
-        os.path.join('output', 'logs'),
-        'cache',
-        'scripts',
-        'tmp',
-    ]:
-        os.makedirs(os.path.join(task_dir, sub), exist_ok=True)
-
-    # .hermes-task.json
-    meta = {
-        "hash": h,
-        "name": slug,
-        "created_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
-        "outputs": {},
-        "dependencies": [],
-        "related": [],
-        "supersedes": [],
-        "affinity": "any",
-        "claimed_by": None,
-        "requires": [],
-        "required_by": [],
-        "priority": 2,
-    }
-    creation_model, model_source, creation_provider, provider_source = _resolve_creation_model(model, provider)
-    if creation_model or creation_provider:
-        meta["extensions"] = {
-            "remote_execution": {
-                "model": creation_model,
-                "model_source": model_source,
-                "provider": creation_provider,
-                "provider_source": provider_source,
-            }
-        }
-    if parent_dir:
-        parent_meta_path = os.path.join(parent_dir, ".hermes-task.json")
-        parent_meta = json.loads(open(parent_meta_path, encoding="utf-8").read()) if os.path.exists(parent_meta_path) else {}
-        meta.update({"parent_hash": parent_meta.get("hash") or _task_hash_from_dir(parent_dir),
-                     "parent_path": os.path.relpath(parent_dir, TASKS_ROOT),
-                     "is_subtask": True, "depth": 1})
-    meta_path = os.path.join(task_dir, ".hermes-task.json")
-    with open(meta_path, 'w') as f:
-        json.dump(meta, f, indent=2, ensure_ascii=False)
-
-    # TASK.md from template
-    task_tmpl = _load_template('TASK.md')
-    if task_tmpl:
-        task_content = task_tmpl.replace('<Name>', slug)
-        if description:
-            task_content = task_content.replace(
-                '<one-liner>',
-                description.replace('\\n', '\n'))
-    else:
-        task_content = f"# Task: {slug}\n\n## Status\n\nactive\n\n## Goal\n\n{description or ''}\n\n## Checklist\n\n"
-    with open(os.path.join(task_dir, 'TASK.md'), 'w') as f:
-        f.write(task_content)
-
-    # CHANGELOG.md from template
-    cl_tmpl = _load_template('CHANGELOG.md')
-    if cl_tmpl:
-        cl_content = cl_tmpl.replace(
-            '## 2026-06-06 HH:MM:SS',
-            f"## {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    else:
-        cl_content = f"# CHANGELOG.md -- {h}\n"
-    with open(os.path.join(task_dir, 'CHANGELOG.md'), 'w') as f:
-        f.write(cl_content)
-
-    # MEMORY.md from template — stable cross-session facts, separate from the log
-    memory_tmpl = _load_template('MEMORY.md')
-    memory_content = memory_tmpl or f"Task identity: {slug} ({h}).\n"
-    memory_content = memory_content.replace(
-        '<task name and hash>', f'{slug} ({h})')
-    with open(os.path.join(task_dir, 'MEMORY.md'), 'w') as f:
-        f.write(memory_content)
-
-    # README.md
-    readme_content = f"# {slug}\n\nTask hash: {h}\n\n{description or ''}\n"
-    with open(os.path.join(task_dir, 'README.md'), 'w') as f:
-        f.write(readme_content)
-
-    # Move inbox source if requested
-    inbox_info = ''
+    """Create through the canonical Phase 3 bootstrap and projection writer."""
+    slug = re.sub(r"[^a-z0-9-]", "", name.lower().replace(" ", "-")).strip("-") or "task"
+    # Validate all refusal-producing inputs before touching the configured root.
+    inbox_source = None
     if from_inbox:
-        inbox_path = os.path.join(TASKS_ROOT, 'inbox', from_inbox)
-        if not os.path.exists(inbox_path):
-            print(f"WARNING: inbox item not found: {inbox_path}")
-        else:
-            input_dir = os.path.join(task_dir, 'input')
-            if os.path.isfile(inbox_path):
-                _safe_move_file(inbox_path, os.path.join(input_dir, os.path.basename(inbox_path)))
-            else:
-                _safe_move_dir(inbox_path, os.path.join(input_dir, os.path.basename(from_inbox)))
-            inbox_info = f"\n  inbox source moved to input/: {from_inbox}"
-
-    _run_update_index()
-    print(f"Created task:\n  hash={h}\n  dir={task_dir}{inbox_info}")
+        inbox_source = (Path(TASKS_ROOT) / "inbox" / from_inbox).resolve()
+        try:
+            inbox_source.relative_to(Path(TASKS_ROOT).resolve())
+        except ValueError:
+            return _legacy_bypass("create", "inbox source escapes authorized task root")
+    root_path = Path(TASKS_ROOT)
+    duplicates = _exact_name_matches(slug)
+    if root_path.is_dir() and not duplicates:
+        duplicates = [str(path) for path in root_path.iterdir() if path.is_dir() and f".{slug}-" in path.name]
+    if duplicates and not allow_duplicate:
+        return _phase3_emit({"schema": "error-result", "version": "v1", "ok": False,
+                             "code": "CAS_CONFLICT", "error_code": "CAS_CONFLICT",
+                             "message": f"Task with exact name already exists: {slug}",
+                             "details": {"duplicates": duplicates}, "artifact_refs": [],
+                             "write_set": [], "mutation_applied": False, "exit_code": 1})
+    parent_dir = _resolve_parent(parent) if parent else None
+    h = hash6()
+    directory = f"{datetime.now().strftime('%Y%m%d-%H%M%S')}.{slug}-{h}"
+    task_dir = Path(parent_dir) / "subtasks" / directory if parent_dir else Path(TASKS_ROOT) / directory
+    creation_model, model_source, creation_provider, provider_source = _resolve_creation_model(model, provider)
+    metadata = {"legacy_name": slug, "legacy_hash": h, "model": creation_model, "provider": creation_provider, "model_source": model_source, "provider_source": provider_source}
+    if parent_dir:
+        parent_meta = Path(parent_dir) / ".hermes-task.json"
+        if parent_meta.is_file():
+            parent_value = json.loads(parent_meta.read_text(encoding="utf-8"))
+            metadata["parent_hash"] = parent_value.get("hash")
+        metadata.update({"parent_path": os.path.relpath(parent_dir, TASKS_ROOT), "is_subtask": True, "depth": 1})
+    contract = {"schema": "task-contract", "version": "v1", "task_id": f"{slug}-{h}", "title": slug, "description": description or "", "execution_state": "PENDING", "acceptance_state": "PENDING", "epoch": 0, "steps": ["phase-1", "phase-2", "phase-3"], "metadata": metadata}
+    if parent_dir and metadata.get("parent_hash"):
+        parent_contract_path = Path(parent_dir) / "task-contract.yaml"
+        if parent_contract_path.is_file():
+            from schema.core import parse_document
+            parent_contract = parse_document(parent_contract_path.read_text(encoding="utf-8"), "task-contract")
+            contract["parent_task_id"] = parent_contract["task_id"]
+    auxiliary_files = {
+        "README.md": f"# {slug}\n\nTask hash: {h}\n\n{description or ''}\n",
+        "MEMORY.md": f"Task identity: {slug} ({h}).\n",
+        "CHANGELOG.md": f"# CHANGELOG.md -- {h}\n",
+    }
+    try:
+        creation_actor = _phase3_actor(model=creation_model, provider=creation_provider)
+    except (OSError, TypeError, ValueError) as exc:
+        return _phase3_emit({"schema": "error-result", "version": "v1", "ok": False,
+                             "code": "IDENTITY_MISMATCH", "error_code": "IDENTITY_MISMATCH",
+                             "message": str(exc), "details": {"read_only": True},
+                             "artifact_refs": [], "evidence": [], "write_set": [],
+                             "mutation_applied": False, "readback": False, "exit_code": 2})
+    result = _phase3_service(task_dir).bootstrap(
+        contract, actor=creation_actor,
+        auxiliary_dirs=["input", "output/docs", "output/logs", "cache", "scripts", "tmp"],
+        auxiliary_files=auxiliary_files, inbox_source=inbox_source,
+    )
+    if not result.get("readback"):
+        return _phase3_emit(result)
+    print(f"Created task:\n  hash={h}\n  dir={task_dir}")
     return True
 
 
@@ -891,78 +781,36 @@ def cmd_accept(inbox_item, name=None):
     If inbox_item is a directory, its contents are merged into input/.
     If name is not given, derive from the inbox item name.
     """
-    inbox_path = os.path.join(TASKS_ROOT, 'inbox', inbox_item)
-    if not os.path.exists(inbox_path):
-        print(f"Inbox item not found: {inbox_path}")
-        return False
-    if not name:
-        name = _derive_name(inbox_item)
-    return cmd_create(name, from_inbox=inbox_item)
+    return _legacy_bypass("accept")
 
 
 def cmd_decline(inbox_item, reason=''):
     """Move an inbox item to declined/ with a DECLINED.md stub."""
-    inbox_path = os.path.join(TASKS_ROOT, 'inbox', inbox_item)
-    if not os.path.exists(inbox_path):
-        print(f"Inbox item not found: {inbox_path}")
-        return False
-
-    ts = datetime.now().strftime('%Y%m%d-%H%M%S')
-    declined_dir = os.path.join(TASKS_ROOT, 'declined')
-    os.makedirs(declined_dir, exist_ok=True)
-    # Use basename to prevent path injection from inbox_item containing separators
-    safe_name = os.path.basename(inbox_item)
-    dest = os.path.join(declined_dir, f"{ts}.{safe_name}")
-    if os.path.isfile(inbox_path):
-        _safe_move_file(inbox_path, dest)
-        # For files: DECLINED.md is a sibling, not a child
-        declined_md = os.path.join(declined_dir, f"{ts}.DECLINED-{safe_name}.md")
-        with open(declined_md, 'w') as f:
-            f.write(f"# Declined: {inbox_item}\n\nDate: {datetime.now().strftime('%Y-%m-%d %H:%M')}\n\nReason: {reason}\n")
-    else:
-        _safe_move_dir(inbox_path, dest)
-        # For directories: DECLINED.md goes inside
-        with open(os.path.join(dest, 'DECLINED.md'), 'w') as f:
-            f.write(f"# Declined: {inbox_item}\n\nDate: {datetime.now().strftime('%Y-%m-%d %H:%M')}\n\nReason: {reason}\n")
-    print(f"Declined: {inbox_item} -> declined/{ts}.{safe_name}")
-    return True
+    return _legacy_bypass("decline")
 
 
 # ── status / view / reset ─────────────────────────────────────────
 
 def cmd_status(hash_or_dir, new_status, reason=''):
-    """Update the ## Status line in TASK.md."""
+    """Compatibility status forward; projection files are never edited here."""
     task_dir = _resolve_task_dir(hash_or_dir)
     if not task_dir:
-        print(f"Task not found: {hash_or_dir}")
+        _legacy_bypass("status", f"Task not found: {hash_or_dir}")
         return False
-    task_md = os.path.join(task_dir, 'TASK.md')
-    if not os.path.exists(task_md):
-        print(f"TASK.md not found: {task_md}")
-        return False
-
-    content = open(task_md, encoding='utf-8').read()
-    valid = ['active', 'paused', 'completed', 'cancelled', 'failed',
-             'pending', 'claimed', 'in_progress', 'pending_review', 'done']
-    if new_status not in valid:
-        print(f"Invalid status '{new_status}'. Valid: {', '.join(valid)}")
-        return False
-
-    suffix = f" — {reason}" if reason else ""
-    replacement = f"{new_status}{suffix}"
-    new_content = re.sub(
-        r'(^## Status\s*\n\s*).+',
-        lambda m: m.group(1) + replacement,
-        content, count=1, flags=re.MULTILINE)
-    if new_content == content:
-        new_content = content.rstrip() + f"\n\n## Status\n\n{replacement}\n"
-    with open(task_md, 'w') as f:
-        f.write(new_content)
-
-    _run_update_index()
-    print(f"Status updated: {new_status}{suffix}")
-    print(f"  task: {task_dir}")
-    return True
+    service = _phase3_service(task_dir)
+    if not service.canonical:
+        return _phase3_emit(service.legacy_refusal("status"))
+    from phase3 import invoke
+    try:
+        status_actor = _phase3_actor()
+    except (OSError, TypeError, ValueError) as exc:
+        return _phase3_emit({"schema": "error-result", "version": "v1", "ok": False,
+                             "code": "IDENTITY_MISMATCH", "error_code": "IDENTITY_MISMATCH",
+                             "message": str(exc), "details": {"read_only": True},
+                             "artifact_refs": [], "evidence": [], "write_set": [],
+                             "mutation_applied": False, "readback": False, "exit_code": 2})
+    result = invoke(service, "status", new_status=new_status, actor=status_actor, reason=reason)
+    return _phase3_emit(result)
 
 
 def cmd_view(hash_or_dir):
@@ -974,10 +822,12 @@ def cmd_view(hash_or_dir):
     readme = os.path.join(task_dir, 'README.md')
     task_md = os.path.join(task_dir, 'TASK.md')
     if os.path.exists(readme):
-        print(open(readme, encoding='utf-8').read())
+        with open(readme, encoding="utf-8") as handle:
+            print(handle.read())
         print("---")
     if os.path.exists(task_md):
-        print(open(task_md, encoding='utf-8').read())
+        with open(task_md, encoding="utf-8") as handle:
+            print(handle.read())
     children = _find_child_task_dirs(task_dir)
     if children:
         print("---\nSubtasks:")
@@ -987,43 +837,11 @@ def cmd_view(hash_or_dir):
 
 
 def cmd_reset(hash_or_dir, hard=True):
-    """Reset a task: clear output/ (hard), reset checkboxes, set status to active."""
+    """Fail closed: reset has no Phase 3 write-set yet."""
     task_dir = _resolve_task_dir(hash_or_dir)
     if not task_dir:
-        print(f"Task not found: {hash_or_dir}")
-        return False
-
-    # 1. Clear output/ + tmp/ (hard mode)
-    output_dir = os.path.join(task_dir, 'output')
-    if hard and os.path.isdir(output_dir):
-        shutil.rmtree(output_dir)
-        os.makedirs(output_dir, exist_ok=True)
-        for sub in ['docs', 'logs']:
-            os.makedirs(os.path.join(output_dir, sub), exist_ok=True)
-        print(f"  Cleared output/")
-    tmp_dir = os.path.join(task_dir, 'tmp')
-    if hard and os.path.isdir(tmp_dir):
-        shutil.rmtree(tmp_dir)
-        os.makedirs(tmp_dir, exist_ok=True)
-        print(f"  Cleared tmp/")
-
-    # 2. Reset checkboxes [x] → [ ] (preserve [x] DONE:)
-    task_md = os.path.join(task_dir, 'TASK.md')
-    if os.path.exists(task_md):
-        content = open(task_md, encoding='utf-8').read()
-        new_content = re.sub(r'- \[x\](?!\s*DONE:)', '- [ ]', content)
-        with open(task_md, 'w') as f:
-            f.write(new_content)
-        if new_content != content:
-            print(f"  Reset checkboxes [x] → [ ]")
-
-    # 3. Reset status to active
-    h = _task_hash_from_dir(task_dir) or ''
-    cmd_status(task_dir, 'active')
-
-    _run_update_index()
-    print(f"Reset complete: {task_dir}")
-    return True
+        return _legacy_bypass("reset", f"Task not found: {hash_or_dir}")
+    return _phase3_emit(_phase3_service(task_dir).legacy_refusal("reset"))
 
 
 def main():
@@ -1083,13 +901,25 @@ new commands:
     }
     fn = actions.get(args.action)
     ok = fn() if fn else False
-    sys.exit(0 if ok else 1)
+    sys.exit(_PHASE3_EXIT if not ok else 0)
 
 
 # Canonical command functions participate even when called by task_api/importers.
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 from task_write_lock import guarded as _writer_guarded
+
+# Refusals and Q-mode reads must return before the compatibility writer lease is
+# even opened. Canonical Phase 3 mutations acquire their own lease after
+# validation; wrapping those entrypoints here would create a lock for a request
+# that is required to be zero-mutation.
+_NO_OUTER_LEASE = {
+    'cmd_reindex', 'cmd_list', 'cmd_view', 'cmd_status', 'cmd_reset',
+    'cmd_init', 'cmd_export', 'cmd_import', 'cmd_rebuild', 'cmd_accept',
+    'cmd_decline', 'cmd_ensure_all', '_legacy_cmd_create', 'cmd_create',
+}
 for _command_name, _command in list(globals().items()):
-    if _command_name.startswith('cmd_') and callable(_command):
+    if _command_name.startswith('cmd_') and callable(_command) and _command_name not in _NO_OUTER_LEASE:
         globals()[_command_name] = _writer_guarded(lambda: TASKS_ROOT)(_command)
 
 if __name__ == '__main__':

@@ -1,0 +1,1 @@
+{"schema":"handoff-budget","version":"v1","handoff_id":"handoff-001","task_id":"task-001","epoch":2,"reason":"BUDGET_EXHAUSTED","remaining_rounds":2,"remaining_tokens":500,"deadline":"2026-01-01T01:00:00Z","next_action":"resume review","bounded":true}

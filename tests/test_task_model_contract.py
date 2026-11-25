@@ -6,13 +6,18 @@ import tempfile
 import unittest
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
 MANAGE = ROOT / "skills" / "task-framework" / "scripts" / "manage_task.py"
 
 
 class TaskModelContractTests(unittest.TestCase):
     def create_task(self, env, *extra):
+        env = env.copy()
+        env.update({
+            "HERMES_SESSION_ID": "test-session",
+            "HERMES_DISPATCH_ID": "test-dispatch",
+            "HERMES_MODEL_RESOLVER": "test-resolver",
+        })
         subprocess.run(
             [sys.executable, str(MANAGE), "create", "model-contract", *extra],
             env=env, check=True, capture_output=True, text=True,

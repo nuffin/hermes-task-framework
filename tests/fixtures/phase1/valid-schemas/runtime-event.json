@@ -1,0 +1,1 @@
+{"schema":"runtime-event","version":"v1","event_id":"event-001","task_id":"task-001","step_id":"step-001","epoch":2,"event_type":"EXECUTION_RECORDED","occurred_at":"2026-01-01T00:00:00Z","actor":{"session_id":"session-a"},"payload":{"status":"SUCCEEDED"},"source_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}

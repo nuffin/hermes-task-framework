@@ -1,0 +1,1 @@
+{"schema":"step-brief","version":"v1","task_id":"task-001","step_id":"step-001","title":"Run checks","objective":"Validate fixtures","epoch":2,"acceptance":["all tests pass"]}

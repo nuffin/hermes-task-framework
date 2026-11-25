@@ -1,0 +1,1 @@
+{"schema":"command-contract","version":"v1","command":"task_api completion-check","planned":true,"implemented":false,"cli_available":false,"args":{"task":"ABS_TASK"},"read_paths":["ABS_TASK/task-contract.yaml","ABS_TASK/runtime/state/events.jsonl"],"write_paths":[],"mode":"Q","errors":["SCHEMA_INVALID","DIGEST_MISMATCH"],"receipt_kind":"","event_type":""}

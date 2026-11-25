@@ -1,0 +1,1 @@
+{"schema":"error-result","version":"v1","ok":false,"code":"BLOCKED","error_code":"BLOCKED","message":"budget exhausted","details":{"retryable":true},"artifact_refs":["runtime/state/events.jsonl"],"mutation_applied":false,"exit_code":13}

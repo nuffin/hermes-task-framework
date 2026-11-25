@@ -3,16 +3,18 @@
 Not a sandbox: arbitrary editors and third-party writers do not participate.
 """
 import contextlib
+
 try:
     import fcntl
 except ImportError:  # Preserve existing non-POSIX canonical command support.
     fcntl = None
+
 import functools
 import os
-from pathlib import Path
 import subprocess
-
 import threading
+from pathlib import Path
+
 
 class _ThreadHeld(threading.local):
     def __init__(self):
@@ -27,13 +29,10 @@ def _held():
 
 def lock_path(root):
     root = Path(root).resolve()
-    if not (root / '.git').exists():
-        return None
-    output = subprocess.run(['git', '-C', str(root), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
-                            capture_output=True, text=True, check=True, timeout=10)
-    directory = Path(output.stdout.strip()) / 'task-sync'
-    directory.mkdir(mode=0o700, exist_ok=True)
-    return directory / 'writer.lock'
+    scope = root
+    while scope.parent.name == 'subtasks':
+        scope = scope.parent.parent
+    return scope.parent / '.task-framework-runtime.lock'
 
 
 @contextlib.contextmanager
@@ -41,10 +40,25 @@ def task_writer_lock(root, reentrant=True):
     if fcntl is None:
         yield None
         return
-    path = lock_path(root)
-    if path is None:
-        yield None
-        return
+    root_path = Path(root).resolve()
+    path = lock_path(root_path)
+    if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
+        raise ValueError(f'writer lock must be a regular unlinked file: {path}')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # The cross-machine compatibility bridge keeps its scratch namespace in
+    # the Git common directory. Its namespace is not the writer lease; create
+    # it without reverting the canonical lease to the old second lock.
+    git_entry = root_path / '.git'
+    if git_entry.exists():
+        try:
+            common = subprocess.run(
+                ['git', '-C', str(root_path), 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+                capture_output=True, text=True, check=True, timeout=10,
+            ).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            common = ''
+        if common:
+            (Path(common) / 'task-sync').mkdir(mode=0o700, exist_ok=True)
     if path in _held():
         if not reentrant:
             raise ValueError('task writer lock busy')

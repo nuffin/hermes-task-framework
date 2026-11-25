@@ -6,7 +6,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
 MANAGE = ROOT / "skills" / "task-framework" / "scripts" / "manage_task.py"
 API = ROOT / "skills" / "task-framework" / "scripts" / "task_api.py"
@@ -19,6 +18,13 @@ class TaskApiTests(unittest.TestCase):
         self.env = os.environ.copy()
         self.env["HERMES_TASKS_ROOT"] = str(self.tasks_root)
         self.env.pop("HERMES_TASKS_DIR", None)
+        self.env.update({
+            "HERMES_SESSION_ID": "test-session",
+            "HERMES_DISPATCH_ID": "test-dispatch",
+            "HERMES_INFERENCE_MODEL": "test/model",
+            "HERMES_INFERENCE_PROVIDER": "test-provider",
+            "HERMES_MODEL_RESOLVER": "test-resolver",
+        })
         subprocess.run(
             [sys.executable, str(MANAGE), "create", "adapter-api-test", "--desc", "Stable adapter API test"],
             env=self.env,
@@ -55,19 +61,31 @@ class TaskApiTests(unittest.TestCase):
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0]["hash"], self.task_hash)
 
-    def test_set_and_get_extension_metadata(self):
-        value = '["ticket-1", "ticket-2"]'
-        self.run_api("set-extension", self.task_hash, "ticket", "related_tickets", value)
-        result = json.loads(
-            self.run_api("get-extension", self.task_hash, "ticket", "related_tickets").stdout
+    def test_search_diagnoses_legacy_entries_without_aborting(self):
+        legacy = self.tasks_root / "20260101-000000.legacy-entry-a1b2c3"
+        legacy.mkdir()
+        (legacy / "TASK.md").write_text(
+            "# Task: legacy-entry\\n\\n## Status\\n\\nactive\\n\\n"
+            "## Goal\\n\\nLegacy search target\\n",
+            encoding="utf-8",
         )
-        self.assertEqual(result, ["ticket-1", "ticket-2"])
+        results = json.loads(self.run_api("search", "legacy search").stdout)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["error_code"], "LEGACY_ONLY")
+        self.assertEqual(results[0]["diagnosis"]["code"], "LEGACY_ONLY")
+        self.assertFalse(results[0]["diagnosis"]["mutation_applied"])
+        self.assertFalse(results[0]["diagnosis"]["readback"])
+
+        value = '["ticket-1", "ticket-2"]'
+        result = self.run_api("set-extension", self.task_hash, "ticket", "related_tickets", value, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)["code"], "NOT_IMPLEMENTED")
         metadata = json.loads((self.task_dir / ".hermes-task.json").read_text())
-        self.assertEqual(metadata["extensions"]["ticket"]["related_tickets"], result)
+        self.assertNotIn("ticket", metadata.get("extensions", {}))
 
     def test_missing_task_returns_structured_error(self):
         result = self.run_api("describe", "ffffff", check=False)
-        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.returncode, 69)
         self.assertIn("task not found", json.loads(result.stderr)["error"])
 
     def test_ambiguous_name_returns_candidates_instead_of_selecting_first(self):
@@ -76,7 +94,7 @@ class TaskApiTests(unittest.TestCase):
             env=self.env, check=True, capture_output=True, text=True,
         )
         result = self.run_api("describe", "adapter-api-test", check=False)
-        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.returncode, 13)
         self.assertIn("ambiguous task identifier", json.loads(result.stderr)["error"])
 
 

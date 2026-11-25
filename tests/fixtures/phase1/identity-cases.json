@@ -1,0 +1,1 @@
+{"receipt_identity":{"receipt_id":"receipt-identity-001","attempt_id":"attempt-001","task_id":"task-001","epoch":2},"dispatches":[{"process_id":"process-a","session_id":"session-a","dispatch_id":"dispatch-a","role":"author"},{"process_id":"process-b","session_id":"session-b","dispatch_id":"dispatch-b","role":"reviewer"}],"same_model_allowed":true,"identities_distinct":true}

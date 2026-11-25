@@ -7,7 +7,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
 MANAGE = ROOT / "skills" / "task-framework" / "scripts" / "manage_task.py"
 INTEGRITY = ROOT / "skills" / "task-artifact-integrity" / "scripts" / "task_integrity.py"
@@ -20,6 +19,13 @@ class TaskIntegrityTests(unittest.TestCase):
         self.tasks_root.mkdir()
         self.env = os.environ.copy()
         self.env["HERMES_TASKS_ROOT"] = str(self.tasks_root)
+        self.env.update({
+            "HERMES_SESSION_ID": "test-session",
+            "HERMES_DISPATCH_ID": "test-dispatch",
+            "HERMES_INFERENCE_MODEL": "test/model",
+            "HERMES_INFERENCE_PROVIDER": "test-provider",
+            "HERMES_MODEL_RESOLVER": "test-resolver",
+        })
         subprocess.run(
             [sys.executable, str(MANAGE), "create", "integrity-test", "--desc", "Integrity fixture"],
             env=self.env,
@@ -42,6 +48,20 @@ class TaskIntegrityTests(unittest.TestCase):
             text=True,
         )
 
+    def assert_structured_refusal(self, process: subprocess.CompletedProcess[str]) -> dict:
+        self.assertNotEqual(process.returncode, 0)
+        refusal = json.loads(process.stdout)
+        self.assertEqual(refusal["schema"], "error-result")
+        self.assertEqual(refusal["version"], "v1")
+        self.assertFalse(refusal["ok"])
+        self.assertIn(refusal["code"], {"BLOCKED", "LEGACY_ONLY", "LEGACY_NOT_CANONICAL", "NOT_IMPLEMENTED"})
+        self.assertEqual(refusal["error_code"], refusal["code"])
+        self.assertEqual(refusal["write_set"], [])
+        self.assertFalse(refusal["mutation_applied"])
+        self.assertNotIn("path", refusal)
+        self.assertEqual(refusal["exit_code"], process.returncode)
+        return refusal
+
     def test_audit_accepts_complete_task(self):
         result = json.loads(self.run_integrity("audit", self.task_hash).stdout)
         self.assertTrue(result["ok"])
@@ -50,9 +70,7 @@ class TaskIntegrityTests(unittest.TestCase):
     def test_audit_rejects_missing_canonical_file(self):
         (self.task_dir / "MEMORY.md").unlink()
         process = self.run_integrity("audit", self.task_hash, check=False)
-        self.assertEqual(process.returncode, 1)
-        result = json.loads(process.stdout)
-        self.assertIn("missing canonical file: MEMORY.md", result["errors"])
+        self.assert_structured_refusal(process)
 
     def test_audit_flags_runtime_index_mismatch(self):
         runtime = self.task_dir / "runtime"
@@ -69,10 +87,7 @@ class TaskIntegrityTests(unittest.TestCase):
         )
         unregistered = runtime / "20260928-unregistered"
         unregistered.mkdir()
-        result = json.loads(self.run_integrity("audit", self.task_hash, check=False).stdout)
-        self.assertFalse(result["ok"])
-        self.assertTrue(any("orphan entry" in error for error in result["errors"]))
-        self.assertTrue(any("not registered" in warning for warning in result["warnings"]))
+        self.assert_structured_refusal(self.run_integrity("audit", self.task_hash, check=False))
 
     def test_audit_accepts_consistent_runtime_index(self):
         runtime = self.task_dir / "runtime"
@@ -84,8 +99,7 @@ class TaskIntegrityTests(unittest.TestCase):
             "| 20260928-demo-item | done | demo | 2026-09-28 12:00 |\n",
             encoding="utf-8",
         )
-        result = json.loads(self.run_integrity("audit", self.task_hash).stdout)
-        self.assertTrue(result["ok"])
+        self.assert_structured_refusal(self.run_integrity("audit", self.task_hash, check=False))
 
     def test_manifest_compare_detects_changes(self):
         destination = Path(self.temp.name) / "destination"
@@ -113,9 +127,7 @@ class TaskIntegrityTests(unittest.TestCase):
         outside.write_text("outside\n", encoding="utf-8")
         (self.task_dir / "input" / "external").symlink_to(outside)
         process = self.run_integrity("symlinks", self.task_hash, check=False)
-        self.assertEqual(process.returncode, 1)
-        result = json.loads(process.stdout)
-        self.assertEqual(result["rejected"][0]["reason"], "absolute target")
+        self.assert_structured_refusal(process)
 
 
 if __name__ == "__main__":

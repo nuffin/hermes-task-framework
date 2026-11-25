@@ -1,0 +1,3 @@
+# LOG
+
+Fixture execution recorded.

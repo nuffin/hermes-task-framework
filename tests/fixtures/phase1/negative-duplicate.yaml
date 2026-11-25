@@ -1,0 +1,8 @@
+schema: task-contract
+version: v1
+task_id: x
+task_id: duplicate
+execution_state: PENDING
+acceptance_state: PENDING
+epoch: 0
+auto_complete: false

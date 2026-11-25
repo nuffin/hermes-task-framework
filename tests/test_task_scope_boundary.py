@@ -1,10 +1,10 @@
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-
 
 ROOT = Path(__file__).resolve().parents[1]
 MANAGE = ROOT / "skills" / "task-framework" / "scripts" / "manage_task.py"
@@ -18,6 +18,13 @@ class TaskScopeBoundaryTests(unittest.TestCase):
     def create_task(self, root: Path) -> Path:
         environment = os.environ.copy()
         environment["HERMES_TASKS_ROOT"] = str(root)
+        environment.update({
+            "HERMES_SESSION_ID": "test-session",
+            "HERMES_DISPATCH_ID": "test-dispatch",
+            "HERMES_INFERENCE_MODEL": "test/model",
+            "HERMES_INFERENCE_PROVIDER": "test-provider",
+            "HERMES_MODEL_RESOLVER": "test-resolver",
+        })
         subprocess.run(
             [sys.executable, str(MANAGE), "create", "scope-boundary"],
             env=environment,
@@ -36,13 +43,22 @@ class TaskScopeBoundaryTests(unittest.TestCase):
 
             environment = os.environ.copy()
             environment["HERMES_TASKS_ROOT"] = str(root)
-            subprocess.run(
+            environment.update({
+                "HERMES_SESSION_ID": "test-session",
+                "HERMES_DISPATCH_ID": "test-dispatch",
+                "HERMES_INFERENCE_MODEL": "test/model",
+                "HERMES_INFERENCE_PROVIDER": "test-provider",
+                "HERMES_MODEL_RESOLVER": "test-resolver",
+            })
+            result = subprocess.run(
                 [sys.executable, str(MANAGE), "reset", str(task)],
                 env=environment,
-                check=True,
+                check=False,
                 capture_output=True,
                 text=True,
             )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(json.loads(result.stdout)["code"], "NOT_IMPLEMENTED")
 
             self.assertTrue((task / "input").is_dir())
             self.assertTrue((task / "output" / "docs").is_dir())

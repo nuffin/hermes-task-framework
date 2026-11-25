@@ -13,7 +13,11 @@ Auto mode (no args):
     3. Execute Phase(s) until the next concrete BREAK or end of list
 """
 
-import sys, os, subprocess, re
+import json
+import os
+import re
+import subprocess
+import sys
 from pathlib import Path
 
 TASK_DIR = Path(__file__).resolve().parent
@@ -35,7 +39,7 @@ def run_script(name, label):
     print(f"\n{'='*60}")
     print(f"  {label}")
     print(f"{'='*60}")
-    return subprocess.run([PY, path], cwd=TASK_DIR).returncode == 0
+    return subprocess.run([PY, path], check=False, cwd=TASK_DIR).returncode == 0
 
 
 def phase1():
@@ -50,34 +54,57 @@ def phase3():
     # Example: inline call with generate_timeline_chart
     cmd = [
         PY, "-c",
-        "import sys, os; "
+        ("import sys, os; "
         "sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), \"scripts\")); "
         "from utils.timeline import generate_timeline_chart; "
-        "generate_timeline_chart('COMPOSITING.md', 'timeline-chart-xxxxxx/timeline_chart.txt', format='both')"
+        "generate_timeline_chart('COMPOSITING.md', 'timeline-chart-xxxxxx/timeline_chart.txt', format='both')")
     ]
     print(f"\n{'='*60}")
-    print(f"  Phase 3: Timeline Chart Preview")
+    print("  Phase 3: Timeline Chart Preview")
     print(f"{'='*60}")
-    return subprocess.run(cmd, cwd=TASK_DIR).returncode == 0
+    return subprocess.run(cmd, check=False, cwd=TASK_DIR).returncode == 0
+
+
+def _not_implemented(phase):
+    """Return a side-effect-free result for phases outside this boundary."""
+    return {
+        "schema": "error-result",
+        "version": "v1",
+        "ok": False,
+        "code": "NOT_IMPLEMENTED",
+        "error_code": "NOT_IMPLEMENTED",
+        "message": f"{phase} is not implemented; {phase} NOT_RUN",
+        "details": {"phase": phase, "subprocess": False},
+        "artifact_refs": [],
+        "evidence": [f"{phase} NOT_RUN"],
+        "write_set": [],
+        "mutation_applied": False,
+        "readback": False,
+        "exit_code": 69,
+    }
 
 
 def phase4():
-    return run_script("composite.py", "Phase 4: Compositing")
+    """Phase 4 belongs to a later boundary and must never execute here."""
+    return _not_implemented("Phase 4")
 
 
 def phase5():
-    print("  ⏭  Phase 5 not implemented yet — skipping")
-    return True
+    result = _not_implemented("Phase 5")
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    return False
 
 
 def phase6():
-    print("  ⏭  Phase 6 not implemented yet — skipping")
-    return True
+    result = _not_implemented("Phase 6")
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    return False
 
 
 def phase7():
-    print("  ⏭  Phase 7 not implemented yet — skipping")
-    return True
+    result = _not_implemented("Phase 7")
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    return False
 
 
 PHASES = {
@@ -100,10 +127,9 @@ def parse_checklist():
 
 
 def mark_done(line_idx, lines):
-    lines[line_idx] = lines[line_idx].replace("- [ ]", "- [x]", 1)
-    with open(TASK_MD, 'w') as f:
-        f.writelines(lines)
-    return lines
+    """Legacy projection writes are prohibited; completion is a core event."""
+    print(json.dumps({"schema": "error-result", "version": "v1", "ok": False, "code": "NOT_IMPLEMENTED", "message": "run.py cannot write TASK.md; use guarded completion API", "details": {}, "artifact_refs": [], "write_set": [], "mutation_applied": False, "readback": False, "exit_code": 69}))
+
 
 
 def find_phase_num(text):
@@ -122,46 +148,8 @@ def is_template_break(text):
 # ── Auto mode ──
 
 def run_auto():
-    items, lines = parse_checklist()
-    unchecked = [(idx, txt) for idx, txt, chk in items if not chk]
-    if not unchecked:
-        print("✅ All checklist items completed!")
-        return True
-
-    idx, txt = unchecked[0]
-    print(f"📋 First unchecked: {txt}")
-
-    if is_break(txt) and not is_template_break(txt):
-        print(f"  ⏸  Paused at BREAK: {txt}")
-        return True
-
-    for idx, txt in unchecked:
-        if is_template_break(txt):
-            print("  ⏭  Ignoring optional template BREAK")
-            continue
-        if is_break(txt):
-            print(f"  ⏸  Stopping at BREAK: {txt}")
-            return True
-        pnum = find_phase_num(txt)
-        if pnum is None:
-            print(f"  ⏭  Skipping (not a phase): {txt}")
-            continue
-        phase_key = f"phase{pnum}"
-        fn = PHASES.get(phase_key)
-        if fn is None:
-            print(f"  ❌ No runner for {phase_key}")
-            continue
-        print(f"\n  ▶  Running {phase_key}...")
-        ok = fn()
-        if not ok:
-            print(f"  ❌ {phase_key} failed!")
-            return False
-        lines = mark_done(idx, lines)
-
-    print(f"\n{'='*60}")
-    print(f"  ✅ Auto-run complete")
-    print(f"{'='*60}")
-    return True
+    """Refuse legacy auto execution before reading or writing projections."""
+    return _not_implemented("legacy run-auto")
 
 
 def cmd_list():
@@ -177,13 +165,17 @@ def main():
         if cmd == "list":
             cmd_list()
             return 0
-        fn = PHASES.get(cmd)
-        if fn:
-            return 0 if fn() else 1
-        print(f"❌ Unknown: {cmd}\n")
-        print(__doc__)
-        return 1
-    return 0 if run_auto() else 1
+        if cmd == "phase4":
+            result = phase4()
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            return int(result["exit_code"])
+        result = _not_implemented(f"legacy {cmd}")
+        result["details"]["command"] = cmd
+        print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+        return int(result["exit_code"])
+    result = _not_implemented("legacy run-auto")
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    return int(result["exit_code"])
 
 
 if __name__ == "__main__":

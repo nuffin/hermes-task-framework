@@ -1,7 +1,7 @@
 ---
 author: Hauzer S. Lee
 category: software-development
-description: Manage paired MEMORY.md/CHANGELOG.md and runtime/ execution-state formats in flat or nested directory contexts.
+description: Own directory memory and changelog formats without owning task runtime state.
 license: MIT
 metadata:
   hermes:
@@ -14,17 +14,16 @@ metadata:
     - directory-context
     - hierarchical-memory
     - task-framework
-    - runtime-state
     relations:
     - type: complemented_by
       target: task-context-storage
       properties:
-        reason: task-context-storage defines which persistence layer owns each fact
+        reason: task-context-storage routes facts among persistence layers; this skill owns directory formats and hierarchy
         strength: strong
     - type: complemented_by
       target: task-framework
       properties:
-        reason: task-framework owns runtime/ item lifecycle (create/complete/block); this skill owns runtime/ file formats
+        reason: task-framework owns task lifecycle and control-plane facts; this skill owns memory/changelog/context representation
         strength: strong
 name: compact-directory-memory
 platforms:
@@ -35,20 +34,37 @@ version: 3.1.0
 
 # Compact Directory Memory
 
-The authoritative format and maintenance skill for paired `MEMORY.md` and `CHANGELOG.md` files — and for `runtime/` execution-state file formats — inside projects, tasks, and other directory-managed entities.
+Use this skill for the format, hierarchy, read/write timing, and fact-compression rules of directory context: `MEMORY.md`, `CHANGELOG.md`, and nested `memories/` directories. It keeps durable context compact without turning context files into task runtime state.
 
-`task-framework` decides when task context must be loaded. This skill owns how directory context is structured, formatted, created, read, updated, and verified.
+`task-framework` owns task lifecycle and control-plane operations. Canonical runtime facts are the task contract, accepted events, reducer output, receipts, and evidence; this skill does not replace or reproduce that pipeline.
+
+## Scope and ownership boundary
+
+This skill owns only:
+
+- `MEMORY.md` and `CHANGELOG.md` content formats;
+- flat and hierarchical directory layout, including `memories/`;
+- when context is read and when stable facts or history are written;
+- compression and routing of durable facts versus chronological observations.
+
+This skill does not own task creation, lifecycle, canonical status, checklists, runtime indexes, event appends, reducers, receipts, evidence, authorization, CAS, journals, recovery, or final acceptance. It does not treat `MEMORY.md`, `CHANGELOG.md`, `TASK.md`, `TASKS.md`, metadata, `INDEX`, or inbox views as canonical runtime facts. Human-facing files are context or projections unless an explicitly cited runtime contract says otherwise.
+
+For lifecycle, projection, guarded mutation, receipt/readback, and recovery rules, load [`task-framework/SKILL.md`](../task-framework/SKILL.md) and the applicable references:
+
+- [`canonical-runtime-contract.md`](../task-framework/references/canonical-runtime-contract.md)
+- [`lifecycle-and-state-machine.md`](../task-framework/references/lifecycle-and-state-machine.md)
+- [`command-and-legacy-reference.md`](../task-framework/references/command-and-legacy-reference.md)
 
 ## Context pair
 
 | File | Meaning | Update mode |
 |------|---------|-------------|
 | `MEMORY.md` | Stable expected-state facts, constraints, paths, interfaces, and conventions | Replace stale facts; keep compact |
-| `CHANGELOG.md` | Chronological operations, decisions, verification, failures, and next steps | Append; never rewrite history |
+| `CHANGELOG.md` | Chronological operations, decisions, observed verification, failures, and next steps | Append; never rewrite history |
 
-Transient runtime status never belongs in `MEMORY.md`. Record observed execution results in `CHANGELOG.md`.
+Transient runtime status never belongs in `MEMORY.md`. Execution history belongs in `CHANGELOG.md`, but a changelog entry is context history, not a runtime state transition, receipt, or completion claim.
 
-## MEMORY.md format
+## `MEMORY.md` format
 
 ```text
 <one declarative fact paragraph>
@@ -64,17 +80,18 @@ Transient runtime status never belongs in `MEMORY.md`. Record observed execution
 
 Rules:
 
-- One fact per paragraph, separated by `§` on its own line.
-- No headings, tables, tags, or frontmatter.
+- Write one fact per paragraph, separated by `§` on its own line.
+- Use no headings, tables, tags, or frontmatter.
 - Use declarative facts, not instructions.
 - Use `🔴` only for enforced invariants.
 - Remove or replace stale facts instead of retaining historical versions.
-- Prefer expected configuration over transient observations.
-- Keep reusable procedures in skills, not MEMORY.md.
+- Prefer expected configuration and durable constraints over transient observations.
+- Keep reusable procedures in skills, not `MEMORY.md`.
+- Do not write transient status, checklist progress, event claims, receipt claims, or acceptance claims here.
 
-## CHANGELOG.md format
+## `CHANGELOG.md` format
 
-Use chronological entries with the newest entry appended at the bottom:
+Append chronological entries with the newest entry at the bottom:
 
 ```markdown
 ## YYYY-MM-DD HH:MM:SS
@@ -87,7 +104,7 @@ Use chronological entries with the newest entry appended at the bottom:
 **Next step:** Exact continuation point for another session.
 ```
 
-Raw command output belongs in `output/logs/` or another log directory, not in CHANGELOG.md.
+Raw command output belongs in `output/logs/` or another log directory, not in `CHANGELOG.md`. A `CHANGELOG.md` entry records observed work; it does not authorize a mutation or establish canonical task status.
 
 ## Flat layout
 
@@ -97,123 +114,79 @@ Raw command output belongs in `output/logs/` or another log directory, not in CH
 └── CHANGELOG.md
 ```
 
-Use for one project, one task, or one cohesive entity.
+Use this for one project, task, subsystem, or other cohesive context entity. The layout does not grant this skill ownership of the entity's task lifecycle.
 
 ## Hierarchical layout
 
-Use when multiple sessions modify distinct subsystems under one long-running task or project:
+Use this when multiple sessions modify distinct subsystems under one long-running task or project:
 
 ```text
 <entity>/
-├── MEMORY.md                         # root index and cross-subsystem facts
-├── CHANGELOG.md                      # cross-subsystem chronological summaries
+├── MEMORY.md
+├── CHANGELOG.md
 └── memories/
     └── <sub-system>/
-        ├── MEMORY.md                 # subsystem-owned stable facts
-        └── CHANGELOG.md              # subsystem operations and verification
+        ├── MEMORY.md
+        └── CHANGELOG.md
 ```
 
-Subsystem names are lowercase kebab-case. Every subsystem directory must contain both files.
+Subsystem names are lowercase kebab-case. Every subsystem directory contains both files.
 
-### Root versus subsystem ownership
+### Root versus subsystem context
 
-- Root `MEMORY.md`: entity identity, subsystem index, cross-subsystem invariants, shared interfaces.
-- Root `CHANGELOG.md`: concise cross-subsystem summary with references to affected subsystem logs.
+- Root `MEMORY.md`: entity identity, context map, cross-subsystem facts, and shared interfaces.
+- Root `CHANGELOG.md`: concise cross-subsystem history with references to affected subsystem logs.
 - Subsystem `MEMORY.md`: facts owned only by that subsystem.
 - Subsystem `CHANGELOG.md`: detailed work history for that subsystem.
 
-Root files are indexes and syntheses, not copies of subsystem files.
-
-## Runtime execution state (`runtime/`)
-
-A task (or any directory-managed entity) may carry a `runtime/` directory of resumable execution state. Ownership is split: `task-framework` owns the item **lifecycle** (when to create a `runtime/<item>/`, when to mark it done or blocked, how subtasks nest their own `runtime/`); this skill owns the **file formats** below.
-
-```text
-<entity>/
-└── runtime/
-    ├── INDEX.md          # master index — one row per item
-    └── <item>/           # one dir per requirement / bugfix / phase
-        ├── TODO.md       # items to complete
-        ├── LOG.md        # append-only execution log
-        └── MEMORY.md     # discoveries made during execution
-```
-
-`runtime/` is not a delivery directory; it exists so a machine restart or context compression can resume from disk instead of chat history.
-
-### `TODO.md`
-
-Checklist of items, each phrased with its acceptance criterion:
-
-```markdown
-- [ ] <item>（<验收标准>）
-- [x] <completed item>
-```
-
-### `LOG.md`
-
-Append-only execution log — same semantics as `CHANGELOG.md`: append entries, never rewrite history. Entries are short lines of time + action + result (commands, commits, verification outcomes). Raw command output goes to `output/logs/`, not here.
-
-### item `MEMORY.md`
-
-Discoveries made during execution: paths, root causes, pitfalls, constraints. Follows the `MEMORY.md` format section above — compact `§`-separated declarative facts. Transient progress status belongs in `LOG.md` or `INDEX.md`, never here.
-
-### `INDEX.md`
-
-Master index and recovery snapshot — the first entry point after restart or context compression. One row per `runtime/<item>/`:
-
-```markdown
-| item | status | notes / blocked reason | last updated |
-|------|--------|------------------------|--------------|
-```
-
-- Status values: `done` / `todo` / `blocked`.
-- `blocked` rows must state the reason.
-- Every status change (completed, blocked) must be written back to this table in the same working session.
+Root files summarize and synthesize context; they are not a canonical task index, status store, checklist, event log, receipt, or evidence store. A `memories/` directory is a context hierarchy, not a second task control plane.
 
 ## Read protocol
 
-Before changing a hierarchical entity:
+Before changing a hierarchical context entity:
 
 1. Read root `MEMORY.md` completely.
 2. Read recent relevant root `CHANGELOG.md` entries.
-3. Identify the target subsystem.
-4. Read its `MEMORY.md` completely.
+3. Identify the target subsystem without expanding the task scope.
+4. Read that subsystem's `MEMORY.md` completely.
 5. Read recent relevant entries from its `CHANGELOG.md`.
+
+If the requested operation concerns task status, lifecycle, scope authorization, completion, reset, cleanup, or recovery, resolve the task-framework contract and event state before editing context files.
 
 ## Write protocol
 
-After a verified change:
+After a verified context change:
 
-1. Update subsystem `MEMORY.md` only if stable facts changed.
-2. Append subsystem `CHANGELOG.md` with operation, reason, artifacts, verification, blockers, and next step.
-3. Update root `MEMORY.md` only if the subsystem index or cross-subsystem facts changed.
+1. Update subsystem `MEMORY.md` only when stable facts changed.
+2. Append subsystem `CHANGELOG.md` with the operation, reason, artifacts, verification, blockers, and exact next step.
+3. Update root `MEMORY.md` only when cross-subsystem context changed.
 4. Append a concise root `CHANGELOG.md` summary naming affected subsystem logs.
+5. Do not infer task completion, canonical status, or lifecycle transition from these writes.
 
-## Tooling
+Keep the two channels distinct: stable expected state goes to `MEMORY.md`; chronological observed work goes to `CHANGELOG.md`. Do not copy transient runtime status into either file.
 
-Create or extend a hierarchical context:
+## Reset and cleanup boundary
 
-```bash
-python3 scripts/manage_directory_context.py init <entity-dir> <sub-system> [<sub-system> ...]
-```
+Preserving `MEMORY.md`, `CHANGELOG.md`, and `memories/` is the context-retention principle when an authorized task-framework operation performs reset or cleanup. This skill does not provide a reset writer, cleanup command, direct deletion procedure, or migration/archive behavior.
 
-Verify required files and naming:
+Any reset or cleanup must first pass task-framework's guarded mutation, authorization and target-scope checks, expected-state/CAS checks, and journal/recovery rules; it must produce the required receipt/evidence and read back the resulting bytes and projections. On a partial write or readback conflict, preserve available event/receipt evidence, mark the required recovery state, and do not silently retry, delete, roll back facts, or claim success.
 
-```bash
-python3 scripts/manage_directory_context.py verify <entity-dir>
-```
+Never use direct cleanup, recursive deletion such as `rm -rf`, the old reset writer, a legacy status writer, or an implicit index writer as a substitute for the task-framework contract. Context preservation does not authorize bypassing the control plane.
 
-The script never overwrites existing context files.
+## Execution Focus and Convergence
 
-## Relationship to task-framework
+Keep context整理 and memory compression to one bounded objective, one explicit acceptance boundary, and one evidence artifact. Do not enlarge the task scope, redesign the task pipeline, or treat a follow-up as completed work. Record an unresolved adjacent issue as a follow-up in the appropriate changelog/context record and route lifecycle or control-plane work to task-framework.
 
-`task-framework` owns task creation, status, checklist, indexes, and lifecycle. For task context it must:
+For detailed scope, budget, finding classification, continuation, and convergence rules, load [Execution Focus and Convergence](../task-framework/references/lifecycle-and-state-machine.md#execution-focus-and-convergence). For guarded status or mutation questions, use the task-framework references above rather than copying their full pipeline here.
 
-1. Create root `MEMORY.md` and `CHANGELOG.md`.
-2. Load this skill when hierarchical directory context is requested or detected.
-3. Delegate nested creation, format rules, and validation to this skill.
-4. Preserve `MEMORY.md`, `CHANGELOG.md`, and `memories/` during reset and cleanup.
+## Relationship to `task-context-storage`
 
-## Relationship to changelog skill
+`task-context-storage` routes facts among global memory, task `MEMORY.md`, task `CHANGELOG.md`, and raw logs. This skill supplies the concrete directory formats and hierarchy it references. The routing rule remains:
+
+- stable expected state → `MEMORY.md`;
+- chronological observed work, decisions, verification, blockers, and next step → `CHANGELOG.md`;
+- raw output and traces → the task's log area.
+
+## Relationship to `changelog`
 
 The continuous `CHANGELOG.md` in this skill preserves cross-session context. The separate `changelog` skill creates immutable `changelog/<timestamp>.<topic>.md` delivery records. They are complementary and must not replace each other.

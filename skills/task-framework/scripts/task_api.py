@@ -10,7 +10,13 @@ import sys
 from pathlib import Path
 
 import manage_task
-import todo_lifecycle
+
+_FRAMEWORK_ROOT = Path(__file__).resolve().parents[1]
+if str(_FRAMEWORK_ROOT) not in sys.path:
+    sys.path.insert(0, str(_FRAMEWORK_ROOT))
+from phase2.contracts import result_exit
+from phase2.runtime import readback_runtime
+from phase3 import error_result
 
 
 def read_text(path: Path) -> str:
@@ -57,26 +63,32 @@ def parse_checklist(text: str) -> list[dict]:
 
 
 def resolve(identifier: str) -> Path:
-    if re.fullmatch(r"[a-z0-9]{6}", identifier):
-        value = manage_task._find_task_dir_by_hash(identifier)
-        if value:
-            return Path(value).resolve()
+    def canonical(path: Path) -> bool:
+        return (path / "task-contract.yaml").is_file() and (path / "runtime" / "state" / "events.jsonl").is_file()
+
     candidate = Path(identifier).expanduser()
     if candidate.is_dir() and manage_task._is_contained_task_dir(str(candidate)):
-        return candidate.resolve()
+        path = candidate.resolve()
+        if not canonical(path):
+            raise ValueError(f"legacy task has no canonical source: {identifier}")
+        return path
     all_paths = [Path(value).resolve() for value in manage_task._find_discovered_task_dirs()]
-    exact = [path for path in all_paths if path.name == identifier]
+    exact = [path for path in all_paths if path.name == identifier and canonical(path)]
     if not exact:
         for path in all_paths:
-            task_text = read_text(path / "TASK.md")
-            metadata = json.loads(read_text(path / ".hermes-task.json") or "{}")
-            if identifier in {metadata.get("name"), title(task_text)}:
+            if not canonical(path):
+                continue
+            try:
+                contract = readback_runtime(path)["contract"]
+            except (OSError, ValueError, RuntimeError):
+                continue
+            if identifier in {contract.get("task_id"), contract.get("title")}:
                 exact.append(path)
     if len(exact) == 1:
         return exact[0]
     if len(exact) > 1:
         raise ValueError(f"ambiguous task identifier {identifier!r}: {', '.join(path.name for path in exact)}")
-    fuzzy = [path for path in all_paths if identifier.lower() in path.name.lower()]
+    fuzzy = [path for path in all_paths if canonical(path) and identifier.lower() in path.name.lower()]
     if len(fuzzy) == 1:
         return fuzzy[0]
     if len(fuzzy) > 1:
@@ -85,49 +97,136 @@ def resolve(identifier: str) -> Path:
 
 
 def describe_path(task_dir: Path) -> dict:
-    task_text = read_text(task_dir / "TASK.md")
-    metadata_path = task_dir / ".hermes-task.json"
-    metadata = json.loads(read_text(metadata_path) or "{}")
+    try:
+        snapshot = readback_runtime(task_dir)
+    except Exception as exc:
+        raise ValueError(f"canonical readback failed for {task_dir}: {exc}") from exc
+    contract = snapshot["contract"]
+    state = snapshot["state"]
+    task_text = snapshot["projections"].get("TASK.md", "")
+    metadata = contract.get("metadata", {})
+    children = []
+    for child in manage_task._find_child_task_dirs(task_dir):
+        try:
+            child_snapshot = readback_runtime(Path(child).resolve())
+        except Exception as exc:
+            raise ValueError(f"canonical child readback failed for {child}: {exc}") from exc
+        child_contract = child_snapshot["contract"]
+        if child_contract.get("parent_task_id") == contract.get("task_id"):
+            children.append({"hash": manage_task._task_hash_from_dir(child) or child_contract.get("task_id"),
+                             "path": str(Path(child).resolve()), "name": Path(child).name})
     return {
         "path": str(task_dir),
         "directory": task_dir.name,
-        "hash": metadata.get("hash") or manage_task._task_hash_from_dir(str(task_dir)),
-        "name": metadata.get("name") or title(task_text),
-        "title": title(task_text),
-        "status": section(task_text, "Status").splitlines()[0] if section(task_text, "Status") else "",
-        "goal": section(task_text, "Goal").splitlines()[0] if section(task_text, "Goal") else "",
-        "memory_layout": metadata.get("memory_layout", "flat"),
-        "memory_root": metadata.get("memory_root"),
+        "hash": manage_task._task_hash_from_dir(str(task_dir)),
+        "name": contract.get("title", contract.get("task_id", "")),
+        "title": contract.get("title", ""),
+        "status": state.get("execution_state", ""),
+        "goal": contract.get("description", ""),
+        "memory_layout": "flat",
+        "memory_root": None,
         "parent": {
-            "hash": metadata.get("parent_hash"),
-            "path": metadata.get("parent_path"),
-        } if metadata.get("parent_hash") else None,
-        "children": [
-            {"hash": json.loads(read_text(Path(child) / ".hermes-task.json") or "{}").get("hash") or manage_task._task_hash_from_dir(child),
-             "path": str(Path(child).resolve()), "name": Path(child).name}
-            for child in manage_task._find_child_task_dirs(task_dir)
-        ],
+            "hash": (contract.get("parent_task_id", "").rsplit("-", 1)[-1]
+                     if contract.get("parent_task_id") else None),
+            "path": None,
+        } if contract.get("parent_task_id") else None,
+        "children": children,
         "checklist": parse_checklist(task_text),
-        "todos": todo_lifecycle.parse_todos(task_text),
-        "todo_validation_errors": todo_lifecycle.validate_todos(task_text),
+        "todos": [],
+        "todo_validation_errors": [],
         "metadata": metadata,
+        "canonical": {"contract": contract, "state": state, "events": snapshot["events"]},
     }
 
 
 def command_describe(identifier: str) -> dict:
-    return describe_path(resolve(identifier))
+    try:
+        return describe_path(resolve(identifier))
+    except FileNotFoundError as exc:
+        return error_result("LEGACY_ONLY", str(exc), mutation_applied=False,
+                            exit_code=1, details={"read_only": True, "canonical": False})
+    except (OSError, ValueError, RuntimeError) as exc:
+        return error_result("BLOCKED", str(exc), mutation_applied=False,
+                            exit_code=1, details={"read_only": True, "canonical": False})
 
 
 def command_reconcile(identifier: str, result_json: str) -> dict:
-    """Reconcile one returned L1 result; safe to retry with same result_id."""
-    return todo_lifecycle.reconcile_return(resolve(identifier), json.loads(result_json))
+    """Reconcile through the guarded Phase 3 service only."""
+    try:
+        task_dir = resolve(identifier)
+    except ValueError:
+        candidate = Path(identifier).expanduser()
+        if candidate.is_dir():
+            return manage_task._phase3_service(candidate).legacy_refusal("reconcile")
+        raise
+    service = manage_task._phase3_service(task_dir)
+    if not service.canonical:
+        return service.legacy_refusal("reconcile")
+    from phase3 import error_result, invoke
+    try:
+        payload = json.loads(result_json)
+    except (TypeError, json.JSONDecodeError) as exc:
+        return error_result("SCHEMA_INVALID", str(exc), mutation_applied=False)
+    try:
+        actor = manage_task._phase3_actor()
+    except (OSError, TypeError, ValueError) as exc:
+        return error_result("IDENTITY_MISMATCH", str(exc), mutation_applied=False)
+    return invoke(service, "reconcile", result=payload, actor=actor)
 
 
-def command_search(query: str) -> list[dict]:
+def _legacy_search_item(task_dir: Path, error: Exception | None = None) -> dict:
+    """Describe a legacy entry without routing it through a canonical reader."""
+    task_text = read_text(task_dir / "TASK.md")
+    metadata: dict = {}
+    metadata_path = task_dir / ".hermes-task.json"
+    if metadata_path.is_file():
+        try:
+            value = json.loads(metadata_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            value = {}
+        if isinstance(value, dict):
+            metadata = value
+    status_match = re.search(r"^## Status\\s*\\n\\s*([^\\n]+)", task_text, re.MULTILINE)
+    goal = section(task_text, "Goal")
+    name = metadata.get("name") or title(task_text) or task_dir.name
+    code = "BLOCKED" if error is not None else "LEGACY_ONLY"
+    message = (f"canonical search readback failed for {task_dir}: {error}"
+               if error is not None else "legacy task has no canonical source")
+    diagnosis = error_result(code, message, mutation_applied=False, exit_code=1,
+                             details={"read_only": True, "canonical": False,
+                                      "path": str(task_dir)})
+    return {
+        "path": str(task_dir), "directory": task_dir.name,
+        "hash": manage_task._task_hash_from_dir(str(task_dir)),
+        "name": name, "title": name, "goal": goal,
+        "status": status_match.group(1).strip() if status_match else "",
+        "canonical": False, "diagnosis": diagnosis,
+        "error_code": code,
+    }
+
+
+def _search_item(task_dir: Path) -> dict:
+    """Return one search diagnosis; one bad/legacy item must not abort search."""
+    if not ((task_dir / "task-contract.yaml").is_file()
+            and (task_dir / "runtime" / "state" / "events.jsonl").is_file()):
+        return _legacy_search_item(task_dir)
+    try:
+        item = describe_path(task_dir)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return _legacy_search_item(task_dir, exc)
+    item["diagnosis"] = {
+        "schema": "diagnostic", "version": "v1", "code": "OK",
+        "error_code": None, "message": "canonical readback succeeded",
+        "readback": True, "mutation_applied": False, "write_set": [],
+    }
+    return item
+
+
+def command_search(query: str) -> list[dict] | dict:
     terms = [item.lower() for item in query.split() if item.strip()]
     results = []
-    for raw in manage_task._find_all_task_dirs():
-        item = describe_path(Path(raw).resolve())
+    for raw in manage_task._find_discovered_task_dirs():
+        item = _search_item(Path(raw).resolve())
         haystack = " ".join(
             str(item.get(key, "")) for key in ("directory", "hash", "name", "title", "goal", "status")
         ).lower()
@@ -137,36 +236,40 @@ def command_search(query: str) -> list[dict]:
 
 
 def command_get_meta(identifier: str, key: str | None) -> object:
-    metadata = command_describe(identifier)["metadata"]
+    described = command_describe(identifier)
+    if "error_code" in described:
+        return described
+    metadata = described["metadata"]
     if key is None:
         return metadata
     if key not in metadata:
-        raise KeyError(f"metadata key not found: {key}")
+        return error_result("SCHEMA_INVALID", f"metadata key not found: {key}", mutation_applied=False)
     return metadata[key]
 
 
 def command_get_extension(identifier: str, namespace: str, key: str | None) -> object:
-    metadata = command_describe(identifier)["metadata"]
+    described = command_describe(identifier)
+    if "error_code" in described:
+        return described
+    metadata = described["metadata"]
     extension = metadata.get("extensions", {}).get(namespace, {})
     if key is None:
         return extension
     if key not in extension:
-        raise KeyError(f"extension key not found: {namespace}.{key}")
+        return error_result("SCHEMA_INVALID", f"extension key not found: {namespace}.{key}", mutation_applied=False)
     return extension[key]
 
 
 def command_set_extension(identifier: str, namespace: str, key: str, value_json: str) -> dict:
-    task_dir = resolve(identifier)
-    metadata_path = task_dir / ".hermes-task.json"
-    metadata = json.loads(read_text(metadata_path) or "{}")
-    extensions = metadata.setdefault("extensions", {})
-    namespace_data = extensions.setdefault(namespace, {})
-    namespace_data[key] = json.loads(value_json)
-    temporary = metadata_path.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(metadata_path)
-    manage_task._run_update_index()
-    return {"path": str(task_dir), "namespace": namespace, "key": key, "value": namespace_data[key]}
+    """Metadata extension writes are refused until a canonical event contract exists."""
+    try:
+        task_dir = resolve(identifier)
+    except ValueError:
+        candidate = Path(identifier).expanduser()
+        if candidate.is_dir():
+            return manage_task._phase3_service(candidate).legacy_refusal("set-extension")
+        raise
+    return manage_task._phase3_service(task_dir).legacy_refusal("set-extension")
 
 
 def main() -> int:
@@ -208,17 +311,18 @@ def main() -> int:
         else:
             result = command_set_extension(args.identifier, args.namespace, args.key, args.value_json)
         print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 0
+        if isinstance(result, dict) and result.get("error_code") and args.command == "describe":
+            # Preserve the legacy CLI error channel without making the
+            # structured canonical response disappear from stdout.
+            print(json.dumps({"error": result.get("message", "")}, ensure_ascii=False), file=sys.stderr)
+        return result_exit(result) if isinstance(result, dict) else 0
     except (FileNotFoundError, KeyError, ValueError, json.JSONDecodeError) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1
 
 
-# JSON API mutations use the same root lease as command-line task management.
-from task_write_lock import guarded as _writer_guarded
-for _name, _function in list(globals().items()):
-    if _name.startswith('command_') and callable(_function):
-        globals()[_name] = _writer_guarded(lambda: manage_task.TASKS_ROOT)(_function)
+# Phase 3 owns writer locking and CAS.  Read-only API commands must not acquire
+# the legacy root lease, and mutation commands delegate to the guarded service.
 
 if __name__ == "__main__":
     raise SystemExit(main())

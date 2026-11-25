@@ -1,30 +1,41 @@
 #!/usr/bin/env python3
+# ruff: noqa: N999
 """
 update-index.py — Update tasks/ root index files.
 
-Regenerates both:
+Regenerates both legacy human-facing indexes:
   1. tasks/README.md  — task-framework directory contract
-  2. tasks/TASKS.md   — status/goal/checklist-count summary
+  2. tasks/TASKS.md   — compatibility status/goal/checklist-count summary
 
 Usage:
   python3 scripts/update-index.py                     # default: configured root or ~/studio/hermes/tasks
   python3 scripts/update-index.py --tasks-dir /path   # custom path
 """
 
-import os, sys, re
-
+import json
+import os
+import re
+import sys
 
 # ── config resolution (shared with manage_task.py) ──
 
 def _read_config_yaml(config_path):
     if not config_path or not os.path.exists(str(config_path)):
         return {}
+    from pathlib import Path
+    framework_root = Path(__file__).resolve().parents[1]
+    if str(framework_root) not in sys.path:
+        sys.path.insert(0, str(framework_root))
+    from schema.core import parse_yaml
     try:
-        import yaml
-        with open(config_path) as fh:
-            return yaml.safe_load(fh) or {}
-    except Exception:
+        value = parse_yaml(Path(config_path).read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"invalid config metadata: {config_path}: {exc}") from exc
+    if value is None:
         return {}
+    if not isinstance(value, dict):
+        raise TypeError(f"invalid config metadata: {config_path}: root must be an object")
+    return value
 
 
 def _resolve_tasks_root() -> str:
@@ -119,16 +130,16 @@ def gather_tasks(tasks_root):
         meta_path = os.path.join(d, ".hermes-task.json")
         if os.path.exists(meta_path):
             try:
-                import json
                 with open(meta_path) as f:
                     meta = json.load(f)
                 cluster_info["affinity"] = meta.get("affinity", "")
                 cluster_info["claimed_by"] = meta.get("claimed_by", "") or ""
-            except Exception:
-                pass
+            except (OSError, json.JSONDecodeError) as exc:
+                raise ValueError(f"invalid task metadata: {meta_path}: {exc}") from exc
 
         if os.path.exists(task_md_path):
-            content = open(task_md_path, encoding='utf-8').read()
+            with open(task_md_path, encoding="utf-8") as handle:
+                content = handle.read()
 
             # Title: # Task: <title> or first # heading
             m = re.search(r'^# Task:\s*(.+)$', content, re.MULTILINE)
@@ -152,7 +163,7 @@ def gather_tasks(tasks_root):
             # Checklist: ## Checklist or ## 步骤 or ## Checklist（步骤）
             in_cl = False
             for line in content.split('\n'):
-                if line.startswith('## Checklist') or line.startswith('## 步骤'):
+                if line.startswith(('## Checklist', '## 步骤')):
                     in_cl = True
                     continue
                 if in_cl:
@@ -164,7 +175,7 @@ def gather_tasks(tasks_root):
             # Notes: ## Notes or ## 备注
             in_nt = False
             for line in content.split('\n'):
-                if line.startswith('## Notes') or line.startswith('## 备注'):
+                if line.startswith(('## Notes', '## 备注')):
                     in_nt = True
                     continue
                 if in_nt and line.startswith('## '):
@@ -235,35 +246,31 @@ def gather_tasks(tasks_root):
 
 def gen_readme(tasks):
     """Generate README.md as the task-framework directory contract."""
-    return "\n".join([
-        "# Task Framework Directory",
-        "",
-        "This root is owned by task-framework.",
-        "",
-        "```text",
-        "README.md       directory and file responsibilities (this file)",
-        "TASKS.md        generated task summary",
-        "inbox/          task-framework input files and complete task briefs",
-        "declined/       task-framework rejected input retained with evidence",
-        "<timestamp>.../ recognised task directories",
-        "archive/        optional completed task directories",
-        "```",
-        "",
+    return (
+        "# Task Framework Directory\n\n"
+        "This root is owned by task-framework.\n\n"
+        "```text\n"
+        "README.md       directory and file responsibilities (this file)\n"
+        "TASKS.md        generated task summary\n"
+        "inbox/          task-framework source files and complete task briefs\n"
+        "declined/       task-framework rejected input retained with evidence\n"
+        "<timestamp>.../ recognised task directories\n"
+        "archive/        optional completed task directories\n"
+        "```\n\n"
         "`inbox/` accepts a source file or directory, including a complete task "
         "brief. It is task-framework input staging and is excluded from "
-        "the generated task summary.",
-        "",
-        "Each recognised task directory contains TASK.md, the canonical "
-        "checklist and status source. Other root entries are ignored and "
-        "are never read, created, moved, or deleted by this indexer.",
-        "",
-    ])
+        "the generated task summary.\n\n"
+        "Each recognised task directory contains TASK.md, a human-readable "
+        "projection. Canonical status is task-contract plus replayed events; "
+        "other root entries are ignored and "
+        "are never read, created, moved, or deleted by this indexer.\n"
+    )
 
 def gen_tasks_md(tasks, tasks_root=None):
-    """Generate a summary; TASK.md remains the only detailed source."""
+    """Generate a legacy summary; never treat its rows as canonical state."""
     tasks_root = tasks_root or TASKS_ROOT
     lines = ["# Tasks", "",
-             "Generated summary. TASK.md is the only checklist and notes source.",
+             "Generated compatibility summary. Canonical state is task-contract.yaml plus replayed runtime events; TASK.md is a projection.",
              "", "| Task directory | Status | Goal | Checklist |", "|---|---|---|---:|"]
     for dirname, ts, name, title, status, desc, checklist, notes, related_tasks, related_tickets, cluster_info in tasks:
         done = sum(1 for item in checklist if re.match(r"- \[[xX]\]", item))
@@ -282,8 +289,8 @@ def gen_tasks_md(tasks, tasks_root=None):
 
 def _write_index_atomically(tasks_root, name, content):
     """Replace a regular root index without following symlinks or hardlinks."""
-    import tempfile
     import stat
+    import tempfile
     root = os.path.realpath(tasks_root)
     if os.path.islink(tasks_root) or not os.path.isdir(root):
         raise ValueError(f"task root must be a real directory: {tasks_root}")
@@ -336,7 +343,7 @@ def main():
         p1, s1 = write_readme(tasks_root)
         p2, s2 = write_tasks_md(tasks_root)
     tasks = gather_tasks(tasks_root)
-    print(f"Updated:")
+    print("Updated:")
     print(f"  {p1}  ({s1}B)")
     print(f"  {p2}  ({s2}B)")
     print(f"  Found {len(tasks)} active tasks")

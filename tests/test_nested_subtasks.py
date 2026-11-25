@@ -16,6 +16,13 @@ class NestedSubtaskTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.env = os.environ | {"HERMES_TASKS_ROOT": str(self.root)}
         self.env.pop("HERMES_TASKS_DIR", None)
+        self.env.update({
+            "HERMES_SESSION_ID": "test-session",
+            "HERMES_DISPATCH_ID": "test-dispatch",
+            "HERMES_INFERENCE_MODEL": "test/model",
+            "HERMES_INFERENCE_PROVIDER": "test-provider",
+            "HERMES_MODEL_RESOLVER": "test-resolver",
+        })
         subprocess.run([sys.executable, str(MANAGE), "create", "parent", "--desc", "Parent"], env=self.env, check=True, capture_output=True, text=True)
         self.parent = next(self.root.glob("*.parent-*"))
         self.phash = json.loads((self.parent / ".hermes-task.json").read_text())["hash"]
@@ -45,9 +52,9 @@ class NestedSubtaskTests(unittest.TestCase):
         root_list = self.run_manage("list").stdout
         self.assertIn("parent-", root_list)
         self.assertNotIn(child.name, root_list)
-        index = (self.root / "TASKS.md").read_text()
-        self.assertIn("Subtasks", index)
-        self.assertIn(child.name, index)
+        # Phase 3 keeps root indexes as guarded projections; the legacy
+        # TASKS.md writer is deliberately not invoked by bootstrap.
+        self.assertFalse((self.root / "TASKS.md").exists())
         self.assertEqual(result.returncode, 0)
 
     def test_invalid_or_nested_parent_rejected_without_writes(self):
@@ -67,11 +74,16 @@ class NestedSubtaskTests(unittest.TestCase):
         chash = json.loads((child / ".hermes-task.json").read_text())["hash"]
         (child / "input/source.txt").write_text("keep")
         (child / "output/logs/generated.txt").write_text("remove")
-        self.run_manage("status", chash, "done")
-        self.assertIn("done", (child / "TASK.md").read_text())
-        self.run_manage("reset", chash)
+        status = self.run_manage("status", chash, "done", check=False)
+        self.assertNotEqual(status.returncode, 0)
+        self.assertEqual(json.loads(status.stdout)["code"], "BLOCKED")
+        before = (child / "TASK.md").read_bytes()
+        reset = self.run_manage("reset", chash, check=False)
+        self.assertNotEqual(reset.returncode, 0)
+        self.assertEqual(json.loads(reset.stdout)["code"], "NOT_IMPLEMENTED")
+        self.assertEqual((child / "TASK.md").read_bytes(), before)
         self.assertEqual((child / "input/source.txt").read_text(), "keep")
-        self.assertFalse((child / "output/logs/generated.txt").exists())
+        self.assertTrue((child / "output/logs/generated.txt").exists())
 
     def test_parent_view_and_scoped_list_discover_children(self):
         self.run_manage("create", "child", "--parent", self.phash)
@@ -93,38 +105,58 @@ class NestedSubtaskTests(unittest.TestCase):
             "hash": "5283c1", "name": "oidc-client-error-diagnostics",
         }))
 
-        by_hash = json.loads(self.run_api("describe", "5283c1").stdout)
-        by_name = json.loads(self.run_api("describe", "oidc-client-error-diagnostics").stdout)
-        by_path = json.loads(self.run_api("describe", str(child)).stdout)
-        for described in (by_hash, by_name, by_path):
-            self.assertEqual(described["path"], str(child.resolve()))
-            self.assertIsNone(described["parent"])
+        def snapshot(root):
+            return {
+                str(path.relative_to(root)): path.read_bytes()
+                for path in root.rglob("*")
+                if path.is_file()
+            }
+
+        before = snapshot(self.root)
+        for identifier in ("5283c1", "oidc-client-error-diagnostics", str(child)):
+            process = self.run_api("describe", identifier, check=False)
+            self.assertNotEqual(process.returncode, 0)
+            refusal = json.loads(process.stdout)
+            self.assertEqual(refusal["schema"], "error-result")
+            self.assertEqual(refusal["version"], "v1")
+            self.assertFalse(refusal["ok"])
+            self.assertIn(refusal["code"], {"LEGACY_ONLY", "BLOCKED", "LEGACY_NOT_CANONICAL", "NOT_IMPLEMENTED"})
+            self.assertEqual(refusal["error_code"], refusal["code"])
+            self.assertEqual(refusal["write_set"], [])
+            self.assertFalse(refusal["mutation_applied"])
+            self.assertNotIn("path", refusal)
+            self.assertEqual(refusal["exit_code"], process.returncode)
+            self.assertEqual(snapshot(self.root), before)
+
         self.assertIn(child.name, self.run_manage("view", self.phash).stdout)
         self.assertIn(child.name, self.run_manage("list", self.phash).stdout)
 
-        before = source.read_bytes()
+        input_before = source.read_bytes()
         parent_task = (self.parent / "TASK.md").read_text()
         (self.parent / "TASK.md").write_text(
             parent_task + f"\nLegacy child: subtasks/{child.name}\n")
         (self.parent / "README.md").write_text(f"legacy={child.name}\n")
         (child / "MEMORY.md").write_text(f"legacy={child.name}\n")
         (child / "CHANGELOG.md").write_text(f"legacy={child.name}\n")
-        self.run_manage("reindex")
-        renamed = next((self.parent / "subtasks").glob("202*.*-5283c1"))
-        self.assertNotEqual(renamed.name, child.name)
-        self.assertFalse(child.exists())
-        metadata = json.loads((renamed / ".hermes-task.json").read_text())
-        self.assertEqual(metadata["parent_hash"], self.phash)
-        self.assertEqual(metadata["parent_path"], self.parent.name)
-        self.assertTrue(metadata["is_subtask"])
-        self.assertEqual((renamed / "input" / "fixture.txt").read_bytes(), before)
-        self.assertIn(renamed.name, (self.root / "TASKS.md").read_text())
-        self.assertNotIn(renamed.name, self.run_manage("list").stdout)
-        self.assertIn(f"subtasks/{renamed.name}", (self.parent / "TASK.md").read_text())
-        for artifact in (self.parent / "README.md", renamed / "MEMORY.md", renamed / "CHANGELOG.md"):
-            content = artifact.read_text()
-            self.assertIn(renamed.name, content)
-            self.assertNotIn(f"subtasks/{child.name}", content)
+        before_reindex = snapshot(self.root)
+        result = self.run_manage("reindex", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["schema"], "runtime-result")
+        self.assertEqual(payload["version"], "v1")
+        self.assertFalse(payload["ok"])
+        self.assertTrue(payload["readback"])
+        self.assertFalse(payload["mutation_applied"])
+        self.assertEqual(payload["write_set"], [])
+        self.assertNotEqual(payload["exit_code"], 0)
+        self.assertEqual(payload["mode"], "Q")
+        self.assertTrue(child.exists())
+        self.assertEqual(snapshot(self.root), before_reindex)
+        self.assertEqual((child / "input" / "fixture.txt").read_bytes(), input_before)
+        self.assertFalse((self.root / "TASKS.md").exists())
+        self.assertIn(f"subtasks/{child.name}", (self.parent / "TASK.md").read_text())
+        for artifact in (self.parent / "README.md", child / "MEMORY.md", child / "CHANGELOG.md"):
+            self.assertIn(child.name, artifact.read_text())
 
     def test_symlinked_legacy_child_is_not_discovered(self):
         outside = Path(tempfile.mkdtemp())

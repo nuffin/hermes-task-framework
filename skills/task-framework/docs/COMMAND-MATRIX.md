@@ -1,0 +1,20 @@
+# Phase 3 command contract matrix
+
+The task contract and replayed `runtime/state/events.jsonl` own state. `TASK.md`, `metadata`, `INDEX`, receipts, and evidence are projections/readbacks; no legacy index is a state authority.
+
+| Command | Mode | Writes | Event | Receipt | Exit | Legacy | Readback |
+|---|---|---|---|---|---|---|---|
+| `completion-check` | Q | none | none | none | 0 eligible / 13 blocked | forward | coherent `snapshot_id` |
+| `describe` | Q | none | none | none | 0 / nonzero on refusal | forward | coherent snapshot |
+| `repair --check` | Q | none | none | none | 0 valid / 13 blocked | forward | report + `snapshot_id` |
+| `repair --fill-plan` | Q | none | none | none | 0 / nonzero on refusal | forward | plan bound to report snapshot |
+| `repair --dry-run` | Q | none | none | none | 0 / nonzero on refusal | forward | current snapshot/readback |
+| `reindex Q` | Q | none | none | none | 0 valid / nonzero on refusal | forward | report + `snapshot_id` |
+| `repair --apply` | W | none (`NOT_IMPLEMENTED`) | none | none | 69 | forward | refusal only |
+| `reindex W` | W | none (`NOT_IMPLEMENTED`) | none | none | 69 | forward | refusal only |
+| `dispatch` | W | event, receipt, state/projections, INDEX | `DISPATCHED` | `dispatch` | 0 / contract error | forward | event + receipt readback |
+| `execution-record` | W | event, receipt, state/projections, INDEX | `EXECUTION_RECORDED` | `execution` | 0 / contract error | forward | event + receipt readback |
+| `review-record` | W | event, receipt, state/projections, INDEX | `REVIEW_RECORDED` | `review` | 0 / contract error | forward | event + receipt readback |
+| `reconcile` | W | guarded event/receipt only | dynamic guarded result | `execution` or delegated review | 0 / contract error | forward | event + receipt readback |
+
+Q-mode commands use one immutable shared read lease and return `snapshot_id`; they do not create a writer lock, journal, cache, marker, or temporary file. W-mode mutations require identity, typed target policy where applicable, idempotent result binding, CAS, receipt, and post-write readback.

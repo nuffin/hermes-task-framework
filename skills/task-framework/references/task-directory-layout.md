@@ -1,0 +1,21 @@
+# Task directory layout
+
+Load this reference for root resolution, task path boundaries, projections, or task-directory questions. It is a bounded path/layout description with explicit pending policy; configuration and registry implementation remain authoritative. Ordinary command or review questions do not need it.
+
+## Scope and conceptual layout
+
+Use `HERMES_TASKS_ROOT` or the actual configuration/registry authority when present. The compatibility alias and historical `~/.hermes/tasks` rule are `PENDING` until root policy is verified in implementation; do not infer a default from this document.
+
+The conceptual task boundary is `input/` for accepted source material, `output/` for produced artifacts, and runtime/evidence locations for execution state. Canonical state authority remains `task-contract.yaml`, the concrete-step `runtime/steps/STEP-ID/BRIEF.yaml`, and `runtime/state/events.jsonl`; `runtime/state.yaml`, `TASK.md`, metadata, and `INDEX` are derived projections.
+
+Exact path policy, task-local `tmp` behavior, and authorized external targets remain `PENDING` where the bounded evidence matrix leaves them unresolved. Keep external targets separate from canonical state authority and reject path escapes, ambiguous roots, and unauthorized targets.
+
+## Three-layer model
+
+The task is the user-visible objective and acceptance boundary. An operation is one guarded transition or read-only query with identity, input, result, and evidence. The container/tooling layer contains task directory, runtime, provider, model, resolver, scripts, and artifacts. This separation is methodology and does not itself create a registry/schema/CLI capability.
+
+## Projection boundary
+
+A task listing, live scan, `TASKS.md`, `INDEX`, README, or inbox view can discover and navigate candidates, but it is not a fact source. Reconcile it against contract plus events before using it for a decision. Do not repair drift by editing a projection or running an unverified index writer.
+
+Return to [SKILL.md](../SKILL.md), or load [canonical-runtime-contract.md](canonical-runtime-contract.md) for source/projection authority.

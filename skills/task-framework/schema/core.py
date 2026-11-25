@@ -1,0 +1,516 @@
+"""Strict parsers and versioned structural schemas for task-framework Phase 1.
+
+Only Python's standard library is used. JSON parsing is delegated to the
+standard decoder with an object-pairs hook. The YAML reader deliberately
+implements the contract subset (maps, sequences, scalars, quoted strings and
+JSON flow values) rather than silently accepting an underspecified YAML
+library. Unknown keys and duplicate keys are errors in both formats.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+
+class SchemaError(ValueError):
+    """Base class for parse and validation failures."""
+
+
+class DuplicateKeyError(SchemaError):
+    pass
+
+
+class UnknownFieldError(SchemaError):
+    pass
+
+
+class ValidationError(SchemaError):
+    pass
+
+
+@dataclass(frozen=True)
+class Field:
+    type: str
+    required: bool = False
+    enum: tuple[Any, ...] | None = None
+    fields: Mapping[str, Field] | None = None
+    items: Field | None = None
+    nullable: bool = False
+
+
+@dataclass(frozen=True)
+class SchemaDefinition:
+    name: str
+    version: str
+    fields: Mapping[str, Field]
+    validator: Callable[[Mapping[str, Any]], None] | None = None
+    description: str = ""
+
+    @property
+    def schema_id(self) -> str:
+        return f"{self.name}/{self.version}"
+
+
+_SCHEMA_RE = re.compile(r"^[a-z][a-z0-9-]{1,63}/v[0-9]+$")
+_PATH_RE = re.compile(r"(^|/)\.\.?(/|$)|[\\\x00]")
+
+
+def _field(t: str, required: bool = False, *, enum=None, fields=None,
+           items=None, nullable=False) -> Field:
+    return Field(t, required, tuple(enum) if enum is not None else None,
+                 fields, items, nullable)
+
+
+def _obj(**fields: Field) -> Field:
+    return _field("object", fields=fields)
+
+
+def _arr(item: Field) -> Field:
+    return _field("array", items=item)
+
+
+def _any() -> Field:
+    return _field("any")
+
+
+def _common(extra: Mapping[str, Field], required: tuple[str, ...]) -> dict[str, Field]:
+    result = {
+        "schema": _field("string", True),
+        "version": _field("string", True, enum=("v1",)),
+    }
+    result.update(extra)
+    for key in required:
+        if key in result:
+            f = result[key]
+            result[key] = _field(f.type, True, enum=f.enum, fields=f.fields,
+                                 items=f.items, nullable=f.nullable)
+    return result
+
+
+EXECUTION = ("PENDING", "READY", "RUNNING", "SUCCEEDED", "FAILED", "BLOCKED", "CANCELLED")
+ACCEPTANCE = ("PENDING", "IN_REVIEW", "ACCEPTED", "REJECTED", "BLOCKED")
+ROLES = ("author", "reviewer")
+RECEIPT_KINDS = (
+    "bootstrap", "draft", "review", "execution", "completion",
+    "repair", "handoff", "recovery", "dispatch", "revision-request",
+    "final-review", "supersede",
+)
+
+
+def _state_pair(data: Mapping[str, Any]) -> None:
+    execution = data.get("execution_state")
+    acceptance = data.get("acceptance_state")
+    if execution is None or acceptance is None:
+        return
+    if acceptance == "ACCEPTED" and execution != "SUCCEEDED":
+        raise ValidationError("acceptance_state=ACCEPTED requires execution_state=SUCCEEDED")
+    if execution in ("FAILED", "BLOCKED", "CANCELLED") and acceptance == "ACCEPTED":
+        raise ValidationError("terminal unsuccessful execution cannot be accepted")
+
+
+def _task(data: Mapping[str, Any]) -> None:
+    _state_pair(data)
+    if not isinstance(data.get("epoch"), int) or data["epoch"] < 0:
+        raise ValidationError("epoch must be a non-negative integer")
+    profile = data.get("execution_profile", "fast")
+    rounds = data.get("review_rounds", 0)
+    if isinstance(rounds, bool) or not isinstance(rounds, int) or not 0 <= rounds <= 5:
+        raise ValidationError("review_rounds must be in 0..5")
+    minimum = {"fast": 0, "standard": 1, "strict": 2}[profile]
+    if rounds < minimum:
+        raise ValidationError(f"{profile} execution requires at least {minimum} review round(s)")
+    if data.get("auto_complete") is True:
+        metadata = data.get("metadata") or {}
+        if not isinstance(metadata, dict) or metadata.get("risk") != "low" or metadata.get("allow_auto_complete") is not True:
+            raise ValidationError("auto_complete requires low risk and explicit allow_auto_complete")
+    if data.get("final_review") is False:
+        metadata = data.get("metadata") or {}
+        if not isinstance(metadata, dict) or metadata.get("risk") != "low" or metadata.get("allow_final_review_skip") is not True:
+            raise ValidationError("final_review=false requires low risk and explicit allow_final_review_skip")
+    budget = data.get("budget")
+    if budget is not None:
+        if not isinstance(budget, dict):
+            raise ValidationError("budget must be an object")
+        for key in ("tokens", "seconds", "rounds"):
+            if key in budget and (not isinstance(budget[key], int) or isinstance(budget[key], bool) or budget[key] < 0):
+                raise ValidationError(f"budget.{key} must be a non-negative integer")
+    handoff = data.get("handoff")
+    if handoff is not None:
+        if not isinstance(handoff, dict):
+            raise ValidationError("handoff must be an object")
+        if handoff.get("bounded") is not True:
+            raise ValidationError("handoff must be explicitly bounded")
+        for key in ("remaining_rounds", "remaining_tokens"):
+            if key in handoff and (not isinstance(handoff[key], int)
+                                   or isinstance(handoff[key], bool)
+                                   or handoff[key] < 0):
+                raise ValidationError(f"handoff.{key} must be a non-negative integer")
+
+
+def _handoff(data: Mapping[str, Any]) -> None:
+    for key in ("remaining_rounds", "remaining_tokens"):
+        if not isinstance(data.get(key), int) or isinstance(data.get(key), bool) or data[key] < 0:
+            raise ValidationError(f"{key} must be a non-negative integer")
+    if data.get("bounded") is not True:
+        raise ValidationError("handoff-budget records must be bounded")
+
+
+def _path(data: Mapping[str, Any]) -> None:
+    for key in ("path", "target_path", "read_path", "write_path"):
+        value = data.get(key)
+        if isinstance(value, str) and _PATH_RE.search(value):
+            raise ValidationError(f"{key}: path escape or NUL is not allowed")
+    for key in ("read_paths", "write_paths"):
+        values = data.get(key)
+        if values is not None:
+            for value in values:
+                if _PATH_RE.search(value):
+                    raise ValidationError(f"{key}: path escape or NUL is not allowed")
+
+
+def _typed_target(data: Mapping[str, Any]) -> None:
+    _path(data)
+    if data.get("target_type") == "file" and not data.get("path", "").startswith("/"):
+        raise ValidationError("file target path must be absolute")
+
+
+def _dispatch(data: Mapping[str, Any]) -> None:
+    if data.get("role") not in ROLES:
+        raise ValidationError("role must be author or reviewer")
+    if not 0 <= data.get("review_round", 0) <= 5:
+        raise ValidationError("review_round must be in 0..5")
+    pairs = (("author_process_id", "reviewer_process_id"),
+             ("author_session_id", "reviewer_session_id"),
+             ("author_dispatch_id", "reviewer_dispatch_id"))
+    for author_key, reviewer_key in pairs:
+        if data.get(author_key) and data.get(author_key) == data.get(reviewer_key):
+            raise ValidationError(f"{author_key} and {reviewer_key} must differ")
+
+
+def _command(data: Mapping[str, Any]) -> None:
+    # Every registry row is a planned structural contract.  Runtime
+    # availability is a separate fact; it must never be encoded by inverting
+    # the meaning of ``planned``.
+    if data.get("planned") is not True:
+        raise ValidationError("command contracts must be planned structural records")
+    if data.get("implemented") is not data.get("cli_available"):
+        raise ValidationError("implemented and cli_available are inconsistent")
+    if "implementation" in data:
+        expected = "IMPLEMENTED" if data.get("implemented") else "NOT_IMPLEMENTED"
+        if data.get("implementation") != expected:
+            raise ValidationError("implementation status does not match implemented")
+    receipt_kind = data.get("receipt_kind", "")
+    if receipt_kind and receipt_kind not in RECEIPT_KINDS:
+        raise ValidationError(f"unsupported receipt kind: {receipt_kind}")
+    _path(data)
+
+
+def _result(data: Mapping[str, Any]) -> None:
+    if data.get("ok") is True and data.get("error_code") is not None:
+        raise ValidationError("successful result cannot carry error_code")
+    if data.get("ok") is False and not data.get("error_code"):
+        raise ValidationError("failed result requires error_code")
+
+
+_TEXT = _field("string")
+_ID = _field("string")
+_DIGEST = _field("string")
+
+
+def _definitions() -> tuple[SchemaDefinition, ...]:
+    defs: list[SchemaDefinition] = []
+    defs.append(SchemaDefinition("task-contract", "v1", _common({
+        "task_id": _ID, "title": _TEXT, "description": _TEXT,
+        "execution_state": _field("string", enum=EXECUTION),
+        "acceptance_state": _field("string", enum=ACCEPTANCE),
+        "epoch": _field("integer"), "auto_complete": _field("boolean"),
+        "execution_profile": _field("string", enum=("fast", "standard", "strict")),
+        "review_rounds": _field("integer"), "final_review": _field("boolean"),
+        "parent_task_id": _ID, "continues_from": _ID, "source_task_id": _ID,
+        "source_epoch": _field("integer"), "source_artifact_digest": _DIGEST,
+        "steps": _arr(_ID),
+        "metadata": _field("object"), "budget": _field("object"),
+        "handoff": _field("object"),
+    }, ("task_id", "execution_state", "acceptance_state", "epoch", "auto_complete")), _task))
+    defs.append(SchemaDefinition("step-brief", "v1", _common({
+        "task_id": _ID, "step_id": _ID, "title": _TEXT, "objective": _TEXT,
+        "inputs": _arr(_any()), "outputs": _arr(_any()), "acceptance": _arr(_TEXT),
+        "execution_state": _field("string", enum=EXECUTION),
+        "acceptance_state": _field("string", enum=ACCEPTANCE), "epoch": _field("integer"),
+        "budget": _field("object"), "target": _field("object"),
+    }, ("task_id", "step_id", "title", "epoch")), _state_pair))
+    defs.append(SchemaDefinition("runtime-state", "v1", _common({
+        "task_id": _ID, "step_id": _ID, "epoch": _field("integer"),
+        "execution_state": _field("string", enum=EXECUTION),
+        "acceptance_state": _field("string", enum=ACCEPTANCE),
+        "revision": _field("integer"), "blockers": _arr(_TEXT), "open_todos": _arr(_TEXT),
+        "attempt_id": _ID, "dispatch_id": _ID, "attempt": _field("object"), "identity": _field("object"),
+    }, ("task_id", "epoch", "execution_state", "acceptance_state")), _state_pair))
+    defs.append(SchemaDefinition("runtime-event", "v1", _common({
+        "event_id": _ID, "task_id": _ID, "step_id": _ID, "epoch": _field("integer"),
+        "event_type": _field("string", enum=("CREATED", "DISPATCHED", "ACCEPTED", "EXECUTION_RECORDED", "REVIEW_RECORDED", "REVISION_REQUESTED", "FINAL_REVIEW_RECORDED", "BLOCKED", "REOPENED", "CONTINUED", "ABANDONED", "SUPERSEDED", "RECOVERY")),
+        "occurred_at": _TEXT, "actor": _field("object"), "payload": _field("object"),
+        "source_digest": _DIGEST, "attempt_id": _ID, "identity": _field("object"),
+        "evidence": _arr(_any()),
+    }, ("event_id", "task_id", "epoch", "event_type", "occurred_at", "payload", "source_digest"))))
+    defs.append(SchemaDefinition("receipt", "v1", _common({
+        "receipt_id": _ID, "task_id": _ID, "step_id": _ID, "epoch": _field("integer"),
+        "kind": _field("string", enum=RECEIPT_KINDS),
+        "result": _field("object"), "digest": _DIGEST, "source_digest": _DIGEST,
+        "readback_digest": _DIGEST, "created_at": _TEXT, "attempt_id": _ID,
+        "identity": _field("object"),
+    }, ("receipt_id", "task_id", "epoch", "kind", "result", "digest", "source_digest", "created_at"))))
+    defs.append(SchemaDefinition("evidence", "v1", _common({
+        "evidence_id": _ID, "task_id": _ID, "step_id": _ID, "epoch": _field("integer"),
+        "kind": _field("string", enum=("artifact", "readback", "test", "review", "command")),
+        "path": _field("string"), "digest": _DIGEST, "readback_digest": _DIGEST,
+        "attempt_id": _ID, "receipt_id": _ID, "media_type": _TEXT, "description": _TEXT, "captured_at": _TEXT,
+        "identity": _field("object"),
+    }, ("evidence_id", "task_id", "epoch", "kind", "path", "digest", "readback_digest")), _path))
+    defs.append(SchemaDefinition("typed-target", "v1", _common({
+        "target_type": _field("string", enum=("file", "directory", "task", "step", "external")),
+        "path": _field("string"), "operation": _field("string", enum=("read", "create", "update", "append", "delete")),
+        "capability": _TEXT, "scope": _field("string"), "canonicalization": _TEXT,
+    }, ("target_type", "path", "operation")), _typed_target))
+    defs.append(SchemaDefinition("yolo-dispatch", "v1", _common({
+        "dispatch_id": _ID, "task_id": _ID, "step_id": _ID, "epoch": _field("integer"),
+        "role": _field("string", enum=ROLES), "session_id": _ID, "process_id": _ID,
+        "author_process_id": _ID, "reviewer_process_id": _ID,
+        "author_session_id": _ID, "reviewer_session_id": _ID,
+        "author_dispatch_id": _ID, "reviewer_dispatch_id": _ID,
+        "provider": _TEXT, "model": _TEXT, "budget": _field("object"),
+        "review_round": _field("integer"), "source_digest": _DIGEST,
+        "handoff_id": _ID,
+    }, ("dispatch_id", "task_id", "epoch", "role", "session_id", "process_id", "provider", "model", "budget")), _dispatch))
+    defs.append(SchemaDefinition("handoff-budget", "v1", _common({
+        "handoff_id": _ID, "task_id": _ID, "epoch": _field("integer"),
+        "reason": _field("string", enum=("TIMEOUT", "BUDGET_EXHAUSTED", "BLOCKED", "REVIEW_PENDING")),
+        "remaining_rounds": _field("integer"), "remaining_tokens": _field("integer"),
+        "deadline": _TEXT, "next_action": _TEXT, "bounded": _field("boolean"),
+    }, ("handoff_id", "task_id", "epoch", "reason", "bounded")), _handoff))
+    defs.append(SchemaDefinition("error-result", "v1", _common({
+        "ok": _field("boolean"), "code": _field("string"), "error_code": _field("string", nullable=True),
+        "message": _TEXT, "details": _field("object"), "artifact_refs": _arr(_TEXT), "evidence": _arr(_any()),
+        "write_set": _arr(_any()), "mutation_applied": _field("boolean"), "readback": _field("boolean"),
+        "exit_code": _field("integer"),
+    }, ("ok", "message", "details", "artifact_refs", "mutation_applied", "exit_code")), _result))
+    defs.append(SchemaDefinition("command-contract", "v1", _common({
+        "command": _TEXT, "name": _TEXT, "aliases": _arr(_TEXT),
+        "implementation": _field("string", enum=("IMPLEMENTED", "NOT_IMPLEMENTED")),
+        "planned": _field("boolean"), "implemented": _field("boolean"),
+        "cli_available": _field("boolean"),
+        "args": _field("object"), "read_paths": _arr(_TEXT), "write_paths": _arr(_TEXT),
+        "mode": _field("string", enum=("Q", "W", "P")), "errors": _arr(_TEXT),
+        "receipt_kind": _TEXT, "event_type": _TEXT, "idempotency": _TEXT,
+        "lock": _field("boolean"), "cas": _field("boolean"), "readback": _field("boolean"),
+        "pre_digest": _field("boolean"), "post_digest": _field("boolean"),
+        "mutation_applied": _field("boolean"), "allowlist": _arr(_TEXT),
+        "legacy": _TEXT,
+        "input": _field("object"), "output": _field("object"),
+        "exit_codes": _field("object"), "pipeline": _arr(_TEXT),
+    }, ("command", "planned", "implemented", "cli_available", "args", "read_paths", "write_paths", "mode", "errors")), _command))
+    defs.append(SchemaDefinition("runtime-result", "v1", _common({
+        "ok": _field("boolean"), "command": _TEXT, "mode": _field("string", enum=("Q", "W", "P")),
+        "code": _TEXT, "error_code": _field("string", nullable=True), "message": _TEXT,
+        "mutation_applied": _field("boolean"), "readback": _field("boolean"),
+        "exit_code": _field("integer"), "write_set": _arr(_any()),
+        "pre_digest": _DIGEST, "post_digest": _DIGEST, "details": _field("object"),
+        "artifact_refs": _arr(_TEXT), "evidence": _arr(_any()), "snapshot": _field("object"),
+        "state": _field("object"), "event": _field("object"), "receipt": _field("object"),
+        "eligible": _field("boolean"), "report": _field("object"), "reports": _arr(_any()),
+    }, ("ok", "command", "mutation_applied", "readback", "exit_code")), _result))
+    return tuple(defs)
+
+
+_ALL_DEFINITIONS = _definitions()
+_RUNTIME_RESULT = next(d for d in _ALL_DEFINITIONS if d.schema_id == "runtime-result/v1")
+# Keep the public Phase 1 registry stable for existing fixture consumers. The
+# generated runtime result is still available through get_schema/validate, but
+# is not a source-authority artifact schema.
+SCHEMA_REGISTRY: dict[str, SchemaDefinition] = {
+    d.schema_id: d for d in _ALL_DEFINITIONS if d.schema_id != "runtime-result/v1"
+}
+
+
+def register_schema(schema: SchemaDefinition) -> None:
+    if not _SCHEMA_RE.match(schema.schema_id):
+        raise SchemaError(f"invalid schema id: {schema.schema_id}")
+    if schema.schema_id in SCHEMA_REGISTRY:
+        raise SchemaError(f"schema already registered: {schema.schema_id}")
+    SCHEMA_REGISTRY[schema.schema_id] = schema
+
+
+def list_schemas() -> tuple[str, ...]:
+    return tuple(sorted(SCHEMA_REGISTRY))
+
+
+def get_schema(name: str, version: str = "v1") -> SchemaDefinition:
+    key = name if "/" in name else f"{name}/{version}"
+    if key == "runtime-result/v1":
+        return _RUNTIME_RESULT
+    try:
+        return SCHEMA_REGISTRY[key]
+    except KeyError as exc:
+        raise SchemaError(f"unknown schema: {key}") from exc
+
+
+def _pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise DuplicateKeyError(f"duplicate key: {key}")
+        result[key] = value
+    return result
+
+
+def parse_json(text: str) -> Any:
+    try:
+        return json.loads(text, object_pairs_hook=_pairs, parse_constant=lambda x: (_ for _ in ()).throw(SchemaError(f"invalid constant: {x}")))
+    except SchemaError:
+        raise
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise SchemaError(f"invalid JSON: {exc}") from exc
+
+
+def _scalar(text: str) -> Any:
+    value = text.strip()
+    if not value:
+        return None
+    if value.startswith(("{", "[")):
+        return parse_json(value)
+    if value[0:1] in ("'", '"'):
+        try:
+            return json.loads(value) if value[0] == '"' else value[1:-1].replace("''", "'")
+        except Exception as exc:
+            raise SchemaError(f"invalid quoted scalar: {value}") from exc
+    low = value.lower()
+    if low in ("null", "~"): return None
+    if low in ("true", "false"): return low == "true"
+    if re.fullmatch(r"[-+]?\d+", value): return int(value)
+    if re.fullmatch(r"[-+]?(?:\d+\.\d*|\.\d+)(?:[eE][-+]?\d+)?", value): return float(value)
+    if " #" in value: value = value.split(" #", 1)[0].rstrip()
+    return value
+
+
+def parse_yaml(text: str) -> Any:
+    """Parse the contract YAML subset with duplicate-key detection."""
+    lines = []
+    for number, raw in enumerate(text.splitlines(), 1):
+        if "\t" in raw[:len(raw)-len(raw.lstrip())]:
+            raise SchemaError(f"YAML line {number}: tabs are not valid indentation")
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#") or stripped == "---": continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        lines.append((indent, stripped, number))
+    if not lines: return None
+
+    def parse_block(index: int, indent: int):
+        if index >= len(lines) or lines[index][0] != indent:
+            raise SchemaError(f"YAML indentation near line {lines[index][2] if index < len(lines) else '?'}")
+        is_list = lines[index][1].startswith("-")
+        obj: Any = [] if is_list else {}
+        while index < len(lines) and lines[index][0] == indent:
+            _, content, number = lines[index]
+            if is_list:
+                if not content.startswith("-"):
+                    raise SchemaError(f"YAML line {number}: mixed map/list")
+                rest = content[1:].strip(); index += 1
+                if not rest:
+                    if index >= len(lines) or lines[index][0] <= indent: raise SchemaError(f"YAML line {number}: missing list value")
+                    value, index = parse_block(index, lines[index][0]); obj.append(value); continue
+                if ":" in rest and not rest.startswith(("'", '"')):
+                    key, tail = rest.split(":", 1); key = key.strip()
+                    if not key: raise SchemaError(f"YAML line {number}: empty key")
+                    item = {key: _scalar(tail)} if tail.strip() else {key: None}
+                    if index < len(lines) and lines[index][0] > indent:
+                        child, index = parse_block(index, lines[index][0])
+                        if item[key] is None: item[key] = child
+                        elif isinstance(child, dict):
+                            overlap = set(item) & set(child)
+                            if overlap:
+                                raise DuplicateKeyError(
+                                    f"duplicate key: {min(overlap)}"
+                                )
+                            item.update(child)
+                        else: raise SchemaError(f"YAML line {number}: invalid continuation")
+                    obj.append(item)
+                else: obj.append(_scalar(rest))
+            else:
+                if content.startswith("-") or ":" not in content:
+                    raise SchemaError(f"YAML line {number}: expected key")
+                key, tail = content.split(":", 1); key = key.strip()
+                if not key or key in obj: raise DuplicateKeyError(f"duplicate key: {key}")
+                tail = tail.strip(); index += 1
+                if tail: obj[key] = _scalar(tail)
+                elif index < len(lines) and lines[index][0] > indent:
+                    obj[key], index = parse_block(index, lines[index][0])
+                else: obj[key] = None
+        return obj, index
+    value, index = parse_block(0, lines[0][0])
+    if index != len(lines): raise SchemaError(f"YAML unexpected indentation near line {lines[index][2]}")
+    return value
+
+
+def _validate(value: Any, field: Field, path: str) -> None:
+    if value is None:
+        if field.nullable: return
+        raise ValidationError(f"{path}: null is not allowed")
+    expected = field.type
+    okay = (expected == "any" or (expected == "string" and isinstance(value, str)) or
+            (expected == "integer" and isinstance(value, int) and not isinstance(value, bool)) or
+            (expected == "number" and isinstance(value, (int, float)) and not isinstance(value, bool)) or
+            (expected == "boolean" and isinstance(value, bool)) or
+            (expected == "object" and isinstance(value, dict)) or
+            (expected == "array" and isinstance(value, list)))
+    if not okay: raise ValidationError(f"{path}: expected {expected}")
+    if field.enum is not None and value not in field.enum: raise ValidationError(f"{path}: invalid enum value {value!r}")
+    if expected == "object" and field.fields is not None:
+        unknown = set(value) - set(field.fields)
+        if unknown: raise UnknownFieldError(f"{path}: unknown field(s): {', '.join(sorted(unknown))}")
+        for key, subfield in field.fields.items():
+            if subfield.required and key not in value: raise ValidationError(f"{path}.{key}: required")
+            if key in value: _validate(value[key], subfield, f"{path}.{key}")
+    if expected == "array" and field.items is not None:
+        for i, item in enumerate(value): _validate(item, field.items, f"{path}[{i}]")
+
+
+def validate(data: Any, schema: str | SchemaDefinition, version: str = "v1") -> dict[str, Any]:
+    definition = schema if isinstance(schema, SchemaDefinition) else get_schema(schema, version)
+    if not isinstance(data, dict): raise ValidationError("$: expected object")
+    if definition.name == "task-contract":
+        data = dict(data)
+        data.setdefault("execution_profile", "fast")
+        data.setdefault("review_rounds", 0)
+        data.setdefault("final_review", True)
+        data.setdefault("auto_complete", False)
+    _validate(data, _field("object", fields=definition.fields), "$" )
+    expected_id = definition.name
+    if data.get("schema") != expected_id: raise ValidationError(f"$.schema: expected {expected_id!r}")
+    if data.get("version") != definition.version: raise ValidationError(f"$.version: expected {definition.version!r}")
+    if definition.validator: definition.validator(data)
+    return data
+
+
+def parse_document(text: str, schema: str | SchemaDefinition, *, format: str | None = None,
+                   source_path: str | None = None, version: str = "v1") -> dict[str, Any]:
+    fmt = (format or ("json" if (source_path or "").lower().endswith(".json") else "yaml")).lower()
+    if fmt not in ("json", "yaml", "yml"): raise SchemaError(f"unsupported format: {fmt}")
+    data = parse_json(text) if fmt == "json" else parse_yaml(text)
+    return validate(data, schema, version)
+
+
+def canonical_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def digest(value: Any) -> str:
+    payload = value if isinstance(value, (bytes, bytearray)) else canonical_json(value).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def canonical_digest(value: Any) -> str:
+    return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()

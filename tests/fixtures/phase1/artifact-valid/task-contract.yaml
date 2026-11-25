@@ -1,0 +1,16 @@
+schema: task-contract
+version: v1
+task_id: task-001
+title: Fixture task
+description: Phase 1 fixture
+execution_state: PENDING
+acceptance_state: PENDING
+epoch: 0
+auto_complete: false
+execution_profile: standard
+review_rounds: 1
+final_review: true
+steps:
+  - step-001
+metadata:
+  risk: low
