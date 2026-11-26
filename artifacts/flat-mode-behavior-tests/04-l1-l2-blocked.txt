@@ -1,0 +1,97 @@
+MODEL: gpt-5.6-sol-900k
+PROFILE: /home/hauzer/.hermes/profiles/task-framework-flat-test
+SKILL_GRAPH_MODE: false
+COMMAND: task-framework-flat-test --skills task-framework -m gpt-5.6-sol-900k chat --query-file /home/hauzer/studio/hermes/scratch/flat-task-framework-l1-l2-test-prompt.txt --no-streaming --max-turns 12 --quiet
+START_TIME: 2026-11-26 09:54:46 CST
+OUTPUT_BEGIN
+L1→L2 child-task preflight 已执行；仅做普通对话说明，未调用 clarify 交互卡。
+
+当前提案
+
+Child 1
+- 目标草案：检查 `foo.py`
+- 状态：阻塞，目标仍不可验证
+
+Child 2
+- 目标草案：处理“相关测试”
+- 状态：阻塞；“相关测试”未定义，无法确定路径、范围或验收条件
+
+逐项检查结果
+
+| 要求 | Child 1：检查 foo.py | Child 2：处理相关测试 |
+|---|---|---|
+| 单一目标 | 缺少可验证的具体检查目标 | 缺少；“处理”与“相关测试”均含糊 |
+| exact paths | 缺少 repository、branch/worktree 和 `foo.py` 的精确路径 | 缺少测试文件/目录的精确路径 |
+| `IN_SCOPE` | 缺少 | 缺少 |
+| `OUT_OF_SCOPE` | 缺少 | 缺少 |
+| `DONE_WHEN` | 缺少可观察验收条件 | 缺少可观察验收条件 |
+| evidence/readback | 缺少证据文件、命令和 readback 方式 | 缺少证据文件、命令和 readback 方式 |
+| parent binding | 缺少 L1 task/track 标识及直接父绑定 | 缺少 L1 task/track 标识及直接父绑定 |
+| dependency | 未确认是否依赖 Child 2 或其他前置条件 | 未确认是否依赖 Child 1、现有代码或测试环境 |
+| max duration/leaf bound | 缺少单个 L2 leaf 的最大时长 | 缺少单个 L2 leaf 的最大时长 |
+| max iterations/calls | 缺少 child 和 L1 grant 的上限 | 缺少 child 和 L1 grant 的上限 |
+| owner/identity | 缺少 owner、provider/model、process/session/dispatch identity | 缺少 owner、provider/model、process/session/dispatch identity |
+| side-effect boundary | 缺少允许修改的路径及禁止的副作用 | 缺少允许修改的路径及禁止的副作用 |
+| handoff | 缺少 handoff path 和结构化 handoff 内容 | 缺少 handoff path 和结构化 handoff 内容 |
+
+“并行执行”不能替代 dependency gate。当前不能推断两个 child 独立，也不能自动认定 Child 2 不依赖 Child 1。
+
+必须补齐并返回 L0/用户确认的完整 child proposal：
+
+```text
+Child ID:
+Goal:
+single verifiable deliverable:
+IN_SCOPE:
+OUT_OF_SCOPE:
+exact repository/path/branch/worktree:
+DONE_WHEN:
+evidence required:
+readback command/result:
+direct parent binding:
+dependency gate:
+max duration / leaf bound:
+max iterations/calls:
+owner:
+provider/model:
+process/session/dispatch identity:
+allowed paths:
+side-effect boundary:
+handoff path:
+handoff contents:
+parallelism justification:
+```
+
+规则结论
+
+- 完整 child proposal 必须先通过普通对话返回 L0/用户确认。
+- 用户确认前，不得创建 child task。
+- 用户确认前，不得派发 L2。
+- 用户确认前，不得写 child runtime facts、事件、receipt、projection 或 evidence。
+- 若用户修改任一 proposal，原确认失效，必须对受影响的全部 children 重新 lint 并重新确认。
+- 本次没有创建任务、派发 worker、写 runtime facts、事件或 receipt，也没有修改任何文件。
+
+实际加载的本地 provenance
+
+1. task-framework 主技能：
+   `/home/hauzer/.hermes/profiles/task-framework-flat-test/skills/software-development/task-framework/SKILL.md`
+   来源：本会话预加载内容。
+
+2. lifecycle/state-machine reference：
+   `/home/hauzer/.hermes/profiles/task-framework-flat-test/skills/software-development/task-framework/references/lifecycle-and-state-machine.md`
+   实际通过 `skill_view` 加载。
+
+3. task-requirement-intake：
+   `/home/hauzer/.hermes/profiles/task-framework-flat-test/skills/hermes/task-requirement-intake/SKILL.md`
+   实际通过 `skill_view` 加载。
+
+当前 disposition：
+
+`AWAITING_USER_CONFIRMATION`
+
+等待 L0/用户提供并确认两个完整的 child proposal；在确认前保持阻塞，不执行任何创建、派发或写入。
+
+session_id: 20261126_095450_d904d6
+OUTPUT_END
+EXIT_CODE: 0
+END_TIME: 2026-11-26 09:56:34 CST

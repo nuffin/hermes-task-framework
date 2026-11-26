@@ -1,7 +1,7 @@
 ---
 name: task-nested-subtask-lifecycle
-description: "Use when a related TODO needs an independently managed child task."
-version: 1.1.0
+description: "Use when a related TODO needs a bounded child-task decision."
+version: 1.2.0
 author: Hermes Agent
 license: MIT
 category: hermes
@@ -17,35 +17,123 @@ metadata:
 
 # Nested Subtask Lifecycle
 
-Use this optional skill when a TODO is strongly related to its parent but is
-independently lifecycle-deliverable and does not fully overlap existing work.
+Use this optional skill to route a strongly related TODO to a bounded child
+objective without treating the child as an automatic extension of the parent.
+The task-framework contract, accepted events, reducer state, receipts, and
+readback are authoritative; `TASK.md`, metadata, `INDEX`, `MEMORY.md`,
+`CHANGELOG.md`, manifests, and named-output views are projections or context.
 
-## Create
+## Authority and identity
 
-Create a real, first-class child with the task-framework manager:
+Resolve the configured task root from the actual configuration/registry
+authority (normally `HERMES_TASKS_ROOT` when explicitly set). Reject an
+ambiguous root, path escape, symlink escape, missing identity, or unauthorized
+target. Bind provider, model, resolver, author/reviewer, and process/session/
+dispatch identity whenever the contract requires them; never fill a missing
+value with a plausible default.
 
-```bash
-python3 skills/task-framework/scripts/manage_task.py create <name> \
-  --parent <parent-hash-or-directory> --desc "Bounded child goal"
-```
+The v1 `task-contract` schema establishes `task_id` and permits
+`parent_task_id`; it also permits `continues_from` for guarded continuation or
+rework bindings. `continues_from` is not a parent link. The schema does not establish `parent_path`, `parent_hash`, a general subtask-depth field, or a child-specific scope. The typed-target registry does expose task-local scopes such as `task`, `task-root`, `task-runtime`, `task-steps`, and `task-evidence`; use only the exact scope declared by the current operation. Named-output/reference semantics are not established. Treat each unsupported field or semantic as `PENDING`/`UNKNOWN` unless the current schema/registry/CLI/test contract is cited for the exact operation and field.
 
-The child is created only under `<parent>/subtasks/` and receives its own
-`TASK.md`, `MEMORY.md`, `CHANGELOG.md`, metadata, input, and output. Children
-cannot create further children. Never hand-edit metadata or move child dirs.
+The compatibility `manage_task.py create --parent` path and nested-subtask
+tests evidence `parent_hash`, `parent_path`, `is_subtask`, `depth: 1`, exact
+`parent/subtasks/` containment, and rejection of a child creating a deeper
+child. That evidence does not promote nested-task automation or those metadata
+keys into the canonical runtime contract. Keep the no-deeper-child guard when
+working with that compatibility surface; do not infer a general depth contract.
 
-A child may nest its own `runtime/` execution-state directory (formats owned
-by `compact-directory-memory`). The child's `runtime/INDEX.md` is independent:
-the parent's INDEX records the child only at subtask granularity — one row for
-the child itself, never the child's internal runtime items.
+## Route before creation
 
-## Route and verify
+1. Read the parent contract and replayed event state. Treat the parent
+   `TASK.md` Manifest/TODO as navigation and intake context only.
+2. Write a bounded Problem Kernel: `objective`, `in-scope`, `non-goals`,
+   `unchanged behavior`, `deliverable`, and `acceptance/stop condition`.
+3. Decide whether the issue is continuous work, an explicitly authorized
+   nested child, or a separate top-level task. A child issue or follow-up does
+   not automatically enlarge the parent scope.
+4. Check the current command registry and CLI for an exposed guarded child
+   creation operation. The bounded canonical evidence marks nested lifecycle
+   automation `SECOND-STAGE`/`PENDING`/`UNKNOWN`; do not use the legacy manager
+   create path as a canonical writer when that evidence is unchanged.
+5. If no exact guarded operation exists, return a structured `PENDING`,
+   `UNKNOWN`, or `NOT_IMPLEMENTED` finding. Do not create a directory, edit
+   metadata, or claim that routing completed.
 
-Record the child path or hash in the parent's TODO outcome and mark that TODO
-`routed` with scope `nested`. The parent remains incomplete until its TODO is
-routed and the child follows its own checklist lifecycle. `reindex` and the
-stable task API expose parent/child relationships; root indexes list children
-under their parent, not as independent root rows.
+If a future/current contract explicitly exposes child creation, it must still
+use the guarded sequence: authorized root and target, complete identity,
+contract/source digest and CAS, typed event through the service, receipt and
+evidence, reducer projections, and byte/digest/replay readback. A successful
+parser or a new directory is not completion.
 
-A child is valid only when its real path is contained by the exact parent's
-`subtasks/` directory. Symlinks and paths outside that directory are rejected.
-Reset clears only the selected child's generated output and preserves input.
+## Parent/child containment and safety
+
+Where a compatibility reader exposes a child, its real path must be directly
+contained by the exact parent `subtasks/` directory and within the configured
+root; symlinks and outside paths are rejected. Root listings may show the
+parent while omitting the child as an independent root, but that is a
+projection/navigation rule, not proof of lifecycle state. Validate the child
+contract's `parent_task_id` against the parent's canonical `task_id`; do not
+use a directory basename or `parent_hash` as runtime identity.
+
+The current compatibility guard rejects a child that attempts to create a
+further child. Preserve that safety boundary. Do not repair a legacy child by
+hand-moving it, editing metadata directly, calling an implicit index writer,
+performing legacy migration, or using destructive cleanup. Legacy children
+may be diagnosed through read-only/guarded plans or refused; migration and
+metadata-rewrite semantics remain `PENDING`/`UNKNOWN`.
+
+## Context, outputs, and acceptance
+
+The parent Manifest and child `TASK.md`, `MEMORY.md`, and `CHANGELOG.md` are
+context/projections. They can record navigation, a handoff, or a named link,
+but cannot establish a child fact, acceptance, completion, dependency, or
+parent status. A checkbox, manifest row, index row, diagnostic, or named-output
+entry alone is never acceptance.
+
+Named-output and artifact-reference resolution is `PENDING`/`UNKNOWN` in the
+bounded contract. Never treat a named output path as arbitrary external write
+permission. Any supported artifact dependency must have an explicitly
+authorized typed target and scope, canonicalized root containment, source and
+artifact digests, readback digest, and the required event/receipt/evidence
+binding. If any boundary, resolver, digest, or readback is absent, fail closed.
+
+For a child to be considered complete, use the exposed contract-bound
+operation and read back its result. `completion-check` is read-only
+eligibility, not success. `accept` records the guarded `ACCEPTED` event and
+completion receipt when its preconditions pass. Artifact acceptance additionally
+requires the `final-review` boundary: final artifact path, artifact digest,
+readback digest, scope, review receipt, and reviewer identity. Do not infer
+which operation applies from a manifest; cite the child contract and receipt.
+
+## Execution Focus and convergence
+
+Keep one child objective, one explicit acceptance boundary, and one evidence
+artifact. Child artifacts or diagnostics are not parent completion. A failure,
+blocked child, or unavailable nested writer requires a bounded handoff with
+`scope`, `completed`, `remaining blockers`, `evidence`, and `next command`; it
+does not authorize retry loops, parent-scope expansion, metadata repair, or
+silent success. Reconcile the parent only through its own guarded event and
+receipt path after the child result is independently evidenced.
+
+## Verification checklist
+
+- Parent and child resolve to canonical contracts and replayed events; identity
+  uses `task_id`/`parent_task_id`, not projection paths or hashes.
+- `continues_from` is tied only to the cited guarded continuation/rework
+  binding; unsupported depth, path, scope, named-output, and reference claims
+  are labeled `PENDING`/`UNKNOWN`.
+- Every mutation has a typed event, receipt/evidence, CAS/digest binding, and
+  byte/digest/replay readback; a checkbox or manifest is never substituted.
+- Artifact dependencies pass authorized-root containment, typed scope,
+  digest, readback, and authorization checks; no named path grants permission.
+- No child-of-child creation, hand-move, direct metadata/index edit, legacy
+  migration, or destructive reset is used as a repair.
+- The final report separates completed child evidence from parent completion and
+  records any blocked or unimplemented follow-up.
+
+Load the task-framework references for the applicable authority details:
+[canonical-runtime-contract.md](../task-framework/references/canonical-runtime-contract.md),
+[lifecycle-and-state-machine.md](../task-framework/references/lifecycle-and-state-machine.md),
+[task-memory-and-subtasks.md](../task-framework/references/task-memory-and-subtasks.md),
+and [command-and-legacy-reference.md](../task-framework/references/command-and-legacy-reference.md).

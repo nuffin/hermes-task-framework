@@ -2,9 +2,9 @@
 
 ## Scope
 
-- Only `skills/task-tracker/SKILL.md` was reconciled in this lane.
-- One same-directory artifact records the evidence and follow-up required by the reconciliation brief.
-- This lane did not modify any task-lifecycle skill, compact-directory-memory, sync/root-git skill, runtime code, schema, registry, CLI, tests, PS source, pip, remote, deploy, commit, or push.
+- This remediation is strictly limited to `skills/task-framework/phase3/registry.py` and this reconciliation record.
+- The registry contract is aligned to the already-verified Phase 3 service and command reference; no service, schema, CLI, test, or other skill change is required.
+- No real task creation/dispatch, remote operation, deploy, commit, or push was performed.
 
 ## Hashes
 
@@ -24,12 +24,20 @@
 
 ## Verification
 
-- `git diff --check -- skills/task-tracker/SKILL.md` passed.
-- Document scan found 9 headings, zero fenced-code lines, balanced fences, 5 links, no duplicate heading titles, and all 5 local authority links resolve.
-- Dangerous legacy semantic scan found no executable direct-checkbox writer, no executable `update-index.py` fallback, no direct projection writer instruction, and no old “task-framework need not know tracker” isolation claim.
+- `git diff --check -- skills/task-framework/phase3/registry.py skills/task-tracker/RECONCILIATION.md` passed.
+- `PYTHONPATH=skills/task-framework pytest -q tests/test_phase3_core.py::test_full_phase3_registry_validates_against_command_contract_v1 tests/test_read_only_contract_matrix.py` passed: 2 tests.
+- Readback confirmed `reconcile` remains `mode="W"` with `implemented=True`, `event_type=""`, and `receipt_kind=""`; no test, schema, CLI, service, or other-skill diff was introduced by this remediation.
+- SHA-256 readback is reported by the remediation handoff; this record is not a suite completion claim or release review PASS.
 
-## Unhandled follow-up
+## Historical evidence retained
 
-- The Phase 3 registry metadata currently labels `reconcile` with `event_type: RECONCILE` (`phase3/registry.py:149`), while the task-framework references and service behavior describe protected delegation that records the actual execution/review event or quarantines failure. Resolving that source/document discrepancy belongs to a separate task-framework lane and was intentionally not changed here.
+- Before this remediation, the Phase 3 registry metadata labeled `reconcile` with `event_type: RECONCILE` and `receipt_kind: execution` (`phase3/registry.py:149`), while the task-framework references and service behavior described protected delegation that records the actual execution/review event or quarantines failure. This historical discrepancy is retained here as evidence of the blocker that was repaired.
 - A tracker-specific guarded write path remains unclaimed because no complete source/schema/CLI/test contract was found. The reconciled skill therefore uses `NOT_IMPLEMENTED`/`PENDING`/`UNKNOWN`/structured-refusal routing and provides no direct-writer fallback.
-- This is a task-tracker reconciliation only; it is not a suite completion claim or release review PASS.
+- This remediation is not a suite completion claim or release review PASS.
+
+## Resolution
+
+- Conflict resolved: `phase3/registry.py` now keeps `reconcile` as a guarded, implemented W operation while declaring empty `event_type` and `receipt_kind`, the established non-event/non-receipt representation for this protected delegation surface. The command remains mutation-capable; it is not Q or a no-op.
+- Final aligned semantics: `phase3/service.py:859-908` validates and binds the late result, routes successful `SUCCEEDED`/`COMPLETED`/`OK` results to `execution_record()` (`EXECUTION_RECORDED` / execution receipt), routes `REWORK_REQUIRED`/`REJECTED` to `review_record()` (`REVIEW_RECORDED` / review receipt), and quarantines invalid, stale, closed, or unrecognized results. The command reference at `skills/task-framework/references/command-and-legacy-reference.md:25` states the same boundary.
+- Schema/validation evidence: `command-contract/v1` permits string-valued event and receipt fields, `validate_registry()` remains the authoritative registry check, and the existing Phase 3 registry test covers `validate_registry() == ()`; no schema or test update was necessary.
+- The no-direct-tracker-writer rule and the `PENDING`/`UNKNOWN` boundaries remain unchanged.

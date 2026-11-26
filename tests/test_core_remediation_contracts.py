@@ -303,4 +303,3 @@ def test_minimum_review_rounds_gate_completion(profile, rounds, required, tmp_pa
     result = service.completion_check()
     assert result["minimum_reviews"] == required
     assert result["review_count"] >= required
-

@@ -68,7 +68,7 @@ For the authority table, receipt/readback binding, and fail-closed conflict beha
 
 A guarded lifecycle is: resolve the authorized task and scope; establish complete identity; snapshot and validate the contract/CAS; append a typed event through the service; persist receipt/evidence; derive guarded projections; and read back bytes, digests, and replay coherence. `completion-check` is eligibility, not success. `final-review` is an artifact-bound acceptance record. `reopen`, `continue`, and revision/rework boundaries are only those supported by the named event/schema/CLI/test contracts.
 
-For state/event boundaries, TASK/TODO projection rules, completion, continuation, and bounded creation guidance, load [lifecycle-and-state-machine.md](references/lifecycle-and-state-machine.md).
+For state/event boundaries, TASK/TODO projection rules, completion, continuation, bounded creation guidance, and the ordinary-dialogue clarification/preflight gate for task creation and delegation, load [lifecycle-and-state-machine.md](references/lifecycle-and-state-machine.md). Requirement meaning remains routed through [task-requirement-intake](../task-requirement-intake/SKILL.md); neither document creates a runtime authority.
 
 ## 4. Guarded mutation pipeline
 
@@ -86,7 +86,11 @@ Parse, digest, root, identity, evidence, replay, path, scope, and readback confl
 
 ## 5. Identity and scope
 
-Use the actual configuration/registry authority for the task root; do not infer a default from this document. Keep the conceptual boundary of `input/`, `output/`, runtime, and evidence separate from authorized external targets. Complete provider/model/resolver and process/session/dispatch identity, plus author/reviewer roles where required, is part of the machine contract. Missing identity, changed target/CAS, or unresolved path scope is a structured refusal or `PENDING`/`UNKNOWN` finding, never a fabricated default.
+Use the actual configuration/registry authority for the task root. The configured task root is the default filesystem boundary for task-local operations; this wording does not infer authorization from the document or grant access outside the resolved root. Keep the conceptual boundary of `input/`, `output/`, runtime, and evidence separate from authorized external targets. Complete provider/model/resolver and process/session/dispatch identity, plus author/reviewer roles where required, is part of the machine contract. Missing identity, changed target/CAS, or unresolved path scope is a structured refusal or `PENDING`/`UNKNOWN` finding, never a fabricated default.
+
+### Authorized External Targets
+
+An external target is authorized only when the contract, concrete step brief, or explicitly guarded operation names its exact absolute path or concrete external object and allowed operation. The current directory, repository, branch, project name, task name, registry, or configured task root never implies an external target; no external target is inferred by default. External targets remain separate from the default filesystem boundary and must pass the same scope, identity, target, and readback guards.
 
 For path boundaries, projection layout, and unresolved task-`tmp` policy, load [task-directory-layout.md](references/task-directory-layout.md).
 
@@ -119,6 +123,7 @@ For historical/refusal examples and pitfalls, load [migration-and-archive.md](re
 | memory/nested-task question | `task-memory-and-subtasks.md` |
 | migration/archive question | `migration-and-archive.md` |
 | safety/pitfall question | `pitfalls.md` |
+| first task creation, L0→L1 dispatch, or L1→L2 child proposal | `lifecycle-and-state-machine.md` + `task-requirement-intake/SKILL.md` + `hierarchical-delegate` authority |
 | video/TTS/compositing/subtitle/slideshow | no reference is created in this stage; use the pending note below |
 
 Minimal exposed command index: Q — `commands`, `contract`, `completion-check`, `describe`, `repair-dry-run`, current exposed guarded read-only `repair-check` and `repair-fill-plan` (`Q`/`IMPLEMENTED`, CLI available), and `reindex --mode Q`; W — `bootstrap`, canonical `status`, `accept`, `reopen`, `continue`, `abandon`, `dispatch`, `execution-record`, `review-record`, `revision-request`, `final-review`, and `supersede`; protected delegation — `reconcile` records the actual execution/review event on success and quarantines failure; refusal — `repair-apply`, `reindex-apply`, `set-extension`, `reset`, and `run`.
@@ -131,4 +136,4 @@ The split and verification facts are recorded in [references-split-manifest.md](
 
 ## 11. Safe operating checklist
 
-Before any operation, identify the exact registry name and mode; resolve the authorized root and target; collect complete identity; snapshot and validate contract/digest/CAS; classify Q, W/IMPLEMENTED, registry-only, or `NOT_IMPLEMENTED`; append a typed event only through the guarded service; create receipt/evidence; project; read back; and verify the result. If a command is not exposed, a field is missing, a source/schema/test citation is absent, a projection conflicts with replay, or the target/CAS changes, stop and return a structured refusal or `PENDING`/`UNKNOWN` finding. Never convert uncertainty into a writer, cleanup, migration, acceptance, or success claim.
+Before any operation, and before proposing the first task creation or any L0→L1/L1→L2 dispatch, run the ordinary-dialogue clarification/preflight gate in `lifecycle-and-state-machine.md`. Then identify the exact registry name and mode; resolve the authorized root and target; collect complete identity; snapshot and validate contract/digest/CAS; classify Q, W/IMPLEMENTED, registry-only, or `NOT_IMPLEMENTED`; append a typed event only through the guarded service; create receipt/evidence; project; read back; and verify the result. If a command is not exposed, a field is missing, a source/schema/test citation is absent, a projection conflicts with replay, or the target/CAS changes, stop and return a structured refusal or `PENDING`/`UNKNOWN` finding. Never convert uncertainty into a writer, cleanup, migration, acceptance, or success claim.
