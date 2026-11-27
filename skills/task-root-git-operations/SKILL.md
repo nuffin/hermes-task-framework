@@ -120,6 +120,12 @@ classify the `git diff --check` finding as evidence-format preservation before
 committing; never mutate raw logs merely to silence the check. Record the
 exception in the task's CHANGELOG or delivery report.
 
+## Task-plan checkpoint commits
+
+For a parent task whose execution plan is represented by `TASK.md` or a task contract, create an exact task-directory baseline commit immediately after bootstrap and read back. Before changing the plan, preserve the current checkpoint; after changing it, create a separate exact task-directory commit and read back the before/after diff, commit path list, status, and task files. This records plan evolution without mixing another task's files into the checkpoint.
+
+Do not treat a chat message, a child result, or a direct projection edit as a durable plan change. If the task framework exposes a canonical contract/event writer, use it first; the Git checkpoint is evidence of the task artifact change, not a replacement for the canonical lifecycle receipt. If the plan change cannot be represented and read back through the supported task path, stop and report the lifecycle gap instead of editing `TASK.md` as an unsupported shortcut.
+
 ## Rebase without disturbing active tasks
 
 ### Clean shared root
