@@ -68,6 +68,8 @@ For the authority table, receipt/readback binding, and fail-closed conflict beha
 
 A guarded lifecycle is: resolve the authorized task and scope; establish complete identity; snapshot and validate the contract/CAS; append a typed event through the service; persist receipt/evidence; derive guarded projections; and read back bytes, digests, and replay coherence. `completion-check` is eligibility, not success. `final-review` is an artifact-bound acceptance record. `reopen`, `continue`, and revision/rework boundaries are only those supported by the named event/schema/CLI/test contracts.
 
+A canonical child edge uses the single `child-create` W operation. It defaults to a direct first-level child under `parent/subtasks/`; a computed depth greater than one requires an explicit current confirmation/authorization marker in the exact request. The child contract, parent `CHILD_CREATED` event, child `CREATED` event, dedicated receipt, and cross-tree readback bind the edge. The compatibility `manage_task.py create --parent` path is not this operation and cannot establish canonical parentage.
+
 For state/event boundaries, TASK/TODO projection rules, completion, continuation, bounded creation guidance, and the ordinary-dialogue clarification/preflight gate for task creation and delegation, load [lifecycle-and-state-machine.md](references/lifecycle-and-state-machine.md). Requirement meaning remains routed through [task-requirement-intake](../task-requirement-intake/SKILL.md); neither document creates a runtime authority.
 
 ## 4. Guarded mutation pipeline
@@ -126,7 +128,7 @@ For historical/refusal examples and pitfalls, load [migration-and-archive.md](re
 | first task creation, L0→L1 dispatch, or L1→L2 child proposal | `lifecycle-and-state-machine.md` + `task-requirement-intake/SKILL.md` + `hierarchical-delegate` authority |
 | video/TTS/compositing/subtitle/slideshow | no reference is created in this stage; use the pending note below |
 
-Minimal exposed command index: Q — `commands`, `contract`, `completion-check`, `describe`, `repair-dry-run`, current exposed guarded read-only `repair-check` and `repair-fill-plan` (`Q`/`IMPLEMENTED`, CLI available), and `reindex --mode Q`; W — `bootstrap`, canonical `status`, `accept`, `reopen`, `continue`, `abandon`, `dispatch`, `execution-record`, `review-record`, `revision-request`, `final-review`, and `supersede`; protected delegation — `reconcile` records the actual execution/review event on success and quarantines failure; refusal — `repair-apply`, `reindex-apply`, `set-extension`, `reset`, and `run`.
+Minimal exposed command index: Q — `commands`, `contract`, `completion-check`, `describe`, `repair-dry-run`, current exposed guarded read-only `repair-check` and `repair-fill-plan` (`Q`/`IMPLEMENTED`, CLI available), and `reindex --mode Q`; W — `bootstrap`, canonical `child-create`, canonical `status`, `accept`, `reopen`, `continue`, `abandon`, `dispatch`, `execution-record`, `review-record`, `revision-request`, `final-review`, and `supersede`; protected delegation — `reconcile` records the actual execution/review event on success and quarantines failure; refusal — `repair-apply`, `reindex-apply`, `set-extension`, `reset`, and `run`.
 
 ## 10. SECOND-STAGE and not-migrated material
 

@@ -15,7 +15,7 @@ _FRAMEWORK_ROOT = Path(__file__).resolve().parents[1]
 if str(_FRAMEWORK_ROOT) not in sys.path:
     sys.path.insert(0, str(_FRAMEWORK_ROOT))
 from phase2.contracts import result_exit
-from phase2.runtime import readback_runtime
+from phase2.runtime import readback_child_binding, readback_runtime
 from phase3 import error_result
 
 
@@ -35,6 +35,31 @@ def section(text: str, heading: str) -> str:
 def title(text: str) -> str:
     match = re.search(r"^# Task:\s*(.+)$", text, re.MULTILINE)
     return match.group(1).strip() if match else ""
+
+
+def _authorized_root_for(task_dir: Path, root_relpath: str | None) -> Path | None:
+    """Infer the configured root only when the canonical relative path agrees."""
+    if not isinstance(root_relpath, str) or not root_relpath or root_relpath.startswith("/") or "\\" in root_relpath:
+        return None
+    for candidate in (task_dir, *task_dir.parents):
+        if (candidate / root_relpath).resolve() == task_dir.resolve():
+            return candidate
+    return None
+
+
+def _child_dirs(task_dir: Path) -> list[Path]:
+    """Discover canonical and legacy direct children without following links."""
+    values: set[Path] = set()
+    for raw in manage_task._find_child_task_dirs(task_dir):
+        value = Path(raw)
+        if value.is_dir() and not value.is_symlink():
+            values.add(value.resolve())
+    directory = task_dir / "subtasks"
+    if directory.is_dir() and not directory.is_symlink():
+        for value in directory.iterdir():
+            if value.is_dir() and not value.is_symlink():
+                values.add(value.resolve())
+    return sorted(values)
 
 
 def parse_checklist(text: str) -> list[dict]:
@@ -106,15 +131,59 @@ def describe_path(task_dir: Path) -> dict:
     task_text = snapshot["projections"].get("TASK.md", "")
     metadata = contract.get("metadata", {})
     children = []
-    for child in manage_task._find_child_task_dirs(task_dir):
+    for child_path in _child_dirs(task_dir):
+        child = str(child_path)
         try:
-            child_snapshot = readback_runtime(Path(child).resolve())
+            child_snapshot = readback_runtime(child_path)
         except Exception as exc:
             raise ValueError(f"canonical child readback failed for {child}: {exc}") from exc
         child_contract = child_snapshot["contract"]
-        if child_contract.get("parent_task_id") == contract.get("task_id"):
-            children.append({"hash": manage_task._task_hash_from_dir(child) or child_contract.get("task_id"),
-                             "path": str(Path(child).resolve()), "name": Path(child).name})
+        candidates = [event for event in snapshot["events"]
+                      if event.get("event_type") == "CHILD_CREATED"
+                      and ((event.get("payload") or {}).get("child") or {}).get("task_id") == child_contract.get("task_id")]
+        if len(candidates) != 1:
+            # Compatibility-only read: legacy manager-created children may have
+            # a parent_task_id projection but no canonical CHILD_CREATED edge.
+            # They are never accepted by the child-create writer.
+            binding_fields = {"parent_task_id", "parent_root_relpath", "parent_link_id",
+                              "parent_epoch", "parent_revision", "depth"}
+            if (child_contract.get("parent_task_id") == contract.get("task_id")
+                    and not binding_fields.issubset(child_contract)):
+                children.append({"hash": manage_task._task_hash_from_dir(child) or child_contract.get("task_id"),
+                                 "path": str(child_path), "name": child_path.name,
+                                 "canonical": False, "compatibility": True})
+            continue
+        event = candidates[0]
+        payload = event.get("payload") or {}
+        parent_binding = payload.get("parent") or {}
+        parent_relpath = parent_binding.get("root_relpath")
+        authorized_root = _authorized_root_for(task_dir, parent_relpath)
+        if authorized_root is None or not isinstance(parent_relpath, str):
+            continue
+        try:
+            if (authorized_root / parent_relpath).resolve() != task_dir:
+                continue
+            expected_child_relpath = child_path.relative_to(authorized_root).as_posix()
+            if payload["child"].get("root_relpath") != expected_child_relpath:
+                continue
+            readback_child_binding(task_dir, child_path, event)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        children.append({"hash": manage_task._task_hash_from_dir(child) or child_contract.get("task_id"),
+                         "path": str(child_path), "name": child_path.name})
+    parent_info = None
+    if contract.get("parent_task_id"):
+        parent_path = None
+        parent_relpath = contract.get("parent_root_relpath")
+        if isinstance(parent_relpath, str) and parent_relpath and task_dir.parent.name == "subtasks":
+            candidate = task_dir.parent.parent
+            authorized_root = _authorized_root_for(candidate, parent_relpath)
+            if authorized_root is not None and (authorized_root / parent_relpath).resolve() == candidate.resolve() and candidate.is_dir():
+                parent_path = str(candidate)
+        parent_info = {
+            "hash": contract.get("parent_task_id", "").rsplit("-", 1)[-1],
+            "path": parent_path,
+        }
     return {
         "path": str(task_dir),
         "directory": task_dir.name,
@@ -125,11 +194,7 @@ def describe_path(task_dir: Path) -> dict:
         "goal": contract.get("description", ""),
         "memory_layout": "flat",
         "memory_root": None,
-        "parent": {
-            "hash": (contract.get("parent_task_id", "").rsplit("-", 1)[-1]
-                     if contract.get("parent_task_id") else None),
-            "path": None,
-        } if contract.get("parent_task_id") else None,
+        "parent": parent_info,
         "children": children,
         "checklist": parse_checklist(task_text),
         "todos": [],

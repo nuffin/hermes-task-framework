@@ -1,0 +1,25 @@
+{
+  "schema": "child-create-request",
+  "version": "v1",
+  "request_id": "request-fixture",
+  "parent_task_id": "parent-fixture",
+  "expected_parent_epoch": 0,
+  "expected_parent_revision": 1,
+  "child_contract": {
+    "schema": "task-contract",
+    "version": "v1",
+    "task_id": "child-fixture",
+    "title": "child-fixture",
+    "description": "fixture",
+    "execution_state": "PENDING",
+    "acceptance_state": "PENDING",
+    "epoch": 0,
+    "auto_complete": false,
+    "execution_profile": "fast",
+    "review_rounds": 0,
+    "final_review": true,
+    "steps": [],
+    "metadata": {}
+  },
+  "child_step_briefs": []
+}

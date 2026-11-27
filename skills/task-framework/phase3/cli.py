@@ -87,6 +87,7 @@ def _typed_evidence(values: list[str]) -> list[dict[str, Any]]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="phase3", description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--authorized-root", type=Path, default=os.environ.get("HERMES_TASKS_ROOT"))
     parser.add_argument("--session-id")
     parser.add_argument("--dispatch-id")
     parser.add_argument("--process-id")
@@ -140,7 +141,7 @@ def main(argv: list[str] | None = None) -> int:
                 result = error_result("IDENTITY_MISMATCH", str(exc), mutation_applied=False)
                 print(json.dumps(result, ensure_ascii=False, sort_keys=True, default=str))
                 return result_exit(result)
-        service = GuardedMutationService(args.root)
+        service = GuardedMutationService(args.root, authorized_root=args.authorized_root)
         if args.command == "bootstrap":
             try:
                 contract = json.loads(Path(args.contract_json).read_text(encoding="utf-8"))

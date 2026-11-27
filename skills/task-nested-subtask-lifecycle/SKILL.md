@@ -32,16 +32,15 @@ target. Bind provider, model, resolver, author/reviewer, and process/session/
 dispatch identity whenever the contract requires them; never fill a missing
 value with a plausible default.
 
-The v1 `task-contract` schema establishes `task_id` and permits
-`parent_task_id`; it also permits `continues_from` for guarded continuation or
-rework bindings. `continues_from` is not a parent link. The schema does not establish `parent_path`, `parent_hash`, a general subtask-depth field, or a child-specific scope. The typed-target registry does expose task-local scopes such as `task`, `task-root`, `task-runtime`, `task-steps`, and `task-evidence`; use only the exact scope declared by the current operation. Named-output/reference semantics are not established. Treat each unsupported field or semantic as `PENDING`/`UNKNOWN` unless the current schema/registry/CLI/test contract is cited for the exact operation and field.
+The v1 `task-contract` schema establishes `task_id` and permits `parent_task_id`. The canonical `child-create` request additionally binds `parent_root_relpath`, `parent_link_id`, `parent_epoch`, `parent_revision`, and derived `depth` in the child contract; its exact request, confirmation marker, event, receipt, and CLI/API contract are owned by the task-framework schema and registry. `continues_from` is not a parent link. The typed-target registry exposes `task-subtasks` only for this guarded operation; use only the exact scope declared by the current operation. Named-output/reference semantics remain separate. Unsupported fields or semantics still remain `PENDING`/`UNKNOWN` unless the current schema/registry/CLI/test contract is cited.
 
 The compatibility `manage_task.py create --parent` path and nested-subtask
 tests evidence `parent_hash`, `parent_path`, `is_subtask`, `depth: 1`, exact
-`parent/subtasks/` containment, and rejection of a child creating a deeper
-child. That evidence does not promote nested-task automation or those metadata
-keys into the canonical runtime contract. Keep the no-deeper-child guard when
-working with that compatibility surface; do not infer a general depth contract.
+`parent/subtasks/` containment, and rejection of a child creating further
+children. That evidence does not authorize canonical writes. Compatibility
+requests retain the no-deeper-child guard; canonical requests use the same
+`child-create` operation and require the exact current confirmation marker for
+computed depth greater than one.
 
 ## Route before creation
 
@@ -52,13 +51,8 @@ working with that compatibility surface; do not infer a general depth contract.
 3. Decide whether the issue is continuous work, an explicitly authorized
    nested child, or a separate top-level task. A child issue or follow-up does
    not automatically enlarge the parent scope.
-4. Check the current command registry and CLI for an exposed guarded child
-   creation operation. The bounded canonical evidence marks nested lifecycle
-   automation `SECOND-STAGE`/`PENDING`/`UNKNOWN`; do not use the legacy manager
-   create path as a canonical writer when that evidence is unchanged.
-5. If no exact guarded operation exists, return a structured `PENDING`,
-   `UNKNOWN`, or `NOT_IMPLEMENTED` finding. Do not create a directory, edit
-   metadata, or claim that routing completed.
+4. Check the current command registry and CLI for the exposed guarded `child-create` operation. Use that single operation for first-level and explicitly authorized deeper children; never use the legacy manager create path as a canonical writer.
+5. For computed depth greater than one, require the exact current confirmation/authorization marker. If the operation or marker is unavailable, return a structured `PENDING`, `UNKNOWN`, or `NOT_IMPLEMENTED` finding. Do not create a directory, edit metadata, or claim that routing completed.
 
 If a future/current contract explicitly exposes child creation, it must still
 use the guarded sequence: authorized root and target, complete identity,
@@ -76,12 +70,15 @@ projection/navigation rule, not proof of lifecycle state. Validate the child
 contract's `parent_task_id` against the parent's canonical `task_id`; do not
 use a directory basename or `parent_hash` as runtime identity.
 
-The current compatibility guard rejects a child that attempts to create a
-further child. Preserve that safety boundary. Do not repair a legacy child by
-hand-moving it, editing metadata directly, calling an implicit index writer,
-performing legacy migration, or using destructive cleanup. Legacy children
-may be diagnosed through read-only/guarded plans or refused; migration and
-metadata-rewrite semantics remain `PENDING`/`UNKNOWN`.
+The compatibility guard rejects a child that attempts to create a further
+child. Preserve that safety boundary for compatibility trees. Canonical
+`child-create` uses the same direct containment rule at every level, but a
+computed depth greater than one is permitted only with the exact current
+confirmation marker. Do not repair a legacy child by hand-moving it, editing
+metadata directly, calling an implicit index writer, performing legacy
+migration, or using destructive cleanup. Legacy children may be diagnosed
+through read-only/guarded plans or refused; migration and metadata-rewrite
+semantics remain `PENDING`/`UNKNOWN`.
 
 ## Context, outputs, and acceptance
 
@@ -121,14 +118,15 @@ receipt path after the child result is independently evidenced.
 - Parent and child resolve to canonical contracts and replayed events; identity
   uses `task_id`/`parent_task_id`, not projection paths or hashes.
 - `continues_from` is tied only to the cited guarded continuation/rework
-  binding; unsupported depth, path, scope, named-output, and reference claims
-  are labeled `PENDING`/`UNKNOWN`.
+  binding; any depth request is checked against the canonical `child-create`
+  contract and its current confirmation marker.
 - Every mutation has a typed event, receipt/evidence, CAS/digest binding, and
   byte/digest/replay readback; a checkbox or manifest is never substituted.
 - Artifact dependencies pass authorized-root containment, typed scope,
   digest, readback, and authorization checks; no named path grants permission.
-- No child-of-child creation, hand-move, direct metadata/index edit, legacy
-  migration, or destructive reset is used as a repair.
+- No child-of-child compatibility creation, hand-move, direct metadata/index
+  edit, legacy migration, or destructive reset is used as a repair. Canonical
+  deeper children, when explicitly authorized, reuse `child-create`.
 - The final report separates completed child evidence from parent completion and
   records any blocked or unimplemented follow-up.
 

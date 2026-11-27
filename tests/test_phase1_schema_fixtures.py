@@ -30,6 +30,7 @@ VALID_FILES = {
     "runtime-state": "runtime-state.json",
     "runtime-event": "runtime-event.json",
     "receipt": "receipt.json",
+    "child-create-request": "child-create-request.json",
     "evidence": "evidence.json",
     "typed-target": "typed-target.json",
     "yolo-dispatch": "yolo-dispatch.json",

@@ -159,6 +159,9 @@ def _task(data: Mapping[str, Any]) -> None:
             raise ValidationError("child parent_task_id must differ from task_id")
         if not isinstance(data["parent_root_relpath"], str) or not data["parent_root_relpath"]:
             raise ValidationError("parent_root_relpath must be non-blank")
+        relpath = data["parent_root_relpath"]
+        if relpath.startswith("/") or "\\" in relpath or "\x00" in relpath or any(part in {".", ".."} for part in relpath.split("/")):
+            raise ValidationError("parent_root_relpath must be a safe relative POSIX path")
         if not isinstance(data["parent_link_id"], str) or not data["parent_link_id"]:
             raise ValidationError("parent_link_id must be non-blank")
         for key in ("parent_epoch", "parent_revision", "depth"):
