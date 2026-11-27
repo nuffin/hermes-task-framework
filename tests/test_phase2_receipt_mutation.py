@@ -26,6 +26,14 @@ def contract():
     }
 
 
+def step_entries():
+    return [{"step_id": "s1", "title": "Execute mutation step",
+             "objective": "execute the mutation step",
+             "inputs": ["mutation contract"],
+             "outputs": ["mutation result"],
+             "acceptance": ["mutation result is readable"]}]
+
+
 def actor():
     return {"session_id": "s-a", "dispatch_id": "d-a"}
 
@@ -51,7 +59,7 @@ def test_receipt_roundtrip_and_conflict(tmp_path):
 
 def test_guarded_pipeline_completion_and_read_only_check(tmp_path):
     service = MutationService(tmp_path / "task")
-    snapshot = service.bootstrap(contract(), actor=actor())
+    snapshot = service.bootstrap(contract(), steps=step_entries(), actor=actor())
     assert snapshot["state"]["execution_state"] == "PENDING"
     service.record_execution("SUCCEEDED", actor=actor(), expected_epoch=0, result_id="exec-1", evidence=evidence(service))
     service.record_review("ACCEPTED", actor=actor(), expected_epoch=0, result_id="review-1")
@@ -66,7 +74,7 @@ def test_guarded_pipeline_completion_and_read_only_check(tmp_path):
 
 def test_reject_epoch_and_identity_without_mutation(tmp_path):
     service = MutationService(tmp_path / "task")
-    service.bootstrap(contract(), actor=actor())
+    service.bootstrap(contract(), steps=step_entries(), actor=actor())
     before = {str(p.relative_to(service.root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in service.root.rglob("*") if p.is_file()}
     with pytest.raises(MutationRejected) as identity_exc:
         service.record_execution("SUCCEEDED", actor={"session_id": ""}, expected_epoch=0, result_id="bad-identity")
@@ -81,7 +89,7 @@ def test_reject_epoch_and_identity_without_mutation(tmp_path):
 
 def test_reopen_advances_epoch_and_result_replay(tmp_path):
     service = MutationService(tmp_path / "task")
-    service.bootstrap(contract(), actor=actor())
+    service.bootstrap(contract(), steps=step_entries(), actor=actor())
     service.record_execution("SUCCEEDED", actor=actor(), result_id="exec-1", evidence=evidence(service))
     first = service.readback()
     second = service.record_execution("SUCCEEDED", actor=actor(), result_id="exec-1", evidence=evidence(service))
@@ -92,7 +100,7 @@ def test_reopen_advances_epoch_and_result_replay(tmp_path):
 
 def test_cli_contract_is_readback_only(tmp_path):
     service = MutationService(tmp_path / "task")
-    service.bootstrap(contract(), actor=actor())
+    service.bootstrap(contract(), steps=step_entries(), actor=actor())
     assert service.completion_check()["mutation_applied"] is False
 
 

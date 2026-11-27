@@ -22,13 +22,21 @@ def make_contract():
     return {"schema": "task-contract", "version": "v1", "task_id": "repair-task", "title": "Repair", "description": "x", "execution_state": "PENDING", "acceptance_state": "PENDING", "epoch": 0, "steps": ["s1"]}
 
 
+def step_entries():
+    return [{"step_id": "s1", "title": "Execute repair step",
+             "objective": "execute the repair step",
+             "inputs": ["repair contract"],
+             "outputs": ["repair result"],
+             "acceptance": ["repair result is readable"]}]
+
+
 def snapshot(root):
     return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in root.rglob("*") if p.is_file()}
 
 
 def test_check_plan_dry_run_and_query_are_read_only(tmp_path):
     root = tmp_path / "task"
-    bootstrap_task(root, make_contract())
+    bootstrap_task(root, make_contract(), steps=step_entries())
     before = snapshot(root)
     report = repair_check(root)
     plan = repair_fill_plan(root, report)
@@ -42,7 +50,7 @@ def test_check_plan_dry_run_and_query_are_read_only(tmp_path):
 
 def test_apply_and_w_mode_fail_closed_without_writes(tmp_path):
     root = tmp_path / "task"
-    bootstrap_task(root, make_contract())
+    bootstrap_task(root, make_contract(), steps=step_entries())
     before = snapshot(root)
     assert repair_apply(root)["code"] == NOT_IMPLEMENTED
     assert reindex(root, mode="W")["code"] == NOT_IMPLEMENTED
@@ -51,7 +59,7 @@ def test_apply_and_w_mode_fail_closed_without_writes(tmp_path):
 
 def test_bad_plan_digest_is_noop(tmp_path):
     root = tmp_path / "task"
-    bootstrap_task(root, make_contract())
+    bootstrap_task(root, make_contract(), steps=step_entries())
     plan = repair_fill_plan(root)
     before = snapshot(root)
     result = repair_dry_run(root, plan, "bad")
@@ -61,7 +69,7 @@ def test_bad_plan_digest_is_noop(tmp_path):
 
 def test_explicit_approved_apply_is_validated_but_not_implemented(tmp_path):
     root = tmp_path / "task"
-    bootstrap_task(root, make_contract())
+    bootstrap_task(root, make_contract(), steps=step_entries())
     plan = repair_fill_plan(root)
     before = snapshot(root)
     result = repair_apply(root, plan=plan, plan_digest=plan["plan_digest"], approval={"approved": True, "plan_digest": plan["plan_digest"]})

@@ -26,8 +26,15 @@ class TaskIntegrityTests(unittest.TestCase):
             "HERMES_INFERENCE_PROVIDER": "test-provider",
             "HERMES_MODEL_RESOLVER": "test-resolver",
         })
+        self.steps_file = self.tasks_root / "structured-steps.json"
+        self.steps_file.write_text(json.dumps([{
+            "step_id": "step-1", "title": "Integrity step",
+            "objective": "exercise task artifact integrity", "inputs": ["integrity fixture"],
+            "outputs": ["integrity result"], "acceptance": ["integrity result is readable"],
+        }]))
         subprocess.run(
-            [sys.executable, str(MANAGE), "create", "integrity-test", "--desc", "Integrity fixture"],
+            [sys.executable, str(MANAGE), "create", "integrity-test", "--desc", "Integrity fixture",
+             "--steps-file", str(self.steps_file)],
             env=self.env,
             check=True,
             capture_output=True,

@@ -23,7 +23,15 @@ class NestedSubtaskTests(unittest.TestCase):
             "HERMES_INFERENCE_PROVIDER": "test-provider",
             "HERMES_MODEL_RESOLVER": "test-resolver",
         })
-        subprocess.run([sys.executable, str(MANAGE), "create", "parent", "--desc", "Parent"], env=self.env, check=True, capture_output=True, text=True)
+        self.steps_file = self.root / "structured-steps.json"
+        self.steps_file.write_text(json.dumps([{
+            "step_id": "step-1", "title": "Execute task step",
+            "objective": "execute the task step", "inputs": ["task input"],
+            "outputs": ["task output"], "acceptance": ["task output is readable"],
+        }]))
+        subprocess.run([sys.executable, str(MANAGE), "create", "parent", "--desc", "Parent",
+                        "--steps-file", str(self.steps_file)], env=self.env, check=True,
+                       capture_output=True, text=True)
         self.parent = next(self.root.glob("*.parent-*"))
         self.phash = json.loads((self.parent / ".hermes-task.json").read_text())["hash"]
 
@@ -36,8 +44,16 @@ class NestedSubtaskTests(unittest.TestCase):
     def run_api(self, *args, check=True):
         return subprocess.run([sys.executable, str(API), *args], env=self.env, check=check, capture_output=True, text=True)
 
+    def create_task(self, name, description=None, parent=None, check=True):
+        args = ["create", name, "--steps-file", str(self.steps_file)]
+        if description:
+            args.extend(["--desc", description])
+        if parent:
+            args.extend(["--parent", parent])
+        return self.run_manage(*args, check=check)
+
     def test_create_describe_and_root_index_containment(self):
-        result = self.run_manage("create", "child", "--parent", self.phash, "--desc", "Child")
+        result = self.create_task("child", "Child", self.phash)
         child = next((self.parent / "subtasks").glob("*.child-*"))
         self.assertRegex(child.name, r"^\d{8}-\d{6}\.child-[a-z0-9]{6}$")
         meta = json.loads((child / ".hermes-task.json").read_text())
@@ -61,7 +77,7 @@ class NestedSubtaskTests(unittest.TestCase):
         bad = self.run_manage("create", "orphan", "--parent", "ffffff", check=False)
         self.assertNotEqual(bad.returncode, 0)
         self.assertFalse(list(self.root.glob("*.orphan-*")))
-        self.run_manage("create", "child", "--parent", self.phash)
+        self.create_task("child", parent=self.phash)
         child = next((self.parent / "subtasks").glob("*.child-*"))
         chash = json.loads((child / ".hermes-task.json").read_text())["hash"]
         nested = self.run_manage("create", "grandchild", "--parent", chash, check=False)
@@ -69,7 +85,7 @@ class NestedSubtaskTests(unittest.TestCase):
         self.assertFalse(list(child.glob("subtasks/*.grandchild-*")))
 
     def test_status_and_reset_preserve_input(self):
-        self.run_manage("create", "child", "--parent", self.phash)
+        self.create_task("child", parent=self.phash)
         child = next((self.parent / "subtasks").glob("*.child-*"))
         chash = json.loads((child / ".hermes-task.json").read_text())["hash"]
         (child / "input/source.txt").write_text("keep")
@@ -86,7 +102,7 @@ class NestedSubtaskTests(unittest.TestCase):
         self.assertTrue((child / "output/logs/generated.txt").exists())
 
     def test_parent_view_and_scoped_list_discover_children(self):
-        self.run_manage("create", "child", "--parent", self.phash)
+        self.create_task("child", parent=self.phash)
         child = next((self.parent / "subtasks").glob("*.child-*"))
         self.assertIn(child.name, self.run_manage("view", self.phash).stdout)
         self.assertIn(child.name, self.run_manage("list", self.phash).stdout)

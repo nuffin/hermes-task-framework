@@ -34,7 +34,10 @@ def event(event_id: str, kind: str, *, epoch: int = 0, payload: dict | None = No
 
 def test_bootstrap_tree_and_readback_are_canonical_projection_split(tmp_path):
     root = tmp_path / "task"
-    snapshot = bootstrap_task(root, task_id="task-runtime", title="Runtime", steps=["step-a"])
+    snapshot = bootstrap_task(root, task_id="task-runtime", title="Runtime", steps=[{
+        "step_id": "step-a", "objective": "execute step a", "inputs": ["input-a"],
+        "outputs": ["output-a"], "acceptance": ["output-a is readable"],
+    }])
     assert (root / "task-contract.yaml").is_file()
     assert (root / "TASK.md").is_file()
     assert (root / "metadata").is_file()

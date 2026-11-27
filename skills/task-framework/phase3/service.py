@@ -458,6 +458,11 @@ class GuardedMutationService:
         metadata.update({"continues_from": source["task_id"], "source_epoch": state["epoch"],
                          "source_artifact_digest": source_digest})
         value["metadata"] = metadata
+        if steps is None:
+            source_steps = current.get("steps", {})
+            if not isinstance(source_steps, Mapping):
+                raise Phase3Error("SCHEMA_INVALID", "continuation requires readable structured step briefs")
+            steps = [dict(brief) for brief in source_steps.values()]
         destination_service = GuardedMutationService(destination, authorized_root=self.authorized_root)
         destination_actor = dict(actor_value)
         destination_actor["task_root"] = str(destination)

@@ -36,6 +36,14 @@ def contract() -> dict:
     }
 
 
+def step_entries() -> list[dict]:
+    return [{"step_id": "step-1", "title": "Execute CLI contract step",
+             "objective": "execute the CLI contract step",
+             "inputs": ["CLI contract"],
+             "outputs": ["CLI contract result"],
+             "acceptance": ["CLI contract result is readable"]}]
+
+
 def complete_to_ordinary_review(service: GuardedMutationService) -> dict:
     dispatch = service.dispatch(actor=actor("author"), result_id="dispatch")
     artifact = service.root / "runtime" / "evidence" / "final.txt"
@@ -68,7 +76,7 @@ def test_registry_and_parser_have_exact_fail_closed_surface():
 
 def test_final_review_cli_reads_artifact_and_writes_receipt_then_completion(tmp_path):
     service = GuardedMutationService(tmp_path / "task")
-    service.bootstrap(contract(), actor=actor("bootstrap"))
+    service.bootstrap(contract(), steps=step_entries(), actor=actor("bootstrap"))
     values = complete_to_ordinary_review(service)
     reviewer_json = json.dumps(actor("final"), separators=(",", ":"))
     command = [

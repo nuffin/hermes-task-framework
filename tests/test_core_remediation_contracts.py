@@ -26,6 +26,14 @@ def contract():
     }
 
 
+def step_entries():
+    return [{"step_id": "step-1", "title": "Execute remediation step",
+             "objective": "execute the remediation step",
+             "inputs": ["remediation contract"],
+             "outputs": ["remediation result"],
+             "acceptance": ["remediation result is readable"]}]
+
+
 def actor(suffix="1"):
     return {
         "session_id": f"session-{suffix}", "dispatch_id": f"dispatch-{suffix}",
@@ -42,7 +50,7 @@ def tree_digest(root: Path):
 
 def test_brief_source_bytes_are_immutable_across_runtime_projection(tmp_path):
     service = MutationService(tmp_path / "task")
-    service.bootstrap(contract(), steps=[{"step_id": "step-1", "title": "Step"}], actor=actor())
+    service.bootstrap(contract(), steps=step_entries(), actor=actor())
     brief = service.root / "runtime" / "steps" / "step-1" / "BRIEF.yaml"
     before = brief.read_bytes()
     service.transition("DISPATCHED", actor=actor(), result_id="dispatch")
@@ -52,7 +60,7 @@ def test_brief_source_bytes_are_immutable_across_runtime_projection(tmp_path):
 
 def test_replay_conflict_includes_identity_and_does_not_mutate(tmp_path):
     service = MutationService(tmp_path / "task")
-    service.bootstrap(contract(), actor=actor())
+    service.bootstrap(contract(), steps=step_entries(), actor=actor())
     service.transition("DISPATCHED", actor=actor(), result_id="same")
     before = tree_digest(service.root)
     with pytest.raises(MutationRejected) as exc:
@@ -63,7 +71,7 @@ def test_replay_conflict_includes_identity_and_does_not_mutate(tmp_path):
 
 def test_phase3_replay_conflict_checks_actor_identity(tmp_path):
     service = GuardedMutationService(tmp_path / "task")
-    service.bootstrap(contract(), actor=actor())
+    service.bootstrap(contract(), steps=step_entries(), actor=actor())
     service.dispatch(actor=actor(), result_id="same")
     with pytest.raises(Phase3Error) as exc:
         service.dispatch(actor=actor("other"), result_id="same")
@@ -75,7 +83,7 @@ def test_repair_apply_is_future_contract_and_policy_materializes_defaults(tmp_pa
                             "execution_state": "PENDING", "acceptance_state": "PENDING",
                             "epoch": 0, "auto_complete": False})["final_review"] is True
     service = MutationService(tmp_path / "task")
-    service.bootstrap(contract(), actor=actor())
+    service.bootstrap(contract(), steps=step_entries(), actor=actor())
     from phase2.repair import NOT_IMPLEMENTED, repair_apply, repair_fill_plan
     plan = repair_fill_plan(service.root)
     before = tree_digest(service.root)
@@ -87,7 +95,7 @@ def test_repair_apply_is_future_contract_and_policy_materializes_defaults(tmp_pa
 
 def test_closed_late_result_is_quarantined_without_mutation(tmp_path):
     service = GuardedMutationService(tmp_path / "task")
-    service.bootstrap(contract(), actor=actor())
+    service.bootstrap(contract(), steps=step_entries(), actor=actor())
     service.dispatch(actor=actor(), result_id="dispatch")
     evidence_path = service.root / "runtime" / "evidence" / "readback.txt"
     evidence_path.write_text("readback\n", encoding="utf-8")
@@ -110,7 +118,7 @@ def test_closed_late_result_is_quarantined_without_mutation(tmp_path):
 
 def test_metadata_parse_failure_preserves_bytes_and_blocks_future_mutation(tmp_path):
     service = MutationService(tmp_path / "task")
-    service.bootstrap(contract(), actor=actor())
+    service.bootstrap(contract(), steps=step_entries(), actor=actor())
     metadata = service.root / "metadata"
     metadata.write_bytes(b"{not-json\n")
     before = metadata.read_bytes()
@@ -126,7 +134,7 @@ def test_metadata_parse_failure_preserves_bytes_and_blocks_future_mutation(tmp_p
 
 def test_guarded_service_marks_corrupt_metadata_recovery(tmp_path):
     service = GuardedMutationService(tmp_path / "task")
-    service.bootstrap(contract(), actor=actor())
+    service.bootstrap(contract(), steps=step_entries(), actor=actor())
     metadata = service.root / "metadata"
     metadata.write_bytes(b"{broken")
     before = hashlib.sha256(metadata.read_bytes()).hexdigest()
@@ -174,7 +182,7 @@ def test_cli_generates_unique_identity_tuple_and_accepts_typed_evidence(tmp_path
 
 def test_completion_check_non_eligible_is_read_only_but_nonzero(tmp_path):
     service = GuardedMutationService(tmp_path / "task")
-    service.bootstrap(contract(), actor=actor())
+    service.bootstrap(contract(), steps=step_entries(), actor=actor())
     result = service.completion_check()
     assert result["eligible"] is False
     assert result["mutation_applied"] is False
@@ -186,7 +194,7 @@ def test_repair_apply_and_reindex_w_mode_do_not_create_writer_lease(tmp_path):
     from phase2.runtime import bootstrap_task
 
     root = tmp_path / "task"
-    bootstrap_task(root, contract())
+    bootstrap_task(root, contract(), steps=step_entries())
     plan = repair_fill_plan(root)
     before = tree_digest(root)
     lease = tmp_path / ".task-framework-runtime.lock"
@@ -229,7 +237,7 @@ def test_continuation_is_a_new_task_and_source_bytes_remain_unchanged(tmp_path):
     value = contract()
     value["auto_complete"] = True
     value["metadata"] = {"risk": "low", "allow_auto_complete": True}
-    source.bootstrap(value, actor=actor("0"))
+    source.bootstrap(value, steps=step_entries(), actor=actor("0"))
     _complete_task(source)
     before = tree_digest(source.root)
     continued = source.continue_task(actor=actor("20"), expected_epoch=0,
@@ -238,8 +246,13 @@ def test_continuation_is_a_new_task_and_source_bytes_remain_unchanged(tmp_path):
     assert tree_digest(source.root) == before
     assert continued["contract"]["continues_from"] == "remediation"
     assert continued["contract"]["source_epoch"] == 0
+    assert continued["contract"]["task_id"] != value["task_id"]
+    assert continued["contract"]["epoch"] == 0
+    assert continued["steps"]["step-1"]["task_id"] == continued["contract"]["task_id"]
+    assert continued["steps"]["step-1"]["epoch"] == 0
+    assert continued["steps"]["step-1"]["objective"] == step_entries()[0]["objective"]
     reopened = GuardedMutationService(tmp_path / "reopen")
-    reopened.bootstrap(contract(), actor=actor("30"))
+    reopened.bootstrap(contract(), steps=step_entries(), actor=actor("30"))
     _complete_task(reopened, actor_offset=40)
     result = reopened.reopen(actor=actor("50"), expected_epoch=0,
                              continues_from="remediation", result_id="reopen")
@@ -248,7 +261,7 @@ def test_continuation_is_a_new_task_and_source_bytes_remain_unchanged(tmp_path):
 
 def test_revision_request_and_final_review_bind_immutable_identity(tmp_path):
     service = GuardedMutationService(tmp_path / "task")
-    service.bootstrap(contract(), actor=actor("0"))
+    service.bootstrap(contract(), steps=step_entries(), actor=actor("0"))
     digest = _complete_task(service)
     brief_sha = hashlib.sha256((service.root / "runtime/steps/step-1/BRIEF.yaml").read_bytes()).hexdigest()
     revision = service.revision_request(
@@ -265,7 +278,7 @@ def test_revision_request_and_final_review_bind_immutable_identity(tmp_path):
 
 def test_final_review_and_supersede_state_gates_are_public(tmp_path):
     service = GuardedMutationService(tmp_path / "task")
-    service.bootstrap(contract(), actor=actor("0"))
+    service.bootstrap(contract(), steps=step_entries(), actor=actor("0"))
     with pytest.raises(Phase3Error) as exc:
         service.supersede(actor=actor("1"), expected_epoch=0,
                           supersedes="remediation", result_id="illegal")
@@ -284,7 +297,7 @@ def test_final_review_and_supersede_state_gates_are_public(tmp_path):
 
 def test_canonical_readback_rejects_unindexed_projection_files(tmp_path):
     service = GuardedMutationService(tmp_path / "task")
-    service.bootstrap(contract(), actor=actor())
+    service.bootstrap(contract(), steps=step_entries(), actor=actor())
     (service.root / "runtime" / "evidence" / "unbound.txt").write_text("audit\n", encoding="utf-8")
     with pytest.raises((RuntimeError, ValueError)):
         service.describe()
@@ -296,7 +309,7 @@ def test_minimum_review_rounds_gate_completion(profile, rounds, required, tmp_pa
     service = GuardedMutationService(tmp_path / profile)
     value = contract()
     value.update({"execution_profile": profile, "review_rounds": rounds})
-    service.bootstrap(value, actor=actor("0"))
+    service.bootstrap(value, steps=step_entries(), actor=actor("0"))
     _complete_task(service)
     if required == 2:
         service.review_record("ACCEPTED", actor=actor("30"), result_id="second-review")

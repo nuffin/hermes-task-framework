@@ -26,6 +26,7 @@ from .runtime import (
     content_digest,
     file_lock,
     readback_runtime,
+    RuntimeIntegrityError,
 )
 from .validator import (
     validate_document,
@@ -147,12 +148,26 @@ def _journal(root: Path, state: Mapping[str, Any]) -> None:
     (root / _JOURNAL).write_text(json.dumps(dict(state), sort_keys=True) + "\n", encoding="utf-8")
 
 
+def _cleanup_new_empty_root(root: Path, *, existed_before: bool) -> None:
+    """Remove only a newly-created, now-empty task root after pre-commit failure."""
+    if existed_before or not root.is_dir() or root.is_symlink():
+        return
+    try:
+        if not any(root.iterdir()):
+            root.rmdir()
+    except OSError:
+        # Cleanup is best effort; the original mutation error and recovery
+        # semantics must remain authoritative.
+        return
+
+
 def _transaction(root: Path, action):
     """Run a write-set with durable recovery metadata and no false success."""
     # The lease covers discovery, preflight, CAS, append, receipt, projection,
     # index refresh, and readback.  Taking it only around the final append lets
     # two writers prepare against the same snapshot and violates the single
     # task-writer contract.
+    root_existed_before = root.exists()
     with file_lock(root):
         if (root / _JOURNAL).is_file() or (root / _RECOVERY).is_file():
             raise MutationRejected("BLOCKED", "task has unresolved mutation recovery state")
@@ -179,6 +194,7 @@ def _transaction(root: Path, action):
             elif event_after == event_before:
                 _restore_bytes(root, before)
                 (root / _JOURNAL).unlink(missing_ok=True)
+                _cleanup_new_empty_root(root, existed_before=root_existed_before)
             else:
                 _journal(root, {"schema": "mutation-journal", "version": "v1", "phase": "needs_recovery", "root": str(root), "before_digest": before_digest, "error": str(exc)})
                 (root / _RECOVERY).write_text(json.dumps({"schema": "recovery", "version": "v1", "needs_recovery": True, "error": str(exc)}, sort_keys=True) + "\n", encoding="utf-8")
@@ -207,8 +223,11 @@ class MutationService:
                 result={"ok": True, "result_id": result_id, "payload": event["payload"]},
                 source_digest=content_digest(event), identity=actor_value)
             self.receipts.preflight(receipt)
-            bootstrap_task(self.root, value, steps=steps, auxiliary_dirs=auxiliary_dirs,
-                           auxiliary_files=auxiliary_files, inbox_source=inbox_source)
+            try:
+                bootstrap_task(self.root, value, steps=steps, auxiliary_dirs=auxiliary_dirs,
+                               auxiliary_files=auxiliary_files, inbox_source=inbox_source)
+            except (RuntimeIntegrityError, OSError, TypeError, ValueError, KeyError) as exc:
+                raise MutationRejected("SCHEMA_INVALID", f"bootstrap validation failed: {exc}") from exc
             committed_event = self.events.append(event, result_id=result_id)
             committed_receipt = self.receipts.write(receipt)
             _refresh_index(self.root)

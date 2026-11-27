@@ -25,8 +25,14 @@ class TaskScopeBoundaryTests(unittest.TestCase):
             "HERMES_INFERENCE_PROVIDER": "test-provider",
             "HERMES_MODEL_RESOLVER": "test-resolver",
         })
+        steps_file = root.parent / "scope-steps.json"
+        steps_file.write_text(json.dumps([{"step_id": "step-1", "title": "Scope step",
+                                           "objective": "exercise scope boundary reset",
+                                           "inputs": ["scope input"], "outputs": ["scope output"],
+                                           "acceptance": ["scope output is readable"]}]))
         subprocess.run(
-            [sys.executable, str(MANAGE), "create", "scope-boundary"],
+            [sys.executable, str(MANAGE), "create", "scope-boundary",
+             "--steps-file", str(steps_file)],
             env=environment,
             check=True,
             capture_output=True,

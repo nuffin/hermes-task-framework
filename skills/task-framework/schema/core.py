@@ -151,6 +151,34 @@ def _task(data: Mapping[str, Any]) -> None:
                 raise ValidationError(f"handoff.{key} must be a non-negative integer")
 
 
+def _brief_item(value: Any, path: str) -> None:
+    """Reject values that carry no executable input/output meaning."""
+    if value is None:
+        raise ValidationError(f"{path}: empty item is not allowed")
+    if isinstance(value, str) and not value.strip():
+        raise ValidationError(f"{path}: blank item is not allowed")
+    if isinstance(value, (list, dict)) and not value:
+        raise ValidationError(f"{path}: empty item is not allowed")
+
+
+def _step_brief(data: Mapping[str, Any]) -> None:
+    """Require a semantically executable, non-placeholder step brief."""
+    objective = data.get("objective")
+    if not isinstance(objective, str) or not objective.strip():
+        raise ValidationError("$.objective: a non-blank objective is required")
+    for key in ("inputs", "outputs", "acceptance"):
+        values = data.get(key)
+        if not isinstance(values, list) or not values:
+            raise ValidationError(f"$.{key}: at least one non-empty item is required")
+        for index, value in enumerate(values):
+            _brief_item(value, f"$.{key}[{index}]")
+
+
+def _step_brief_schema(data: Mapping[str, Any]) -> None:
+    _state_pair(data)
+    _step_brief(data)
+
+
 def _handoff(data: Mapping[str, Any]) -> None:
     for key in ("remaining_rounds", "remaining_tokens"):
         if not isinstance(data.get(key), int) or isinstance(data.get(key), bool) or data[key] < 0:
@@ -237,12 +265,15 @@ def _definitions() -> tuple[SchemaDefinition, ...]:
         "handoff": _field("object"),
     }, ("task_id", "execution_state", "acceptance_state", "epoch", "auto_complete")), _task))
     defs.append(SchemaDefinition("step-brief", "v1", _common({
-        "task_id": _ID, "step_id": _ID, "title": _TEXT, "objective": _TEXT,
-        "inputs": _arr(_any()), "outputs": _arr(_any()), "acceptance": _arr(_TEXT),
+        "task_id": _ID, "step_id": _ID, "title": _TEXT,
+        "objective": _field("string", True),
+        "inputs": _field("array", True, items=_any()),
+        "outputs": _field("array", True, items=_any()),
+        "acceptance": _field("array", True, items=_TEXT),
         "execution_state": _field("string", enum=EXECUTION),
         "acceptance_state": _field("string", enum=ACCEPTANCE), "epoch": _field("integer"),
         "budget": _field("object"), "target": _field("object"),
-    }, ("task_id", "step_id", "title", "epoch")), _state_pair))
+    }, ("task_id", "step_id", "title", "epoch")), _step_brief_schema))
     defs.append(SchemaDefinition("runtime-state", "v1", _common({
         "task_id": _ID, "step_id": _ID, "epoch": _field("integer"),
         "execution_state": _field("string", enum=EXECUTION),

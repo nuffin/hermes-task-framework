@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import ntpath
 import os
 import subprocess
@@ -77,8 +78,13 @@ class TaskRootResolutionTests(unittest.TestCase):
             env = os.environ.copy()
             env["HERMES_TASKS_ROOT"] = temp_dir
             env.pop("HERMES_TASKS_DIR", None)
+            steps_file = Path(temp_dir).parent / "root-steps.json"
+            steps_file.write_text(json.dumps([{"step_id": "step-1", "title": "Root step",
+                                               "objective": "exercise root resolution",
+                                               "inputs": ["root input"], "outputs": ["root output"],
+                                               "acceptance": ["root output is readable"]}]))
             result = subprocess.run(
-                [sys.executable, str(SCRIPT), "create", "root-only-test"],
+                [sys.executable, str(SCRIPT), "create", "root-only-test", "--steps-file", str(steps_file)],
                 cwd=SCRIPT.parent,
                 env=env,
                 capture_output=True,
@@ -99,8 +105,13 @@ class TaskRootResolutionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             env = os.environ.copy()
             env["HERMES_TASKS_ROOT"] = temp_dir
+            steps_file = Path(temp_dir).parent / "duplicate-steps.json"
+            steps_file.write_text(json.dumps([{"step_id": "step-1", "title": "Duplicate step",
+                                               "objective": "exercise duplicate resolution",
+                                               "inputs": ["duplicate input"], "outputs": ["duplicate output"],
+                                               "acceptance": ["duplicate output is readable"]}]))
             first = subprocess.run(
-                [sys.executable, str(SCRIPT), "create", "duplicate-test"],
+                [sys.executable, str(SCRIPT), "create", "duplicate-test", "--steps-file", str(steps_file)],
                 check=False, env=env, capture_output=True, text=True,
             )
             self.assertEqual(first.returncode, 0)
@@ -111,7 +122,8 @@ class TaskRootResolutionTests(unittest.TestCase):
             self.assertEqual(rejected.returncode, 70)
             self.assertIn("already exists", rejected.stdout)
             allowed = subprocess.run(
-                [sys.executable, str(SCRIPT), "create", "duplicate-test", "--allow-duplicate"],
+                [sys.executable, str(SCRIPT), "create", "duplicate-test", "--allow-duplicate",
+                 "--steps-file", str(steps_file)],
                 check=False, env=env, capture_output=True, text=True,
             )
             self.assertEqual(allowed.returncode, 0)

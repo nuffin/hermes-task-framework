@@ -21,6 +21,14 @@ def contract():
     }
 
 
+def step_entries():
+    return [{"step_id": "s1", "title": "Execute boundary step",
+             "objective": "execute the boundary step",
+             "inputs": ["boundary contract"],
+             "outputs": ["boundary result"],
+             "acceptance": ["boundary result is readable"]}]
+
+
 def actor(root: Path | None = None, suffix: str = "1"):
     value = {
         "session_id": f"session-{suffix}", "dispatch_id": f"dispatch-{suffix}",
@@ -62,7 +70,7 @@ def test_phase3_target_allowlist_requires_capability_scope_and_excludes_delete(t
 
 def test_direct_mutation_rejects_unallowlisted_target_without_event(tmp_path):
     service = GuardedMutationService(tmp_path / "task")
-    service.bootstrap(contract(), actor=actor())
+    service.bootstrap(contract(), steps=step_entries(), actor=actor())
     before = snapshot(service.root)
     with pytest.raises(Phase3Error) as exc:
         service.dispatch(actor=actor(), result_id="dispatch-delete", target=target(service.root, operation="delete"))
@@ -73,7 +81,7 @@ def test_direct_mutation_rejects_unallowlisted_target_without_event(tmp_path):
 
 def test_root_identity_and_legacy_writer_boundary_fail_closed(tmp_path):
     service = GuardedMutationService(tmp_path / "task")
-    service.bootstrap(contract(), actor=actor())
+    service.bootstrap(contract(), steps=step_entries(), actor=actor())
     before = snapshot(service.root)
     with pytest.raises(Phase3Error) as exc:
         service.dispatch(actor=actor(tmp_path / "other"), result_id="wrong-root")
@@ -86,7 +94,7 @@ def test_root_identity_and_legacy_writer_boundary_fail_closed(tmp_path):
 
 def test_mutation_result_requires_bound_receipt_and_canonical_readback(tmp_path):
     service = GuardedMutationService(tmp_path / "task")
-    created = service.bootstrap(contract(), actor=actor())
+    created = service.bootstrap(contract(), steps=step_entries(), actor=actor())
     assert created["readback"] is True
     receipt_path = service.root / "runtime" / "receipts" / f"{created['receipt']['receipt_id']}.json"
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))

@@ -883,6 +883,44 @@ def _normalize_contract(contract: Mapping[str, Any] | None, *, task_id: str | No
     return validate_document("task-contract", value)
 
 
+def _validated_step_briefs(contract: Mapping[str, Any], step_entries: list[Any] | None) -> dict[str, dict[str, Any]]:
+    """Validate all executable step briefs before creating any task files."""
+    step_ids = list(contract.get("steps", []))
+    if step_ids and step_entries is None:
+        raise RuntimeIntegrityError("structured step entries are required; description cannot define executable steps")
+    if not step_ids:
+        if step_entries:
+            raise RuntimeIntegrityError("structured step entries do not match an executable step list")
+        return {}
+    details: dict[str, Mapping[str, Any]] = {}
+    for entry in step_entries or []:
+        if not isinstance(entry, Mapping):
+            raise RuntimeIntegrityError("each executable step must be a structured object")
+        step_id = entry.get("step_id")
+        if not isinstance(step_id, str) or step_id not in step_ids or step_id in details:
+            raise RuntimeIntegrityError(f"structured step entry is not bound to the contract: {step_id!r}")
+        details[step_id] = entry
+    missing = [step_id for step_id in step_ids if step_id not in details]
+    if missing:
+        raise RuntimeIntegrityError(f"structured step entries are missing: {', '.join(missing)}")
+    result: dict[str, dict[str, Any]] = {}
+    for step_id in step_ids:
+        detail = details[step_id]
+        brief = {"schema": "step-brief", "version": "v1", "task_id": contract["task_id"],
+                 "step_id": step_id, "title": detail.get("title", step_id),
+                 "objective": detail.get("objective"), "inputs": detail.get("inputs"),
+                 "outputs": detail.get("outputs"), "acceptance": detail.get("acceptance"),
+                 "execution_state": "PENDING", "acceptance_state": "PENDING", "epoch": contract["epoch"]}
+        for key in ("budget", "target"):
+            if key in detail:
+                brief[key] = detail[key]
+        try:
+            result[step_id] = validate_document("step-brief", brief)
+        except (TypeError, ValueError, KeyError) as exc:
+            raise RuntimeIntegrityError(f"invalid structured step {step_id!r}: {exc}") from exc
+    return result
+
+
 def _write_index(root: Path, contract: Mapping[str, Any]) -> None:
     files = sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file() and p.name != "INDEX" and p.name not in {".mutation-journal.json", "needs_recovery.json"} and not p.name.endswith(".lock") and "subtasks" not in p.relative_to(root).parts)
     index = {"contract_digest": content_digest(contract), "entries": files,
@@ -990,6 +1028,7 @@ def bootstrap_task(root: str | Path, contract: Mapping[str, Any] | None = None, 
         raise RuntimeIntegrityError(f"task root is not empty: {root_path}")
     step_entries = list(steps) if steps is not None else None
     contract_value = _normalize_contract(contract, task_id=task_id, title=title, description=description, steps=step_entries)
+    validated_briefs = _validated_step_briefs(contract_value, step_entries)
     _validate_raw_paths(contract_value, root_path)
     for entry in contract_value.get("steps", []):
         step_id = entry if isinstance(entry, str) else entry["step_id"]
@@ -1052,13 +1091,7 @@ def bootstrap_task(root: str | Path, contract: Mapping[str, Any] | None = None, 
                 raise RuntimeIntegrityError(f"invalid step_id: {step_id!r}")
             step_dir = root_path / "runtime" / "steps" / step_id
             step_dir.mkdir(parents=True, exist_ok=True)
-            detail = next((x for x in (step_entries or []) if isinstance(x, Mapping) and x.get("step_id") == step_id), {})
-            brief = {"schema": "step-brief", "version": "v1", "task_id": contract_value["task_id"],
-                     "step_id": step_id, "title": detail.get("title", step_id),
-                     "objective": detail.get("objective", ""), "inputs": detail.get("inputs", []),
-                     "outputs": detail.get("outputs", []), "acceptance": detail.get("acceptance", []),
-                     "execution_state": "PENDING", "acceptance_state": "PENDING", "epoch": contract_value["epoch"]}
-            _atomic_write(step_dir / "BRIEF.yaml", _yaml_dump(validate_document("step-brief", brief)))
+            _atomic_write(step_dir / "BRIEF.yaml", _yaml_dump(validated_briefs[step_id]))
             _atomic_write(step_dir / "TODO.md", "# TODO\n\nProjection; canonical execution state is in runtime/state.yaml.\n")
             _atomic_write(step_dir / "LOG.md", "# LOG\n\n")
             _atomic_write(step_dir / "MEMORY.md", "# MEMORY\n\n")

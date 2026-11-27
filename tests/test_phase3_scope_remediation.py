@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -127,8 +128,18 @@ def test_guarded_create_path_bootstraps_canonical_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv("HERMES_MODEL_RESOLVER", "test-resolver")
     monkeypatch.setenv("HERMES_SESSION_ID", "create-session")
     monkeypatch.setenv("HERMES_DISPATCH_ID", "create-dispatch")
-    manage = load(MANAGE, "phase3_scope_create")
-    assert manage.cmd_create("guarded-positive") is True
+    steps_file = tmp_path / "structured-steps.json"
+    steps_file.write_text(json.dumps([{"step_id": "step-1", "title": "Guarded create step",
+                                       "objective": "exercise the guarded create path",
+                                       "inputs": ["guarded create input"],
+                                       "outputs": ["guarded create output"],
+                                       "acceptance": ["guarded create output is readable"]}]))
+    completed = subprocess.run(
+        [sys.executable, str(MANAGE), "create", "guarded-positive",
+         "--steps-file", str(steps_file)],
+        env=dict(os.environ), capture_output=True, text=True, check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
     task_dirs = list(tmp_path.glob("*.guarded-positive-*"))
     assert len(task_dirs) == 1
     task = task_dirs[0]

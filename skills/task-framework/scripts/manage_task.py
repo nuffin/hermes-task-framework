@@ -708,12 +708,47 @@ def _exact_name_matches(slug):
     return matches
 
 
+def _load_structured_steps(steps_file):
+    """Load explicit executable step briefs without deriving them from text."""
+    if not steps_file:
+        return None
+    path = Path(steps_file).expanduser()
+    if path.is_symlink():
+        raise ValueError("structured steps file symlink is not accepted")
+    try:
+        framework_root = Path(__file__).resolve().parents[1]
+        if str(framework_root) not in sys.path:
+            sys.path.insert(0, str(framework_root))
+        from schema.core import parse_json
+        value = parse_json(path.read_text(encoding="utf-8"))
+    except (OSError, TypeError, ValueError) as exc:
+        raise ValueError(f"structured steps file must contain valid JSON: {exc}") from exc
+    if not isinstance(value, list) or not value:
+        raise ValueError("structured steps file must contain a non-empty JSON array")
+    required = ("step_id", "title", "objective", "inputs", "outputs", "acceptance")
+    for index, entry in enumerate(value):
+        if not isinstance(entry, dict):
+            raise ValueError(f"structured step {index} must be an object")
+        missing = [field for field in required if field not in entry]
+        if missing:
+            raise ValueError(f"structured step {index} is missing: {', '.join(missing)}")
+    return value
+
+
 def _legacy_cmd_create(name, from_inbox=None, description=None, allow_duplicate=False, parent=None, model=None, provider=None):
     """Legacy create implementation is retained only as a fail-closed entry."""
     return _legacy_bypass("legacy-create")
-def cmd_create(name, from_inbox=None, description=None, allow_duplicate=False, parent=None, model=None, provider=None):
+def cmd_create(name, from_inbox=None, description=None, allow_duplicate=False, parent=None, model=None, provider=None, steps_file=None):
     """Create through the canonical Phase 3 bootstrap and projection writer."""
     slug = re.sub(r"[^a-z0-9-]", "", name.lower().replace(" ", "-")).strip("-") or "task"
+    try:
+        structured_steps = _load_structured_steps(steps_file)
+    except ValueError as exc:
+        return _phase3_emit({"schema": "error-result", "version": "v1", "ok": False,
+                             "code": "SCHEMA_INVALID", "error_code": "SCHEMA_INVALID",
+                             "message": str(exc), "details": {"steps_file": str(steps_file)},
+                             "artifact_refs": [], "evidence": [], "write_set": [],
+                             "mutation_applied": False, "readback": False, "exit_code": 2})
     # Validate all refusal-producing inputs before touching the configured root.
     inbox_source = None
     if from_inbox:
@@ -744,7 +779,7 @@ def cmd_create(name, from_inbox=None, description=None, allow_duplicate=False, p
             parent_value = json.loads(parent_meta.read_text(encoding="utf-8"))
             metadata["parent_hash"] = parent_value.get("hash")
         metadata.update({"parent_path": os.path.relpath(parent_dir, TASKS_ROOT), "is_subtask": True, "depth": 1})
-    contract = {"schema": "task-contract", "version": "v1", "task_id": f"{slug}-{h}", "title": slug, "description": description or "", "execution_state": "PENDING", "acceptance_state": "PENDING", "epoch": 0, "steps": ["phase-1", "phase-2", "phase-3"], "metadata": metadata}
+    contract = {"schema": "task-contract", "version": "v1", "task_id": f"{slug}-{h}", "title": slug, "description": description or "", "execution_state": "PENDING", "acceptance_state": "PENDING", "epoch": 0, "steps": ([entry["step_id"] for entry in structured_steps] if structured_steps is not None else ["phase-1", "phase-2", "phase-3"]), "metadata": metadata}
     if parent_dir and metadata.get("parent_hash"):
         parent_contract_path = Path(parent_dir) / "task-contract.yaml"
         if parent_contract_path.is_file():
@@ -764,11 +799,19 @@ def cmd_create(name, from_inbox=None, description=None, allow_duplicate=False, p
                              "message": str(exc), "details": {"read_only": True},
                              "artifact_refs": [], "evidence": [], "write_set": [],
                              "mutation_applied": False, "readback": False, "exit_code": 2})
-    result = _phase3_service(task_dir).bootstrap(
-        contract, actor=creation_actor,
-        auxiliary_dirs=["input", "output/docs", "output/logs", "cache", "scripts", "tmp"],
-        auxiliary_files=auxiliary_files, inbox_source=inbox_source,
-    )
+    from phase3 import Phase3Error
+    try:
+        result = _phase3_service(task_dir).bootstrap(
+            contract, actor=creation_actor, steps=structured_steps,
+            auxiliary_dirs=["input", "output/docs", "output/logs", "cache", "scripts", "tmp"],
+            auxiliary_files=auxiliary_files, inbox_source=inbox_source,
+        )
+    except Phase3Error as exc:
+        return _phase3_emit({"schema": "error-result", "version": "v1", "ok": False,
+                             "code": exc.code, "error_code": exc.code, "message": str(exc),
+                             "details": exc.details, "artifact_refs": [], "evidence": [],
+                             "write_set": [], "mutation_applied": False, "readback": False,
+                             "exit_code": exc.exit_code})
     if not result.get("readback"):
         return _phase3_emit(result)
     print(f"Created task:\n  hash={h}\n  dir={task_dir}")
@@ -850,7 +893,7 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""\
 new commands:
-  create <name> [--from-inbox <file-or-dir>] [--desc <text>] [--model <model>] [--provider <provider>]
+  create <name> [--from-inbox <file-or-dir>] [--desc <text>] [--steps-file <json>] [--model <model>] [--provider <provider>]
   accept <inbox_item> [--name <task-name>]                     Accept inbox item into a new task
   decline <inbox_item> [--reason <text>]                       Move inbox item to declined/
   status <hash_or_dir> <status> [--reason <text>]             Update task status
@@ -867,6 +910,8 @@ new commands:
                         help='(create) inbox file or directory to move into input/')
     parser.add_argument('--desc', dest='description', default=None,
                         help='(create) task goal / description text')
+    parser.add_argument('--steps-file', dest='steps_file', default=None,
+                        help='(create) JSON file containing complete structured step objects')
     parser.add_argument('--allow-duplicate', action='store_true', default=False,
                         help='(create) bypass exact-name duplicate prevention')
     parser.add_argument('--parent', dest='parent', default=None,
@@ -892,7 +937,7 @@ new commands:
         'list':       lambda: cmd_list(args.args[0] if args.args else None),
 
         'ensure-all': cmd_ensure_all,
-        'create':     lambda: cmd_create(args.args[0], from_inbox=args.from_inbox, description=args.description, allow_duplicate=args.allow_duplicate, parent=args.parent, model=args.model, provider=args.provider) if args.args else False,
+        'create':     lambda: cmd_create(args.args[0], from_inbox=args.from_inbox, description=args.description, allow_duplicate=args.allow_duplicate, parent=args.parent, model=args.model, provider=args.provider, steps_file=args.steps_file) if args.args else False,
         'accept':     lambda: cmd_accept(args.args[0], name=args.task_name) if args.args else False,
         'decline':    lambda: cmd_decline(args.args[0], reason=args.reason) if args.args else False,
         'status':     lambda: cmd_status(args.args[0], args.args[1], reason=args.reason) if len(args.args) >= 2 else False,

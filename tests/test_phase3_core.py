@@ -22,6 +22,14 @@ def contract():
     return {"schema": "task-contract", "version": "v1", "task_id": "p3", "title": "P3", "description": "x", "execution_state": "PENDING", "acceptance_state": "PENDING", "epoch": 0, "steps": ["s1"]}
 
 
+def step_entries():
+    return [{"step_id": "s1", "title": "Execute P3 step",
+             "objective": "execute the P3 step",
+             "inputs": ["P3 task contract"],
+             "outputs": ["P3 execution result"],
+             "acceptance": ["P3 execution result is readable"]}]
+
+
 def actor(suffix="1"):
     return {"session_id": f"s{suffix}", "dispatch_id": f"d{suffix}", "process_id": f"p{suffix}",
             "process_start_time": f"start-{suffix}", "boot_generation": "boot-1",
@@ -40,7 +48,7 @@ def snap(root: Path):
 
 def test_unified_pipeline_and_completion(tmp_path):
     service = GuardedMutationService(tmp_path / "task")
-    created = service.bootstrap(contract(), actor=actor())
+    created = service.bootstrap(contract(), steps=step_entries(), actor=actor())
     assert created["mutation_applied"] is True and created["readback"] is True
     service.dispatch(actor=actor(), result_id="dispatch-1")
     evidence_path = service.root / "runtime" / "evidence" / "readback.txt"
@@ -58,7 +66,7 @@ def test_unified_pipeline_and_completion(tmp_path):
 
 def test_failed_success_and_legacy_refusal_are_noops(tmp_path):
     service = GuardedMutationService(tmp_path / "task")
-    service.bootstrap(contract(), actor=actor())
+    service.bootstrap(contract(), steps=step_entries(), actor=actor())
     before = snap(service.root)
     result = invoke(service, "execution-record", status="SKIPPED", actor=actor(), result_id="bad")
     assert result["code"] == "BLOCKED" and result["exit_code"] == 13 and not result["mutation_applied"]
@@ -68,7 +76,7 @@ def test_failed_success_and_legacy_refusal_are_noops(tmp_path):
 
 def test_rework_has_attempt_and_old_receipt_is_immutable(tmp_path):
     service = GuardedMutationService(tmp_path / "task")
-    service.bootstrap(contract(), actor=actor())
+    service.bootstrap(contract(), steps=step_entries(), actor=actor())
     dispatch = service.dispatch(actor=actor("author"), result_id="dispatch-rework")
     brief_sha = hashlib.sha256((service.root / "runtime/steps/s1/BRIEF.yaml").read_bytes()).hexdigest()
     result = service.review_record("REWORK_REQUIRED", actor=actor("review"), result_id="review-1", attempt_id=dispatch["state"]["attempt_id"], expected_epoch=0, continues_from="p3", step_id="s1", brief_sha=brief_sha, source_artifact_digest="a" * 64, reviewer_identity=actor("review"))
@@ -81,7 +89,7 @@ def test_rework_has_attempt_and_old_receipt_is_immutable(tmp_path):
 
 def test_fake_completion_evidence_and_late_result_are_rejected_or_quarantined(tmp_path):
     service = GuardedMutationService(tmp_path / "task")
-    service.bootstrap(contract(), actor=actor())
+    service.bootstrap(contract(), steps=step_entries(), actor=actor())
     service.dispatch(actor=actor(), result_id="dispatch-1")
     with pytest.raises(Phase3Error):
         service.execution_record("SUCCEEDED", actor=actor(), result_id="bad", evidence=["runtime/evidence/fake.txt"])
@@ -93,7 +101,7 @@ def test_fake_completion_evidence_and_late_result_are_rejected_or_quarantined(tm
 
 def test_accept_is_not_dispatch_and_commit_failure_leaves_recovery_marker(tmp_path, monkeypatch):
     service = GuardedMutationService(tmp_path / "task")
-    service.bootstrap(contract(), actor=actor())
+    service.bootstrap(contract(), steps=step_entries(), actor=actor())
     evidence_path = service.root / "runtime" / "steps" / "s1" / "BRIEF.yaml"
     digest = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
     service.core.record_execution("SUCCEEDED", actor=actor(), result_id="exec",
@@ -104,7 +112,7 @@ def test_accept_is_not_dispatch_and_commit_failure_leaves_recovery_marker(tmp_pa
     accepted = service.accept(actor=actor(), result_id="accept")
     assert accepted["event"]["event_type"] == "ACCEPTED"
     service = GuardedMutationService(tmp_path / "task-2")
-    service.bootstrap(contract(), actor=actor())
+    service.bootstrap(contract(), steps=step_entries(), actor=actor())
     service.dispatch(actor=actor(), result_id="dispatch")
     original = service.core.receipts.write
     def fail(receipt):
@@ -120,8 +128,8 @@ def test_identity_and_replay_gates_are_fail_closed(tmp_path):
     service = GuardedMutationService(tmp_path / "task")
     incomplete = {"session_id": "s", "dispatch_id": "d", "process_id": "p"}
     with pytest.raises(Phase3Error):
-        service.bootstrap(contract(), actor=incomplete)
-    service.bootstrap(contract(), actor=actor())
+        service.bootstrap(contract(), steps=step_entries(), actor=incomplete)
+    service.bootstrap(contract(), steps=step_entries(), actor=actor())
     service.dispatch(actor=actor(), result_id="dispatch-1")
     replay = service.dispatch(actor=actor(), result_id="dispatch-1")
     assert replay["code"] == "REPLAY_IDEMPOTENT" and not replay["mutation_applied"]

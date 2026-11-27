@@ -28,6 +28,14 @@ def contract(**extra):
             "acceptance_state": "PENDING", "epoch": 0, "steps": ["step-1"], **extra}
 
 
+def step_entries():
+    return [{"step_id": "step-1", "title": "Execute requirement step",
+             "objective": "execute the requirement step",
+             "inputs": ["requirement contract"],
+             "outputs": ["requirement result"],
+             "acceptance": ["requirement result is readable"]}]
+
+
 def complete(service: GuardedMutationService):
     service.dispatch(actor=actor())
     path = service.root / "runtime/evidence/final.txt"
@@ -43,7 +51,7 @@ def complete(service: GuardedMutationService):
 
 def test_d1_final_review_requires_real_bound_artifact_and_readback(tmp_path):
     service = GuardedMutationService(tmp_path / "task")
-    service.bootstrap(contract(), actor=actor())
+    service.bootstrap(contract(), steps=step_entries(), actor=actor())
     path, digest = complete(service)
     receipt = next(item for item in service.core.receipts.list() if item["kind"] == "review")
     with pytest.raises(Phase3Error, match="digest"):
@@ -63,7 +71,7 @@ def test_d1_final_review_requires_real_bound_artifact_and_readback(tmp_path):
 
 def test_d2_ordinary_review_cannot_substitute_final_and_auto_complete_states(tmp_path):
     waiting = GuardedMutationService(tmp_path / "waiting")
-    waiting.bootstrap(contract(), actor=actor())
+    waiting.bootstrap(contract(), steps=step_entries(), actor=actor())
     path, digest = complete(waiting)
     assert waiting.completion_check()["eligible"] is False
     receipt = next(item for item in waiting.core.receipts.list() if item["kind"] == "review")
@@ -74,7 +82,7 @@ def test_d2_ordinary_review_cannot_substitute_final_and_auto_complete_states(tmp
 
     done = GuardedMutationService(tmp_path / "done")
     value = contract(auto_complete=True, metadata={"risk": "low", "allow_auto_complete": True})
-    done.bootstrap(value, actor=actor())
+    done.bootstrap(value, steps=step_entries(), actor=actor())
     path, digest = complete(done)
     receipt = next(item for item in done.core.receipts.list() if item["kind"] == "review")
     done.final_review("ACCEPTED", actor=actor("review"), reviewer_identity=actor("review"), final_artifact_path=path,
@@ -85,7 +93,7 @@ def test_d2_ordinary_review_cannot_substitute_final_and_auto_complete_states(tmp
 
 def test_d3_dispatch_binds_attempt_and_reopen_clears_old_attempt(tmp_path):
     service = GuardedMutationService(tmp_path / "task")
-    service.bootstrap(contract(), actor=actor())
+    service.bootstrap(contract(), steps=step_entries(), actor=actor())
     dispatch = service.dispatch(actor=actor())
     attempt = dispatch["event"]["payload"]["attempt_id"]
     assert dispatch["state"]["attempt_id"] == attempt
@@ -95,7 +103,7 @@ def test_d3_dispatch_binds_attempt_and_reopen_clears_old_attempt(tmp_path):
 
 def test_d6_projection_manifest_is_explicit_and_fail_closed(tmp_path):
     service = GuardedMutationService(tmp_path / "task")
-    service.bootstrap(contract(), actor=actor())
+    service.bootstrap(contract(), steps=step_entries(), actor=actor())
     manifest = service.root / "runtime/state/projection-manifest.json"
     value = json.loads(manifest.read_text(encoding="utf-8"))
     value["reversible"] = True
@@ -109,7 +117,7 @@ def test_d7_unbound_inbox_source_is_refused_before_bootstrap(tmp_path):
     outside = tmp_path / "outside.md"
     outside.write_text("x", encoding="utf-8")
     with pytest.raises(Phase3Error, match="authorized root"):
-        service.bootstrap(contract(), actor=actor(), inbox_source=outside)
+        service.bootstrap(contract(), steps=step_entries(), actor=actor(), inbox_source=outside)
 
 
 def test_d8_todo_refusal_is_json_error_result(tmp_path):
