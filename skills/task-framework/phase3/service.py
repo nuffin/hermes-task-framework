@@ -235,7 +235,7 @@ class GuardedMutationService:
             self.root.relative_to(self.authorized_root)
         except ValueError as exc:
             raise Phase3Error("TARGET_NOT_AUTHORIZED", "task root is outside the authorized root") from exc
-        self.core = MutationService(self.root)
+        self.core = MutationService(self.root, authorized_root=self.authorized_root)
 
     def _identity(self, actor: Mapping[str, Any]) -> dict[str, Any]:
         value = _actor(actor)
@@ -342,6 +342,19 @@ class GuardedMutationService:
             raise Phase3Error("CAS_CONFLICT", "task root is not empty")
         try:
             value = self.core.bootstrap(contract, steps=steps, actor=self._identity(actor), result_id=result_id, auxiliary_dirs=auxiliary_dirs, auxiliary_files=auxiliary_files, inbox_source=inbox_source)
+        except MutationRejected as exc:
+            raise Phase3Error(exc.code, str(exc), details=exc.details) from exc
+        return self._result(spec.name, before, value, mutation=True)
+
+    def child_create(self, request: Mapping[str, Any], *, actor: Mapping[str, Any]) -> dict[str, Any]:
+        """Public guarded dispatch for the canonical child-create operation."""
+        spec = get_command("child-create")
+        actor_value = self._identity(actor)
+        self._require_canonical()
+        before = _snapshot_files(self.root)
+        try:
+            request_value = validate_document("child-create-request", dict(request))
+            value = self.core.child_create(request_value, actor=actor_value)
         except MutationRejected as exc:
             raise Phase3Error(exc.code, str(exc), details=exc.details) from exc
         return self._result(spec.name, before, value, mutation=True)

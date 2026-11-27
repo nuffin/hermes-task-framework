@@ -97,7 +97,7 @@ ROLES = ("author", "reviewer")
 RECEIPT_KINDS = (
     "bootstrap", "draft", "review", "execution", "completion",
     "repair", "handoff", "recovery", "dispatch", "revision-request",
-    "final-review", "supersede",
+    "final-review", "supersede", "child-create",
 )
 
 
@@ -149,6 +149,185 @@ def _task(data: Mapping[str, Any]) -> None:
                                    or isinstance(handoff[key], bool)
                                    or handoff[key] < 0):
                 raise ValidationError(f"handoff.{key} must be a non-negative integer")
+    binding = ("parent_task_id", "parent_root_relpath", "parent_link_id",
+               "parent_epoch", "parent_revision", "depth")
+    present = [key for key in binding if key in data]
+    if present and set(present) not in ({"parent_task_id"}, set(binding)):
+        raise ValidationError("child binding fields must be supplied together")
+    if set(present) == set(binding):
+        if data["parent_task_id"] == data["task_id"]:
+            raise ValidationError("child parent_task_id must differ from task_id")
+        if not isinstance(data["parent_root_relpath"], str) or not data["parent_root_relpath"]:
+            raise ValidationError("parent_root_relpath must be non-blank")
+        if not isinstance(data["parent_link_id"], str) or not data["parent_link_id"]:
+            raise ValidationError("parent_link_id must be non-blank")
+        for key in ("parent_epoch", "parent_revision", "depth"):
+            if isinstance(data[key], bool) or not isinstance(data[key], int) or data[key] < 0:
+                raise ValidationError(f"{key} must be a non-negative integer")
+        if data["depth"] < 1:
+            raise ValidationError("child depth must be at least one")
+
+
+def _nonblank(value: Any, field: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise ValidationError(f"{field} must be a non-blank string")
+
+
+def _depth_confirmation(data: Mapping[str, Any]) -> None:
+    allowed = {"schema", "version", "kind", "confirmed", "confirmation_id",
+               "authorized_input_id", "parent_task_id", "parent_epoch",
+               "parent_revision", "confirmed_depth"}
+    if set(data) != allowed:
+        raise ValidationError("depth confirmation fields are not exact")
+    for key in ("confirmation_id", "authorized_input_id", "parent_task_id"):
+        _nonblank(data.get(key), key)
+    if data.get("schema") != "child-depth-confirmation" or data.get("version") != "v1":
+        raise ValidationError("invalid child depth confirmation schema")
+    if data.get("kind") != "explicit-current-confirmation" or data.get("confirmed") is not True:
+        raise ValidationError("depth confirmation must be explicit and confirmed")
+    for key in ("parent_epoch", "parent_revision", "confirmed_depth"):
+        if isinstance(data.get(key), bool) or not isinstance(data.get(key), int) or data[key] < 0:
+            raise ValidationError(f"{key} must be a non-negative integer")
+
+
+def _child_create_request(data: Mapping[str, Any]) -> None:
+    _nonblank(data.get("request_id"), "request_id")
+    _nonblank(data.get("parent_task_id"), "parent_task_id")
+    if any(char in data["request_id"] for char in ("/", "\\", "\x00")):
+        raise ValidationError("request_id contains an unsafe character")
+    for key in ("expected_parent_epoch", "expected_parent_revision"):
+        if isinstance(data.get(key), bool) or not isinstance(data.get(key), int) or data[key] < 0:
+            raise ValidationError(f"{key} must be a non-negative integer")
+    child = validate(data["child_contract"], "task-contract")
+    if child["execution_state"] != "PENDING" or child["acceptance_state"] != "PENDING" or child["epoch"] != 0:
+        raise ValidationError("child contract must start at PENDING/PENDING epoch 0")
+    if child["task_id"] == data["parent_task_id"]:
+        raise ValidationError("child task_id must differ from parent_task_id")
+    if any(char in child["task_id"] for char in ("/", "\\", "\x00")) or child["task_id"] in {".", ".."}:
+        raise ValidationError("child task_id contains an unsafe path component")
+    entries = data["child_step_briefs"]
+    expected = list(child.get("steps", []))
+    if len(entries) != len(expected):
+        raise ValidationError("child_step_briefs must exactly match child_contract.steps")
+    seen: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValidationError("child_step_briefs entries must be objects")
+        if set(entry) - {"step_id", "title", "objective", "inputs", "outputs", "acceptance", "budget", "target"}:
+            raise UnknownFieldError("child_step_briefs contains unknown fields")
+        for key in ("step_id", "title", "objective", "inputs", "outputs", "acceptance"):
+            if key not in entry:
+                raise ValidationError(f"child_step_briefs.{key} is required")
+        if entry["step_id"] in seen or entry["step_id"] not in expected:
+            raise ValidationError("child_step_briefs step IDs do not match child contract")
+        seen.append(entry["step_id"])
+        _step_brief_schema({"objective": entry["objective"], "inputs": entry["inputs"],
+                            "outputs": entry["outputs"], "acceptance": entry["acceptance"]})
+    marker = data.get("depth_confirmation")
+    if marker is not None:
+        _depth_confirmation(marker)
+
+
+def _child_created_event(data: Mapping[str, Any]) -> None:
+    if data.get("event_type") != "CHILD_CREATED":
+        return
+    payload = data.get("payload")
+    if not isinstance(payload, dict):
+        raise ValidationError("CHILD_CREATED payload must be an object")
+    required = {"operation", "request_id", "parent_link_id", "parent", "child",
+                "child_contract_digest", "depth_confirmation"}
+    if set(payload) != required:
+        raise ValidationError("CHILD_CREATED payload keys are not exact")
+    if payload["operation"] != "child-create":
+        raise ValidationError("CHILD_CREATED operation must be child-create")
+    _nonblank(payload["request_id"], "request_id")
+    _nonblank(payload["parent_link_id"], "parent_link_id")
+    for name in ("parent", "child"):
+        if not isinstance(payload[name], dict):
+            raise ValidationError(f"CHILD_CREATED {name} must be an object")
+    parent_keys = {"task_id", "root_relpath", "epoch", "revision_before", "revision_after"}
+    child_keys = {"task_id", "root_relpath", "epoch", "depth", "contract_digest",
+                  "created_event_digest", "created_event_source_digest"}
+    if set(payload["parent"]) != parent_keys or set(payload["child"]) != child_keys:
+        raise ValidationError("CHILD_CREATED binding keys are not exact")
+    _nonblank(payload["request_id"], "request_id")
+    for value, field in ((payload["parent"]["task_id"], "parent.task_id"),
+                         (payload["parent"]["root_relpath"], "parent.root_relpath"),
+                         (payload["child"]["task_id"], "child.task_id"),
+                         (payload["child"]["root_relpath"], "child.root_relpath")):
+        _nonblank(value, field)
+    for value, field in ((payload["parent"]["epoch"], "parent.epoch"),
+                         (payload["parent"]["revision_before"], "parent.revision_before"),
+                         (payload["parent"]["revision_after"], "parent.revision_after"),
+                         (payload["child"]["epoch"], "child.epoch"),
+                         (payload["child"]["depth"], "child.depth")):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValidationError(f"{field} must be a non-negative integer")
+    for value, field in ((payload["child"]["contract_digest"], "child.contract_digest"),
+                         (payload["child"]["created_event_digest"], "child.created_event_digest"),
+                         (payload["child"]["created_event_source_digest"], "child.created_event_source_digest"),
+                         (payload["child_contract_digest"], "child_contract_digest")):
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+            raise ValidationError(f"{field} must be a lowercase SHA-256 digest")
+    if payload["child"]["depth"] < 1:
+        raise ValidationError("CHILD_CREATED child depth must be at least one")
+    if payload["parent"]["revision_after"] != payload["parent"]["revision_before"] + 1:
+        raise ValidationError("CHILD_CREATED revision must advance exactly once")
+    if payload["depth_confirmation"] is not None:
+        _depth_confirmation(payload["depth_confirmation"])
+
+
+def _receipt(data: Mapping[str, Any]) -> None:
+    if data.get("kind") != "child-create":
+        return
+    result = data.get("result")
+    if not isinstance(result, dict):
+        raise ValidationError("child-create receipt result must be an object")
+    required = {"ok", "operation", "event_type", "request_id", "parent", "child",
+                "parent_link_id", "parent_cas", "depth_confirmation", "readback"}
+    if (set(result) != required or result.get("ok") is not True
+            or result.get("operation") != "child-create"
+            or result.get("event_type") != "CHILD_CREATED"):
+        raise ValidationError("child-create receipt result keys or operation are invalid")
+    parent = result["parent"]
+    child = result["child"]
+    cas = result["parent_cas"]
+    readback = result["readback"]
+    if not all(isinstance(value, dict) for value in (parent, child, cas, readback)):
+        raise ValidationError("child-create receipt bindings must be objects")
+    if set(parent) != {"task_id", "root_relpath", "epoch", "revision_before", "revision_after", "event_digest", "event_source_digest"}:
+        raise ValidationError("child-create receipt parent binding keys are not exact")
+    if set(child) != {"task_id", "root_relpath", "epoch", "depth", "contract_digest", "created_event_digest", "created_event_source_digest", "bootstrap_receipt_id"}:
+        raise ValidationError("child-create receipt child binding keys are not exact")
+    if set(cas) != {"expected_epoch", "expected_revision", "observed_epoch", "observed_revision"}:
+        raise ValidationError("child-create receipt CAS keys are not exact")
+    if set(readback) != {"parent_snapshot_id", "child_snapshot_id", "binding_verified"} or readback["binding_verified"] is not True:
+        raise ValidationError("child-create receipt readback binding is invalid")
+    if data.get("task_id") != parent.get("task_id") or data.get("epoch") != parent.get("epoch"):
+        raise ValidationError("child-create receipt envelope must bind the parent")
+    for value, field in ((result["request_id"], "request_id"), (result["parent_link_id"], "parent_link_id"),
+                         (parent["task_id"], "parent.task_id"), (child["task_id"], "child.task_id"),
+                         (child["bootstrap_receipt_id"], "child.bootstrap_receipt_id")):
+        _nonblank(value, field)
+    for value, field in ((parent["epoch"], "parent.epoch"), (parent["revision_before"], "parent.revision_before"),
+                         (parent["revision_after"], "parent.revision_after"), (child["epoch"], "child.epoch"),
+                         (child["depth"], "child.depth"), (cas["expected_epoch"], "parent_cas.expected_epoch"),
+                         (cas["expected_revision"], "parent_cas.expected_revision"), (cas["observed_epoch"], "parent_cas.observed_epoch"),
+                         (cas["observed_revision"], "parent_cas.observed_revision")):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValidationError(f"{field} must be a non-negative integer")
+    if parent["revision_after"] != parent["revision_before"] + 1:
+        raise ValidationError("child-create receipt parent revision must advance exactly once")
+    if (cas["expected_epoch"], cas["expected_revision"]) != (cas["observed_epoch"], cas["observed_revision"]):
+        raise ValidationError("child-create receipt CAS readback differs from expected snapshot")
+    for value, field in ((parent["event_digest"], "parent.event_digest"), (parent["event_source_digest"], "parent.event_source_digest"),
+                         (child["contract_digest"], "child.contract_digest"), (child["created_event_digest"], "child.created_event_digest"),
+                         (child["created_event_source_digest"], "child.created_event_source_digest"),
+                         (readback["parent_snapshot_id"], "readback.parent_snapshot_id"), (readback["child_snapshot_id"], "readback.child_snapshot_id")):
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+            raise ValidationError(f"{field} must be a lowercase SHA-256 digest")
+    if result["depth_confirmation"] is not None:
+        _depth_confirmation(result["depth_confirmation"])
 
 
 def _brief_item(value: Any, path: str) -> None:
@@ -258,7 +437,9 @@ def _definitions() -> tuple[SchemaDefinition, ...]:
         "epoch": _field("integer"), "auto_complete": _field("boolean"),
         "execution_profile": _field("string", enum=("fast", "standard", "strict")),
         "review_rounds": _field("integer"), "final_review": _field("boolean"),
-        "parent_task_id": _ID, "continues_from": _ID, "source_task_id": _ID,
+        "parent_task_id": _ID, "parent_root_relpath": _TEXT, "parent_link_id": _ID,
+        "parent_epoch": _field("integer"), "parent_revision": _field("integer"),
+        "depth": _field("integer"), "continues_from": _ID, "source_task_id": _ID,
         "source_epoch": _field("integer"), "source_artifact_digest": _DIGEST,
         "steps": _arr(_ID),
         "metadata": _field("object"), "budget": _field("object"),
@@ -283,18 +464,25 @@ def _definitions() -> tuple[SchemaDefinition, ...]:
     }, ("task_id", "epoch", "execution_state", "acceptance_state")), _state_pair))
     defs.append(SchemaDefinition("runtime-event", "v1", _common({
         "event_id": _ID, "task_id": _ID, "step_id": _ID, "epoch": _field("integer"),
-        "event_type": _field("string", enum=("CREATED", "DISPATCHED", "ACCEPTED", "EXECUTION_RECORDED", "REVIEW_RECORDED", "REVISION_REQUESTED", "FINAL_REVIEW_RECORDED", "BLOCKED", "REOPENED", "CONTINUED", "ABANDONED", "SUPERSEDED", "RECOVERY")),
+        "event_type": _field("string", enum=("CREATED", "CHILD_CREATED", "DISPATCHED", "ACCEPTED", "EXECUTION_RECORDED", "REVIEW_RECORDED", "REVISION_REQUESTED", "FINAL_REVIEW_RECORDED", "BLOCKED", "REOPENED", "CONTINUED", "ABANDONED", "SUPERSEDED", "RECOVERY")),
         "occurred_at": _TEXT, "actor": _field("object"), "payload": _field("object"),
         "source_digest": _DIGEST, "attempt_id": _ID, "identity": _field("object"),
         "evidence": _arr(_any()),
-    }, ("event_id", "task_id", "epoch", "event_type", "occurred_at", "payload", "source_digest"))))
+    }, ("event_id", "task_id", "epoch", "event_type", "occurred_at", "payload", "source_digest")), _child_created_event))
     defs.append(SchemaDefinition("receipt", "v1", _common({
         "receipt_id": _ID, "task_id": _ID, "step_id": _ID, "epoch": _field("integer"),
         "kind": _field("string", enum=RECEIPT_KINDS),
         "result": _field("object"), "digest": _DIGEST, "source_digest": _DIGEST,
         "readback_digest": _DIGEST, "created_at": _TEXT, "attempt_id": _ID,
         "identity": _field("object"),
-    }, ("receipt_id", "task_id", "epoch", "kind", "result", "digest", "source_digest", "created_at"))))
+    }, ("receipt_id", "task_id", "epoch", "kind", "result", "digest", "source_digest", "created_at")), _receipt))
+    defs.append(SchemaDefinition("child-create-request", "v1", _common({
+        "request_id": _ID, "parent_task_id": _ID,
+        "expected_parent_epoch": _field("integer"), "expected_parent_revision": _field("integer"),
+        "child_contract": _field("object", True), "child_step_briefs": _arr(_field("object", True)),
+        "depth_confirmation": _field("object", nullable=True),
+    }, ("request_id", "parent_task_id", "expected_parent_epoch", "expected_parent_revision",
+        "child_contract", "child_step_briefs")), _child_create_request))
     defs.append(SchemaDefinition("evidence", "v1", _common({
         "evidence_id": _ID, "task_id": _ID, "step_id": _ID, "epoch": _field("integer"),
         "kind": _field("string", enum=("artifact", "readback", "test", "review", "command")),

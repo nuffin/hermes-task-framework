@@ -16,7 +16,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from schema import RECEIPT_KINDS as _RECEIPT_KINDS
+from schema import RECEIPT_KINDS as _RECEIPT_KINDS, validate as _validate_schema
 
 from .contracts import exit_code_for
 from .runtime import file_lock, file_read_lock
@@ -94,6 +94,10 @@ def _check(value: Mapping[str, Any]) -> dict[str, Any]:
         raise ReceiptIntegrityError("unsupported receipt schema")
     if value["kind"] not in RECEIPT_KINDS:
         raise ReceiptIntegrityError(f"unsupported receipt kind: {value['kind']}")
+    try:
+        _validate_schema(dict(value), "receipt")
+    except (TypeError, ValueError) as exc:
+        raise ReceiptIntegrityError(f"receipt schema validation failed: {exc}") from exc
     if not isinstance(value["receipt_id"], str) or not value["receipt_id"]:
         raise ReceiptIntegrityError("receipt_id must be a non-empty string")
     if not isinstance(value["task_id"], str) or not value["task_id"]:

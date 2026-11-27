@@ -118,6 +118,8 @@ _SCHEMA_ALIASES = {
     "runtime-state": "runtime-state",
     "event": "runtime-event",
     "runtime-event": "runtime-event",
+    "child-create-request": "child-create-request",
+    "child-create": "child-create-request",
     "receipt": "receipt",
     "evidence": "evidence",
     "error": "error-result",

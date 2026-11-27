@@ -60,7 +60,7 @@ class ImmutableEventStoreError(RuntimeErrorBase):
 
 
 _EVENT_TYPES = {
-    "CREATED", "DISPATCHED", "ACCEPTED", "EXECUTION_RECORDED", "REVIEW_RECORDED",
+    "CREATED", "CHILD_CREATED", "DISPATCHED", "ACCEPTED", "EXECUTION_RECORDED", "REVIEW_RECORDED",
     "REVISION_REQUESTED", "FINAL_REVIEW_RECORDED", "BLOCKED", "REOPENED",
     "CONTINUED", "ABANDONED", "SUPERSEDED", "RECOVERY",
 }
@@ -552,6 +552,21 @@ class StateReducer:
                 raise DuplicateEventError("CREATED may only be recorded once")
             state["execution_state"] = payload.get("execution_state", "PENDING")
             state["acceptance_state"] = payload.get("acceptance_state", "PENDING")
+        elif kind == "CHILD_CREATED":
+            parent = payload.get("parent")
+            child = payload.get("child")
+            if not isinstance(parent, Mapping) or not isinstance(child, Mapping):
+                raise RuntimeIntegrityError("CHILD_CREATED is missing parent/child binding")
+            if parent.get("task_id") != state["task_id"] or parent.get("epoch") != current_epoch:
+                raise RuntimeIntegrityError("CHILD_CREATED parent binding does not match reducer state")
+            if parent.get("revision_before") != int(state.get("revision", 0)):
+                raise CASConflictError("CHILD_CREATED revision precondition does not match reducer state")
+            if parent.get("revision_after") != parent["revision_before"] + 1:
+                raise RuntimeIntegrityError("CHILD_CREATED revision must advance exactly once")
+            for key in ("task_id", "root_relpath", "epoch", "depth", "contract_digest",
+                        "created_event_digest", "created_event_source_digest"):
+                if child.get(key) in (None, ""):
+                    raise RuntimeIntegrityError(f"CHILD_CREATED child binding is missing {key}")
         elif kind == "DISPATCHED":
             if state["execution_state"] not in {"PENDING", "READY"}:
                 raise RuntimeIntegrityError("DISPATCHED requires execution_state=PENDING or READY")
@@ -756,7 +771,8 @@ class EventStore:
 
     replay = read_events
 
-    def append(self, event: Mapping[str, Any] | None = None, *, result_id: str | None = None, **fields: Any) -> dict[str, Any]:
+    def append(self, event: Mapping[str, Any] | None = None, *, result_id: str | None = None,
+               expected_revision: int | None = None, **fields: Any) -> dict[str, Any]:
         candidate = dict(event or {})
         candidate.update(fields)
         if result_id is not None:
@@ -806,6 +822,11 @@ class EventStore:
             if base_state is None:
                 raise RuntimeIntegrityError("cannot establish runtime-state CAS baseline")
             expected_state = _state_document(base_state) if not existing else reduce_events(existing, initial=base_state)
+            if expected_revision is not None:
+                if isinstance(expected_revision, bool) or not isinstance(expected_revision, int) or expected_revision < 0:
+                    raise CASConflictError("expected_revision must be a non-negative integer")
+                if int(expected_state.get("revision", 0)) != expected_revision:
+                    raise CASConflictError(f"expected revision {expected_revision}, current {expected_state.get('revision')}")
             state_path = self.root / "runtime" / "state.yaml"
             try:
                 observed_state = _state_document(validate_document("runtime-state", state_path.read_text(encoding="utf-8")))
@@ -1299,6 +1320,62 @@ def readback_runtime(root: str | Path) -> dict[str, Any]:
         return _readback_runtime_unlocked(root)
 
 
+def readback_child_binding(parent_root: str | Path, child_root: str | Path,
+                           parent_event: Mapping[str, Any]) -> dict[str, Any]:
+    """Verify one canonical parent ``CHILD_CREATED`` edge without discovery.
+
+    The caller supplies the already-authoritative parent event and child root;
+    this helper never scans compatibility metadata or follows symlinks.
+    """
+    parent = assert_safe_path(parent_root, allow_missing=False)
+    child = assert_safe_path(child_root, allow_missing=False)
+    if not parent.is_dir() or not child.is_dir() or child.parent != parent / "subtasks":
+        raise PathSecurityError("child root is not a direct parent/subtasks descendant")
+    payload = parent_event.get("payload") if isinstance(parent_event, Mapping) else None
+    if parent_event.get("event_type") != "CHILD_CREATED" or not isinstance(payload, Mapping):
+        raise RuntimeIntegrityError("parent event is not CHILD_CREATED")
+    child_binding = payload.get("child")
+    parent_binding = payload.get("parent")
+    if not isinstance(child_binding, Mapping) or not isinstance(parent_binding, Mapping):
+        raise RuntimeIntegrityError("parent event has no canonical child binding")
+    child_snapshot = readback_runtime(child)
+    contract = child_snapshot["contract"]
+    if contract.get("task_id") != child_binding.get("task_id"):
+        raise RuntimeIntegrityError("child task identity does not match parent event")
+    for key in ("parent_task_id", "parent_link_id", "parent_epoch", "parent_revision", "depth"):
+        expected = {
+            "parent_task_id": parent_binding.get("task_id"),
+            "parent_link_id": payload.get("parent_link_id"),
+            "parent_epoch": parent_binding.get("epoch"),
+            "parent_revision": parent_binding.get("revision_before"),
+            "depth": child_binding.get("depth"),
+        }[key]
+        if contract.get(key) != expected:
+            raise RuntimeIntegrityError(f"child contract binding mismatch: {key}")
+    contract_digest = content_digest((child / "task-contract.yaml").read_bytes())
+    if contract_digest != child_binding.get("contract_digest") or contract_digest != payload.get("child_contract_digest"):
+        raise RuntimeIntegrityError("child contract digest does not match parent event")
+    events = child_snapshot.get("events", [])
+    if not events or events[0].get("event_type") != "CREATED":
+        raise RuntimeIntegrityError("child event stream must start with CREATED")
+    created = events[0]
+    created_payload = created.get("payload") or {}
+    for key, expected in (("parent_link_id", payload.get("parent_link_id")),
+                          ("parent_task_id", parent_binding.get("task_id")),
+                          ("parent_epoch", parent_binding.get("epoch")),
+                          ("parent_revision", parent_binding.get("revision_before")),
+                          ("depth", child_binding.get("depth"))):
+        if created_payload.get(key) != expected:
+            raise RuntimeIntegrityError(f"child CREATED binding mismatch: {key}")
+    created_digest = content_digest(created)
+    if created_digest != child_binding.get("created_event_digest") or created.get("source_digest") != child_binding.get("created_event_source_digest"):
+        raise RuntimeIntegrityError("child CREATED digest does not match parent event")
+    return {"binding_verified": True, "parent_event": copy.deepcopy(dict(parent_event)),
+            "parent_link_id": payload["parent_link_id"], "parent_snapshot_id": content_digest(parent_event),
+            "child_snapshot_id": child_snapshot["snapshot_id"], "contract_digest": contract_digest,
+            "created_event_digest": created_digest}
+
+
 snapshot_runtime = readback_runtime
 
 
@@ -1320,6 +1397,7 @@ __all__ = [
     "file_lock",
     "file_read_lock",
     "readback_runtime",
+    "readback_child_binding",
     "reduce_events",
     "replay_events",
     "snapshot_runtime",

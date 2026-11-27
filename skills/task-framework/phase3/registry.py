@@ -28,7 +28,7 @@ PHASE3_TARGET_REGISTRY = TypedTargetRegistry({
     "directory": {
         "operations": ("read", "create", "update", "append"),
         "capabilities": ("artifact.read", "artifact.write", "task.read", "task.write"),
-        "scopes": ("task", "task-root", "task-runtime", "task-steps", "task-evidence"),
+        "scopes": ("task", "task-root", "task-runtime", "task-steps", "task-evidence", "task-subtasks"),
     },
     "task": {
         "operations": ("read", "create", "update", "append"),
@@ -119,7 +119,8 @@ _COMMON_ERRORS = (
     "SCHEMA_INVALID", "DIGEST_MISMATCH", "IDENTITY_MISMATCH", "EPOCH_CONFLICT",
     "CAS_CONFLICT", "TARGET_NOT_AUTHORIZED", "PATH_ESCAPE", "REWORK_REQUIRED",
     "BLOCKED", "REPLAY_IDEMPOTENT", "REPLAY_CONFLICT", "PROVIDER_UNAVAILABLE",
-    "LEGACY_ONLY", "NOT_IMPLEMENTED",
+    "LEGACY_ONLY", "NOT_IMPLEMENTED", "CONFIRMATION_REQUIRED", "CONFIRMATION_STALE",
+    "CHILD_BINDING_CONFLICT", "CHILD_DESTINATION_CONFLICT",
 )
 
 
@@ -135,6 +136,7 @@ COMMANDS: dict[str, CommandSpec] = {
     "commands": _spec("commands", args=(), mode="Q", reads=(), query_exit_code=0),
     "contract": _spec("contract", args=("name",), mode="Q", reads=(), query_exit_code=0),
     "bootstrap": _spec("bootstrap", args=("task-contract",), mode="W", reads=("task-contract.yaml",), writes=("task-contract.yaml", "runtime/state/events.jsonl", "runtime/receipts/*", "TASK.md", "metadata", "INDEX"), event="CREATED", receipt="bootstrap"),
+    "child-create": _spec("child-create", args=("request",), mode="W", reads=("task-contract.yaml", "runtime/state.yaml", "runtime/state/events.jsonl", "subtasks/"), writes=("runtime/state/events.jsonl", "runtime/receipts/*", "runtime/state.yaml", "subtasks/<child>/"), event="CHILD_CREATED", receipt="child-create", legacy="refuse"),
     "status": _spec("status", args=("task", "status"), mode="W", reads=("task-contract.yaml", "runtime/state/events.jsonl"), writes=("runtime/state/events.jsonl", "runtime/receipts/*", "runtime/state.yaml", "TASK.md", "metadata", "INDEX"), event="DISPATCHED", receipt="execution"),
     "accept": _spec("accept", args=("task",), mode="W", reads=("task-contract.yaml", "runtime/state/events.jsonl"), writes=("runtime/state/events.jsonl", "runtime/receipts/*"), event="ACCEPTED", receipt="completion"),
     "reopen": _spec("reopen", args=("task",), mode="W", reads=("task-contract.yaml", "runtime/state/events.jsonl"), writes=("runtime/state/events.jsonl", "runtime/receipts/*"), event="REOPENED", receipt="execution"),

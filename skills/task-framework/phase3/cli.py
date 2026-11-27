@@ -99,6 +99,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("commands")
     contract = sub.add_parser("contract"); contract.add_argument("name")
     p = sub.add_parser("bootstrap"); p.add_argument("contract_json"); p.add_argument("--result-id", default="bootstrap")
+    p = sub.add_parser("child-create"); p.add_argument("request_json")
     p = sub.add_parser("status"); p.add_argument("status"); p.add_argument("--reason", default=""); p.add_argument("--expected-epoch", type=int); p.add_argument("--result-id")
     sub.add_parser("describe")
     sub.add_parser("completion-check")
@@ -128,7 +129,7 @@ def main(argv: list[str] | None = None) -> int:
         try: result = command_contract(args.name)
         except KeyError as exc: result = error_result("SCHEMA_INVALID", str(exc))
     else:
-        actor_commands = {"bootstrap", "status", "dispatch", "accept", "continue",
+        actor_commands = {"bootstrap", "child-create", "status", "dispatch", "accept", "continue",
                           "abandon", "reopen", "execution-record", "review-record",
                           "reconcile", "revision-request", "final-review", "supersede"}
         actor_value = None
@@ -147,6 +148,13 @@ def main(argv: list[str] | None = None) -> int:
                 result = error_result("SCHEMA_INVALID", str(exc))
             else:
                 result = invoke(service, "bootstrap", contract=contract, actor=actor_value, result_id=args.result_id)
+        elif args.command == "child-create":
+            try:
+                request = json.loads(Path(args.request_json).read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, TypeError) as exc:
+                result = error_result("SCHEMA_INVALID", str(exc))
+            else:
+                result = invoke(service, "child-create", request=request, actor=actor_value)
         elif args.command == "describe": result = invoke(service, "describe")
         elif args.command == "completion-check": result = invoke(service, "completion-check")
         elif args.command == "reindex":

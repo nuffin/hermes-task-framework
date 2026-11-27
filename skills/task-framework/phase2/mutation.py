@@ -26,6 +26,7 @@ from .runtime import (
     content_digest,
     file_lock,
     readback_runtime,
+    readback_child_binding,
     RuntimeIntegrityError,
 )
 from .validator import (
@@ -161,6 +162,30 @@ def _cleanup_new_empty_root(root: Path, *, existed_before: bool) -> None:
         return
 
 
+def _request_matches_child(request: Mapping[str, Any], child_root: Path,
+                           binding: Mapping[str, Any]) -> bool:
+    """Compare every caller-controlled child fact with canonical readback."""
+    try:
+        snapshot = readback_runtime(child_root)
+        expected_contract = dict(request["child_contract"])
+        expected_contract.update(binding)
+        expected_contract = validate_document("task-contract", expected_contract)
+        if snapshot["contract"] != expected_contract:
+            return False
+        for entry in request["child_step_briefs"]:
+            step_id = entry["step_id"]
+            path = child_root / "runtime" / "steps" / step_id / "BRIEF.yaml"
+            actual = validate_document("step-brief", path.read_text(encoding="utf-8"))
+            for key in ("title", "objective", "inputs", "outputs", "acceptance", "budget", "target"):
+                if key in entry and actual.get(key) != entry[key]:
+                    return False
+                if key in {"budget", "target"} and key not in entry and key in actual:
+                    return False
+        return True
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        return False
+
+
 def _transaction(root: Path, action):
     """Run a write-set with durable recovery metadata and no false success."""
     # The lease covers discovery, preflight, CAS, append, receipt, projection,
@@ -202,8 +227,9 @@ def _transaction(root: Path, action):
 
 
 class MutationService:
-    def __init__(self, root: str | Path) -> None:
+    def __init__(self, root: str | Path, *, authorized_root: str | Path | None = None) -> None:
         self.root = Path(root).expanduser()
+        self.authorized_root = Path(authorized_root).expanduser().resolve() if authorized_root is not None else self.root.parent.resolve()
         self.events = EventStore(self.root)
         self.receipts = ReceiptStore(self.root)
 
@@ -234,6 +260,199 @@ class MutationService:
             snapshot = readback_runtime(self.root)
             snapshot.update({"event": committed_event, "receipt": committed_receipt})
             return snapshot
+        return _transaction(self.root, commit)
+
+    def _canonical_parent_depth(self, contract: Mapping[str, Any], root: Path,
+                                seen: set[str] | None = None) -> int:
+        """Derive depth from the canonical parent edge, never from layout text."""
+        keys = ("parent_task_id", "parent_root_relpath", "parent_link_id",
+                "parent_epoch", "parent_revision", "depth")
+        present = {key for key in keys if key in contract}
+        if not present:
+            return 0
+        if present != set(keys):
+            raise MutationRejected("CHILD_BINDING_CONFLICT", "canonical parent binding is incomplete")
+        seen = set() if seen is None else set(seen)
+        task_id = str(contract["task_id"])
+        if task_id in seen:
+            raise MutationRejected("CHILD_BINDING_CONFLICT", "canonical parent binding contains a cycle")
+        seen.add(task_id)
+        try:
+            parent_root = self.authorized_root / str(contract["parent_root_relpath"])
+            assert_safe_path(parent_root, root=self.authorized_root, allow_missing=False)
+            assert_safe_path(root, root=self.authorized_root, allow_missing=False)
+        except Exception as exc:
+            raise MutationRejected("PATH_ESCAPE", f"canonical parent path is unsafe: {exc}") from exc
+        if root.parent != parent_root / "subtasks":
+            raise MutationRejected("CHILD_BINDING_CONFLICT", "canonical child is not directly under parent/subtasks")
+        try:
+            parent_snapshot = readback_runtime(parent_root)
+        except Exception as exc:
+            raise MutationRejected("CHILD_BINDING_CONFLICT", f"canonical parent readback failed: {exc}") from exc
+        candidates = [event for event in parent_snapshot["events"]
+                      if event.get("event_type") == "CHILD_CREATED"
+                      and (event.get("payload") or {}).get("parent_link_id") == contract["parent_link_id"]
+                      and ((event.get("payload") or {}).get("child") or {}).get("task_id") == task_id]
+        if len(candidates) != 1:
+            raise MutationRejected("CHILD_BINDING_CONFLICT", "canonical parent edge is missing or ambiguous")
+        event = candidates[0]
+        event_child = (event.get("payload") or {}).get("child") or {}
+        actual_relpath = root.relative_to(self.authorized_root).as_posix()
+        if event_child.get("root_relpath") != actual_relpath:
+            raise MutationRejected("CHILD_BINDING_CONFLICT", "canonical parent edge path does not match child root")
+        try:
+            readback_child_binding(parent_root, root, event)
+        except Exception as exc:
+            raise MutationRejected("CHILD_BINDING_CONFLICT", f"canonical parent/child readback failed: {exc}") from exc
+        parent_depth = self._canonical_parent_depth(parent_snapshot["contract"], parent_root, seen)
+        if contract["depth"] != parent_depth + 1:
+            raise MutationRejected("CHILD_BINDING_CONFLICT", "canonical child depth is not derived from its parent")
+        parent_binding = (event.get("payload") or {}).get("parent") or {}
+        if (contract["parent_task_id"] != parent_binding.get("task_id")
+                or contract["parent_epoch"] != parent_binding.get("epoch")
+                or contract["parent_revision"] != parent_binding.get("revision_before")):
+            raise MutationRejected("CHILD_BINDING_CONFLICT", "canonical child CAS binding does not match parent event")
+        return int(contract["depth"])
+
+    def child_create(self, request: Mapping[str, Any], *, actor: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Canonical guarded child writer; no compatibility fallback is used."""
+        try:
+            request_value = validate_document("child-create-request", dict(request))
+            actor_value = _actor(actor)
+        except MutationRejected:
+            raise
+        except Exception as exc:
+            raise MutationRejected("SCHEMA_INVALID", f"invalid child-create request: {exc}") from exc
+        parent = self._mutation_readback()
+        contract = parent["contract"]
+        state = parent["state"]
+        if request_value["parent_task_id"] != contract["task_id"]:
+            raise MutationRejected("IDENTITY_MISMATCH", "request parent_task_id does not match canonical parent")
+        prior = [event for event in parent["events"] if (event.get("payload") or {}).get("request_id") == request_value["request_id"]]
+        if prior:
+            event = prior[0]
+            event_payload = event.get("payload") or {}
+            event_parent = event_payload.get("parent") or {}
+            event_child = event_payload.get("child") or {}
+            child_id = event_child.get("task_id")
+            requested_id = request_value["child_contract"].get("task_id")
+            if (len(prior) != 1 or child_id != requested_id
+                    or event.get("actor", {}) != actor_value
+                    or request_value["expected_parent_epoch"] != event_parent.get("epoch")
+                    or request_value["expected_parent_revision"] != event_parent.get("revision_before")):
+                raise MutationRejected("REPLAY_CONFLICT", "request_id was committed with different content")
+            child_relpath = event_child.get("root_relpath")
+            child_root = self.authorized_root / str(child_relpath)
+            binding = {
+                "parent_task_id": event_parent.get("task_id"),
+                "parent_root_relpath": event_parent.get("root_relpath"),
+                "parent_link_id": event_payload.get("parent_link_id"),
+                "parent_epoch": event_parent.get("epoch"),
+                "parent_revision": event_parent.get("revision_before"),
+                "depth": event_child.get("depth"),
+            }
+            if not _request_matches_child(request_value, child_root, binding):
+                raise MutationRejected("REPLAY_CONFLICT", "request_id was committed with different child content")
+            try:
+                binding_readback = readback_child_binding(self.root, child_root, event)
+            except Exception as exc:
+                raise MutationRejected("BLOCKED", f"replay child readback failed: {exc}") from exc
+            receipt = next((item for item in parent.get("receipts", []) if item.get("kind") == "child-create" and item.get("result", {}).get("request_id") == request_value["request_id"]), None)
+            if receipt is None:
+                raise MutationRejected("BLOCKED", "replay receipt is missing")
+            return {**parent, "event": event, "receipt": receipt, "child": readback_runtime(child_root), "binding": binding_readback, "replay": True}
+        if request_value["expected_parent_epoch"] != state["epoch"]:
+            raise MutationRejected("EPOCH_CONFLICT", "expected parent epoch is stale")
+        if request_value["expected_parent_revision"] != state["revision"]:
+            raise MutationRejected("CAS_CONFLICT", "expected parent revision is stale")
+        parent_depth = self._canonical_parent_depth(contract, self.root)
+        depth = parent_depth + 1
+        confirmation = request_value.get("depth_confirmation")
+        if depth > 1:
+            if not isinstance(confirmation, Mapping):
+                raise MutationRejected("CONFIRMATION_REQUIRED", "explicit current depth confirmation is required")
+            if any(confirmation.get(key) != expected for key, expected in {
+                "parent_task_id": contract["task_id"], "parent_epoch": state["epoch"],
+                "parent_revision": state["revision"], "confirmed_depth": depth}.items()):
+                raise MutationRejected("CONFIRMATION_STALE", "depth confirmation is not current")
+        elif confirmation is not None:
+            raise MutationRejected("CONFIRMATION_STALE", "depth confirmation is invalid at depth one")
+        child_contract = dict(request_value["child_contract"])
+        parent_relpath = self.root.relative_to(self.authorized_root).as_posix()
+        if not parent_relpath or "\\" in parent_relpath or "\x00" in parent_relpath or any(part in {".", ".."} for part in parent_relpath.split("/")):
+            raise MutationRejected("PATH_ESCAPE", "derived parent relative path is unsafe")
+        link_id = "child-link-" + content_digest({"request_id": request_value["request_id"], "parent_task_id": contract["task_id"], "child_task_id": child_contract["task_id"]})[:24]
+        binding = {"parent_task_id": contract["task_id"], "parent_root_relpath": parent_relpath,
+                   "parent_link_id": link_id, "parent_epoch": state["epoch"],
+                   "parent_revision": state["revision"], "depth": depth}
+        supplied = {key: child_contract[key] for key in binding if key in child_contract}
+        if supplied and supplied != binding:
+            raise MutationRejected("CHILD_BINDING_CONFLICT", "child binding contradicts canonical derivation")
+        child_contract.update(binding)
+        try:
+            child_contract = validate_document("task-contract", child_contract)
+        except Exception as exc:
+            raise MutationRejected("SCHEMA_INVALID", f"derived child contract is invalid: {exc}") from exc
+        child_name = "child-" + child_contract["task_id"].replace("/", "-").replace("\\", "-") + "-" + link_id[-6:]
+        child_root = self.root / "subtasks" / child_name
+        try:
+            assert_safe_path(self.root / "subtasks", root=self.root, allow_missing=True)
+            assert_safe_path(child_root, root=self.root, allow_missing=True)
+        except Exception as exc:
+            raise MutationRejected("PATH_ESCAPE", str(exc)) from exc
+
+        def commit() -> dict[str, Any]:
+            current = self._mutation_readback()
+            if current["state"]["epoch"] != state["epoch"] or current["state"]["revision"] != state["revision"]:
+                raise MutationRejected("CAS_CONFLICT", "parent changed before child commit")
+            if child_root.exists():
+                raise MutationRejected("CHILD_DESTINATION_CONFLICT", "child destination already exists")
+            child_fact = False
+            parent_fact = False
+            try:
+                child_root.parent.mkdir(parents=True, exist_ok=True)
+                bootstrap_task(child_root, child_contract, steps=request_value["child_step_briefs"])
+                child_payload = {"execution_state": "PENDING", "acceptance_state": "PENDING", "result_id": "child-create:" + request_value["request_id"], **binding}
+                child_event = _event(child_contract["task_id"], 0, "CREATED", child_payload, actor_value)
+                child_event = EventStore(child_root).append(child_event, result_id=child_payload["result_id"], expected_revision=0)
+                child_fact = True
+                child_receipt = build_receipt(task_id=child_contract["task_id"], epoch=0, kind="bootstrap", result={"ok": True, "event_type": "CREATED", "result_id": child_payload["result_id"], "payload": child_payload}, source_digest=content_digest(child_event), identity=actor_value)
+                ReceiptStore(child_root).write(child_receipt)
+                _refresh_index(child_root)
+                contract_digest = content_digest((child_root / "task-contract.yaml").read_bytes())
+                child_binding = {"task_id": child_contract["task_id"], "root_relpath": child_root.relative_to(self.authorized_root).as_posix(), "epoch": 0, "depth": depth, "contract_digest": contract_digest, "created_event_digest": content_digest(child_event), "created_event_source_digest": child_event["source_digest"]}
+                parent_payload = {"operation": "child-create", "request_id": request_value["request_id"], "parent_link_id": link_id,
+                    "parent": {"task_id": contract["task_id"], "root_relpath": parent_relpath, "epoch": state["epoch"], "revision_before": state["revision"], "revision_after": state["revision"] + 1},
+                    "child": child_binding, "child_contract_digest": contract_digest, "depth_confirmation": dict(confirmation) if confirmation is not None else None}
+                parent_event = _event(contract["task_id"], state["epoch"], "CHILD_CREATED", parent_payload, actor_value)
+                parent_event = self.events.append(parent_event, expected_revision=state["revision"])
+                parent_fact = True
+                binding_readback = readback_child_binding(self.root, child_root, parent_event)
+                receipt_result = {"ok": True, "operation": "child-create", "event_type": "CHILD_CREATED", "request_id": request_value["request_id"],
+                    "parent": {**parent_payload["parent"], "event_digest": content_digest(parent_event), "event_source_digest": parent_event["source_digest"]},
+                    "child": {**child_binding, "bootstrap_receipt_id": child_receipt["receipt_id"]}, "parent_link_id": link_id,
+                    "parent_cas": {"expected_epoch": state["epoch"], "expected_revision": state["revision"], "observed_epoch": state["epoch"], "observed_revision": state["revision"]},
+                    "depth_confirmation": dict(confirmation) if confirmation is not None else None,
+                    "readback": {"parent_snapshot_id": content_digest(parent_event), "child_snapshot_id": binding_readback["child_snapshot_id"], "binding_verified": True}}
+                receipt = build_receipt(task_id=contract["task_id"], epoch=state["epoch"], kind="child-create", result=receipt_result, source_digest=content_digest(parent_event), identity=actor_value)
+                receipt = self.receipts.write(receipt)
+                _refresh_index(self.root)
+                return {**self.readback(), "event": parent_event, "receipt": receipt, "child": readback_runtime(child_root), "binding": binding_readback}
+            except BaseException as exc:
+                child_event_path = child_root / "runtime" / "state" / "events.jsonl"
+                child_fact = child_fact or (child_event_path.is_file() and bool(child_event_path.read_bytes()))
+                if child_fact or parent_fact:
+                    try:
+                        self.mark_recovery(exc)
+                        MutationService(child_root, authorized_root=self.authorized_root).mark_recovery(exc)
+                    except BaseException:
+                        pass
+                elif child_root.exists():
+                    for path in sorted(child_root.rglob("*"), reverse=True):
+                        if path.is_file(): path.unlink()
+                        elif path.is_dir(): path.rmdir()
+                    child_root.rmdir()
+                raise
         return _transaction(self.root, commit)
 
     def validate(self) -> dict[str, Any]:
