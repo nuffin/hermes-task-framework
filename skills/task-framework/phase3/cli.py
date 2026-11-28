@@ -104,10 +104,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("status"); p.add_argument("status"); p.add_argument("--reason", default=""); p.add_argument("--expected-epoch", type=int); p.add_argument("--result-id")
     sub.add_parser("describe")
     sub.add_parser("completion-check")
-    p = sub.add_parser("reindex"); p.add_argument("--mode", default="Q", choices=("Q",)); p.add_argument("--plan"); p.add_argument("--approval")
+    p = sub.add_parser("reindex"); p.add_argument("--mode", default="Q", choices=("Q",))
     for name in ("repair-check", "repair-fill-plan"):
         sub.add_parser(name)
     p = sub.add_parser("repair-dry-run"); p.add_argument("--plan", required=True); p.add_argument("--plan-digest", required=True)
+    p = sub.add_parser("repair-apply"); p.add_argument("--plan", required=True); p.add_argument("--plan-digest", required=True); p.add_argument("--approval", required=True)
+    p = sub.add_parser("reindex-apply"); p.add_argument("--plan", required=True); p.add_argument("--plan-digest", required=True); p.add_argument("--approval", required=True)
     for name in ("dispatch", "accept", "continue", "abandon", "reopen"):
         p = sub.add_parser(name); p.add_argument("--expected-epoch", type=int); p.add_argument("--result-id");
         if name in {"reopen", "continue"}: p.add_argument("--continues-from", required=True)
@@ -132,7 +134,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         actor_commands = {"bootstrap", "child-create", "status", "dispatch", "accept", "continue",
                           "abandon", "reopen", "execution-record", "review-record",
-                          "reconcile", "revision-request", "final-review", "supersede"}
+                          "reconcile", "revision-request", "final-review", "supersede",
+                          "repair-apply", "reindex-apply"}
         actor_value = None
         if args.command in actor_commands:
             try:
@@ -159,22 +162,20 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "describe": result = invoke(service, "describe")
         elif args.command == "completion-check": result = invoke(service, "completion-check")
         elif args.command == "reindex":
-            try:
-                plan = json.loads(Path(args.plan).read_text(encoding="utf-8")) if args.plan else None
-                approval = json.loads(Path(args.approval).read_text(encoding="utf-8")) if args.approval else None
-            except (OSError, json.JSONDecodeError, TypeError) as exc:
-                result = error_result("SCHEMA_INVALID", str(exc))
-            else:
-                result = invoke(service, "reindex", mode=args.mode, plan=plan, approval=approval)
+            result = invoke(service, "reindex", mode=args.mode)
         elif args.command == "status": result = invoke(service, "status", new_status=args.status, actor=actor_value, expected_epoch=args.expected_epoch, result_id=args.result_id, reason=args.reason)
-        elif args.command in {"repair-check", "repair-fill-plan", "repair-dry-run"}:
+        elif args.command in {"repair-check", "repair-fill-plan", "repair-dry-run", "repair-apply", "reindex-apply"}:
             try:
                 plan = json.loads(Path(args.plan).read_text(encoding="utf-8")) if getattr(args, "plan", None) else None
+                approval = json.loads(Path(args.approval).read_text(encoding="utf-8")) if getattr(args, "approval", None) else None
             except (OSError, json.JSONDecodeError, TypeError) as exc:
                 result = error_result("SCHEMA_INVALID", str(exc))
             else:
-                mode = args.command.removeprefix("repair-")
-                result = invoke(service, f"repair-{mode}", plan=plan, plan_digest=getattr(args, "plan_digest", None))
+                if args.command == "reindex-apply":
+                    result = invoke(service, "reindex-apply", plan=plan, plan_digest=getattr(args, "plan_digest", None), approval=approval, actor=actor_value)
+                else:
+                    mode = args.command.removeprefix("repair-")
+                    result = invoke(service, f"repair-{mode}", plan=plan, plan_digest=getattr(args, "plan_digest", None), approval=approval, actor=actor_value)
         elif args.command in {"dispatch", "accept", "continue"}:
             result = invoke(service, args.command, actor=actor_value, expected_epoch=args.expected_epoch, result_id=args.result_id, continues_from=getattr(args, "continues_from", None), new_root=getattr(args, "new_root", None))
         elif args.command == "abandon":

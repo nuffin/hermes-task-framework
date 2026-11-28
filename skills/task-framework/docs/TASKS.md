@@ -8,10 +8,11 @@ The table above is a legacy human index only; it is not a task-state authority.
 Canonical task state is derived from `task-contract.yaml` and the append-only
 `runtime/state/events.jsonl`, with immutable step `BRIEF.yaml` source bytes.
 `TASK.md`, `metadata`, `INDEX`, receipts, and runtime state are projections and
-are refreshed only by the guarded Phase 3 pipeline. Legacy status/reset/index
+are projections and are refreshed only by the guarded Phase 3 pipeline. Legacy status/reset/index
 writers refuse with a structured `error-result/v1`; Q-mode check, fill-plan,
-dry-run, and reindex never write. Repair apply and reindex W-mode remain
-`NOT_IMPLEMENTED` until an approved journaled writer exists.
+dry-run, and reindex never write. `repair-apply` and `reindex-apply` are guarded
+W-mode operations that require an exact approved journaled plan; `reindex-apply`
+is limited to the canonical INDEX projection write-set.
 
 This file is the preserved real legacy-entrypoint baseline. It may be read for
 historical human context, but no Phase 3 command reads its rows as state and no

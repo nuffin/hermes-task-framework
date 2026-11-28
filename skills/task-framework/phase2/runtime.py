@@ -457,13 +457,19 @@ def _projection_source_digest(root: Path, contract: Mapping[str, Any], state: Ma
 
 
 def _write_projection_manifest(root: Path, contract: Mapping[str, Any], state: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    value = _projection_manifest_value(root, contract, state)
+    _atomic_write(root / _PROJECTION_MANIFEST, canonicalize(value) + "\n")
+    return value
+
+
+def _projection_manifest_value(root: Path, contract: Mapping[str, Any], state: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Build the reducer-owned manifest without writing it."""
     files = _projection_paths(root, contract)
     value = {"schema": "projection-manifest", "version": "v1", "owner": "runtime-reducer",
              "reversible": False, "task_id": contract["task_id"],
              "source_digest": _projection_source_digest(root, contract, state),
              "files": {name: content_digest((root / name).read_bytes()) for name in files if (root / name).is_file()}}
     value["manifest_digest"] = content_digest(value)
-    _atomic_write(root / _PROJECTION_MANIFEST, canonicalize(value) + "\n")
     return value
 
 
@@ -996,13 +1002,30 @@ def _validated_step_briefs(contract: Mapping[str, Any], step_entries: list[Any] 
 
 
 def _write_index(root: Path, contract: Mapping[str, Any]) -> None:
+    index = _index_value(root, contract)
+    _atomic_write(root / "INDEX", canonicalize(index) + "\n")
+
+
+def _index_value(root: Path, contract: Mapping[str, Any]) -> dict[str, Any]:
+    """Build the canonical task INDEX without trusting its old contents."""
     files = sorted(str(p.relative_to(root)) for p in iter_scoped_paths(root)
                    if p.is_file() and p.name != "INDEX"
                    and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json"}
-                   and not p.name.endswith(".lock") and "subtasks" not in p.relative_to(root).parts)
-    index = {"contract_digest": content_digest(contract), "entries": files,
-             "digests": {entry: content_digest((root / entry).read_bytes()) for entry in files}}
-    _atomic_write(root / "INDEX", canonicalize(index) + "\n")
+                   and not p.name.endswith(".lock") and "subtasks" not in p.relative_to(root).parts
+                   and not _is_repair_receipt(p, root))
+    return {"contract_digest": content_digest(contract), "entries": files,
+            "digests": {entry: content_digest((root / entry).read_bytes()) for entry in files}}
+
+
+def _is_repair_receipt(path: Path, root: Path) -> bool:
+    """Keep operation receipts as evidence, not task projection facts."""
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        return False
+    return (len(relative.parts) == 3 and relative.parts[:2] == ("runtime", "receipts")
+            and (relative.name.startswith("repair-") or relative.name.startswith("receipt-repair-")
+                 or relative.name.startswith("receipt-reindex-apply-")))
 
 
 def _validate_index_projection(root: Path, contract: Mapping[str, Any]) -> None:
@@ -1030,7 +1053,8 @@ def _validate_index_projection(root: Path, contract: Mapping[str, Any]) -> None:
     expected = sorted(str(p.relative_to(root)) for p in iter_scoped_paths(root)
                       if p.is_file()
                       and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json"}
-                      and not p.name.endswith(".lock") and "subtasks" not in p.relative_to(root).parts)
+                      and not p.name.endswith(".lock") and "subtasks" not in p.relative_to(root).parts
+                      and not _is_repair_receipt(p, root))
     if index.get("contract_digest") != content_digest(contract):
         raise RuntimeIntegrityError("INDEX contract digest mismatch")
     expected_digests = {entry: content_digest((root / entry).read_bytes()) for entry in expected}
@@ -1307,14 +1331,24 @@ def compare_and_swap(path: str | Path, expected: Any, replacement: Any) -> bool:
     return True
 
 
-def _readback_runtime_unlocked(root: str | Path, *, allow_stale_index: bool = False) -> dict[str, Any]:
+def _readback_runtime_unlocked(
+    root: str | Path,
+    *,
+    check_index: bool = True,
+    check_projection_manifest: bool = True,
+    allow_stale_index: bool = False,
+) -> dict[str, Any]:
     """Read and verify the runtime tree without changing any file.
 
-    ``allow_stale_index`` is deliberately narrow: it skips only the derived
-    INDEX manifest check.  Canonical contract/event/state/receipt/evidence
-    validation and all projection-manifest checks remain fail-closed.
+    Repair planning may inspect canonical facts while a derived projection is
+    stale.  The opt-outs are deliberately narrow: canonical contract, source
+    manifest, event replay, receipts, evidence, task projection, and metadata
+    remain checked.  ``allow_stale_index`` is the legacy guarded-abandon
+    capability and skips only INDEX validation.
     """
     root_path = _path(root)
+    if allow_stale_index:
+        check_index = False
     contract = _read_contract(root_path)
     manifest = _read_source_manifest(root_path, contract)
     store = EventStore(root_path)
@@ -1340,11 +1374,12 @@ def _readback_runtime_unlocked(root: str | Path, *, allow_stale_index: bool = Fa
                    if p.is_file()
                    and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json"}
                    and not p.name.endswith(".lock")
-                   and "subtasks" not in p.relative_to(root_path).parts)
+                   and "subtasks" not in p.relative_to(root_path).parts
+                   and not _is_repair_receipt(p, root_path))
     task_path = root_path / "TASK.md"
     metadata_path = root_path / "metadata"
     index_path = root_path / "INDEX"
-    if not task_path.is_file() or not metadata_path.is_file() or not index_path.is_file():
+    if not task_path.is_file() or not metadata_path.is_file() or (check_index and not index_path.is_file()):
         raise RuntimeIntegrityError("required projection is missing")
     try:
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
@@ -1352,7 +1387,10 @@ def _readback_runtime_unlocked(root: str | Path, *, allow_stale_index: bool = Fa
         raise MetadataIntegrityError(f"metadata parse failed; recovery required: {exc}") from exc
     if not isinstance(metadata, dict) or metadata.get("task_id") != contract["task_id"] or metadata.get("contract_digest") != content_digest(contract):
         raise MetadataIntegrityError("metadata projection is stale or not bound to contract")
-    projection_manifest = _read_projection_manifest(root_path, contract, state)
+    projection_manifest = (
+        _read_projection_manifest(root_path, contract, state)
+        if check_projection_manifest else None
+    )
     index_error: str | None = None
     try:
         index = json.loads(index_path.read_text(encoding="utf-8"))
@@ -1377,7 +1415,7 @@ def _readback_runtime_unlocked(root: str | Path, *, allow_stale_index: bool = Fa
         if stale_index_entries or missing_from_index or indexed_digests != expected_digests:
             raise RuntimeIntegrityError("INDEX entries are stale")
     except (OSError, json.JSONDecodeError, RuntimeIntegrityError) as exc:
-        if not allow_stale_index:
+        if check_index:
             raise
         index_error = str(exc)
         index = {}

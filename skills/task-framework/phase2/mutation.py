@@ -115,7 +115,10 @@ def _replay_identity(event: Mapping[str, Any]) -> dict[str, Any]:
 def _refresh_index(root: Path) -> None:
     entries = sorted(str(p.relative_to(root)) for p in iter_scoped_paths(root)
                      if p.is_file() and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json"}
-                     and ".runtime.lock" not in str(p) and "subtasks" not in p.relative_to(root).parts)
+                     and ".runtime.lock" not in str(p) and "subtasks" not in p.relative_to(root).parts
+                     and not (p.relative_to(root).parts[:2] == ("runtime", "receipts")
+                               and (p.name.startswith("repair-") or p.name.startswith("receipt-repair-")
+                                    or p.name.startswith("receipt-reindex-apply-"))))
     contract = validate_document("task-contract", (root / "task-contract.yaml").read_text(encoding="utf-8"))
     value = {"contract_digest": content_digest(contract), "entries": entries,
              "digests": {entry: content_digest((root / entry).read_bytes()) for entry in entries}}

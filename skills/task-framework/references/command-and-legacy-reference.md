@@ -8,8 +8,10 @@ Load this reference for command selection, exact parser spelling, Q/W classifica
 |---|---|---|
 | `commands`, `contract`, `completion-check`, `describe` | Q/IMPLEMENTED | no event or receipt; coherent readback |
 | `repair-dry-run` | Q/IMPLEMENTED | no event or receipt; refusal/readback boundary |
-| `repair-check`, `repair-fill-plan` | guarded read-only Q/IMPLEMENTED; CLI available | literal exposed commands; no ordinary state, projection, event, receipt, cache, or temporary-file writes; no apply behavior |
+| `repair-check`, `repair-fill-plan` | guarded read-only Q/IMPLEMENTED; CLI available | literal exposed commands; no ordinary state, projection, event, receipt, cache, or temporary-file writes; fill-plan separates inspect-only findings from authorized writes |
 | `reindex --mode Q` | Q/IMPLEMENTED | read-only; no migration, index write, cleanup, or cache update |
+| `repair-apply` | guarded W/IMPLEMENTED; CLI available | exact plan/CAS/identity; canonical projection regeneration, repair receipt/evidence, and post-readback recovery cleanup |
+| `reindex-apply` | guarded W/IMPLEMENTED; CLI available | exact plan/CAS/identity; INDEX-only canonical projection regeneration, repair receipt/evidence, and post-readback journal handling |
 | `bootstrap` | W/IMPLEMENTED | `CREATED` / bootstrap receipt |
 | canonical `status` | W/IMPLEMENTED | `DISPATCHED` / execution receipt |
 | `accept` | W/IMPLEMENTED | `ACCEPTED` / completion receipt |
@@ -24,15 +26,15 @@ Load this reference for command selection, exact parser spelling, Q/W classifica
 | `supersede` | W/IMPLEMENTED | `SUPERSEDED` / supersede receipt |
 | `reconcile` | protected delegation | no `RECONCILE` event/receipt; success records actual execution/review result, failure is quarantined |
 
-All Q commands above are read-only. For `repair-check` and `repair-fill-plan`, a canonical read/parse/readback failure may write only the controlled `.mutation-journal.json` and `needs_recovery.json` markers; the command returns non-success and later mutation remains blocked until authorized recovery. The registry/CLI exposure does not grant apply behavior or permission to write ordinary state, projections, events, receipts, cache, or temporary files.
+All Q commands above are read-only. For `repair-check` and `repair-fill-plan`, a canonical read/parse/readback failure may write only the controlled `.mutation-journal.json` and `needs_recovery.json` markers; the command returns non-success and later mutation remains blocked until authorized recovery. A fill-plan can authorize only named canonical projections; it never invents files or trusts old projections as facts.
 
 All W operations still require identity, typed target policy where applicable, result binding, CAS, receipt/evidence, and readback. The operation is not successful merely because a parser accepted its name.
 
 ## Refusal and registry-only surfaces
 
-`repair-apply`, `reindex-apply`, `set-extension`, `reset`, and `run` are registry-only W/`NOT_IMPLEMENTED` refusal surfaces. A refusal is structured and non-success; it must not append a fake completion event or update a projection. W/apply claims do not grant migration, index writing, cleanup, or cache updates.
+`set-extension`, `reset`, and `run` remain registry-only W/`NOT_IMPLEMENTED` refusal surfaces. `repair-apply` and `reindex-apply` are guarded W operations, not direct projection shortcuts: they require an approved exact plan, plan digest/CAS, authorized root/scope, complete actor identity, typed write-set, receipt/evidence, and byte/digest/replay readback.
 
-The literal parser names are `repair-check`, `repair-fill-plan`, and `repair-dry-run`. Do not substitute the unverified human-facing spellings `repair --check`, `repair --fill-plan`, `repair --dry-run`, or `repair --apply`.
+The literal parser names are `repair-check`, `repair-fill-plan`, `repair-dry-run`, `repair-apply`, and `reindex-apply`. Do not substitute the unverified human-facing spellings `repair --check`, `repair --fill-plan`, `repair --dry-run`, or `repair --apply`.
 
 ## Legacy distinction
 
