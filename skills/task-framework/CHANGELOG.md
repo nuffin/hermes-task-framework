@@ -1,5 +1,16 @@
 # Changelog — task-framework
 
+## 2026-11-29
+
+### feat: guarded canonical repair and reindex apply
+- Added journaled `repair-apply` and `reindex-apply` W operations behind the
+  Phase 3 registry and CLI.
+- Plans bind the authorized root/scope, canonical facts, file CAS, typed write
+  sets, actor identity, receipt/evidence, and strict byte/digest/replay
+  readback. Recovery markers and mutation journals are cleared only after a
+  successful validated readback; incomplete recovery remains blocked.
+- `reindex-apply` is limited to the canonical `INDEX` projection target.
+
 ## 2026-08-06 (v1.1.0)
 
 ### feat: manage_task.py — task lifecycle commands

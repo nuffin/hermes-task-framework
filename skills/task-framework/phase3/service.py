@@ -16,8 +16,8 @@ from typing import Any
 
 from phase2.contracts import exit_code_for
 from phase2.mutation import MutationRejected, MutationService, _refresh_index
-from phase2.repair import reindex as phase2_reindex
-from phase2.repair import repair_apply, repair_check, repair_dry_run, repair_fill_plan
+from phase2.repair import _reindex_apply_guarded, _repair_apply_guarded
+from phase2.repair import repair_check, repair_dry_run, repair_fill_plan, reindex_query
 from phase2.runtime import MetadataIntegrityError, _validated_step_briefs, readback_runtime
 from phase2.repository import RepositoryPolicyError, prepare_repository
 from scope import iter_scoped_paths
@@ -973,34 +973,34 @@ class GuardedMutationService:
             report = repair_check(self.root)
             return finish(report, "repair --check", "Q")
         if mode == "fill-plan":
-            return finish(repair_fill_plan(self.root), "repair --fill-plan", "Q")
+            return finish(repair_fill_plan(self.root, authorized_root=self.authorized_root), "repair --fill-plan", "Q")
         if mode == "dry-run":
             if plan is None or plan_digest is None:
                 raise Phase3Error("SCHEMA_INVALID", "dry-run requires plan and plan_digest")
             return finish(repair_dry_run(self.root, plan, plan_digest), "repair --dry-run", "Q")
         if mode == "apply":
-            self._identity(actor or {})
-            self._mutation_read()
+            actor_value = self._identity(actor or {})
             _validate_target(self.root, target)
-            result = repair_apply(self.root, plan=plan, plan_digest=plan_digest, approval=approval)
-            if result.get("mutation_applied"):
-                raise Phase3Error("BLOCKED", "repair mutation is missing a canonical receipt and readback")
+            result = _repair_apply_guarded(
+                self.root, plan=plan, plan_digest=plan_digest, approval=approval,
+                actor=actor_value, authorized_root=self.authorized_root,
+            )
             return finish(result, "repair --apply", "W")
         raise Phase3Error("SCHEMA_INVALID", f"unknown repair mode: {mode}")
 
-    def reindex(self, *, mode: str = "Q", plan: Mapping[str, Any] | None = None, approval: Mapping[str, Any] | None = None, actor: Mapping[str, Any] | None = None, target: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    def reindex(self, *, mode: str = "Q", plan: Mapping[str, Any] | None = None, plan_digest: str | None = None, approval: Mapping[str, Any] | None = None, actor: Mapping[str, Any] | None = None, target: Mapping[str, Any] | None = None) -> dict[str, Any]:
         if mode.upper() != "Q":
-            self._identity(actor or {})
-            self._mutation_read()
+            actor_value = self._identity(actor or {})
             _validate_target(self.root, target)
-            plan_value = dict(plan or {})
-            if approval is not None:
-                plan_value["approval"] = approval
-            result = phase2_reindex(self.root, mode=mode.upper(), apply=True, plan=plan_value)
+            result = _reindex_apply_guarded(
+                self.root, mode=mode.upper(), apply=True, plan=plan,
+                plan_digest=plan_digest, approval=approval,
+                actor=actor_value, authorized_root=self.authorized_root,
+            )
             if result.get("ok") is False:
                 return error_result(str(result.get("code", "BLOCKED")), str(result.get("message", "reindex failed")), details={"command": "reindex", "mode": mode.upper()})
             return {**result, "command": "reindex", "exit_code": int(result.get("exit_code", 0))}
-        result = phase2_reindex(self.root, mode="Q")
+        result = reindex_query(self.root)
         result.update({"command": "reindex", "exit_code": 0 if result.get("ok") else 1})
         return result
 
@@ -1018,6 +1018,8 @@ def invoke(service: GuardedMutationService, command: str, **kwargs: Any) -> dict
         method: Callable[..., Any] = getattr(service, method_name)
         if command.startswith("repair-"):
             kwargs["mode"] = command.removeprefix("repair-")
+        if command == "reindex-apply":
+            kwargs["mode"] = "W"
         result = method(**kwargs)
         return result
     except Phase3Error as exc:

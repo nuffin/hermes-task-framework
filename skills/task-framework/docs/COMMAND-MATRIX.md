@@ -6,15 +6,15 @@ The task contract and replayed `runtime/state/events.jsonl` own state. `TASK.md`
 |---|---|---|---|---|---|---|---|
 | `completion-check` | Q | none | none | none | 0 eligible / 13 blocked | forward | coherent `snapshot_id` |
 | `describe` | Q | none | none | none | 0 / nonzero on refusal | forward | coherent snapshot |
-| `repair --check` | Q | none | none | none | 0 valid / 13 blocked | forward | report + `snapshot_id` |
-| `repair --fill-plan` | Q | none | none | none | 0 / nonzero on refusal | forward | plan bound to report snapshot |
-| `repair --dry-run` | Q | none | none | none | 0 / nonzero on refusal | forward | current snapshot/readback |
+| `repair-check` | Q | none | none | none | 0 valid / 13 blocked | forward | report + `snapshot_id` |
+| `repair-fill-plan` | Q | none | none | none | 0 / nonzero on refusal | forward | plan bound to report snapshot |
+| `repair-dry-run` | Q | none | none | none | 0 / nonzero on refusal | forward | current snapshot/readback |
 | `reindex Q` | Q | none | none | none | 0 valid / nonzero on refusal | forward | report + `snapshot_id` |
-| `repair --apply` | W | none (`NOT_IMPLEMENTED`) | none | none | 69 | forward | refusal only |
-| `reindex W` | W | none (`NOT_IMPLEMENTED`) | none | none | 69 | forward | refusal only |
+| `repair-apply` | W | guarded INDEX/projection-manifest, repair receipt, recovery journal/marker cleanup | none; repair receipt/evidence | `repair` | 0 / structured refusal | forward | canonical facts, bytes, digests, receipt, replay readback |
+| `reindex-apply` | W | guarded INDEX only, repair receipt, recovery journal | none; repair receipt/evidence | `repair` | 0 / structured refusal | forward | canonical facts, INDEX bytes/digests, receipt, replay readback |
 | `dispatch` | W | event, receipt, state/projections, INDEX | `DISPATCHED` | `dispatch` | 0 / contract error | forward | event + receipt readback |
 | `execution-record` | W | event, receipt, state/projections, INDEX | `EXECUTION_RECORDED` | `execution` | 0 / contract error | forward | event + receipt readback |
 | `review-record` | W | event, receipt, state/projections, INDEX | `REVIEW_RECORDED` | `review` | 0 / contract error | forward | event + receipt readback |
 | `reconcile` | W | guarded event/receipt only | dynamic guarded result | `execution` or delegated review | 0 / contract error | forward | event + receipt readback |
 
-Q-mode commands use one immutable shared read lease and return `snapshot_id`; they do not create a writer lock, journal, cache, marker, or temporary file. W-mode mutations require identity, typed target policy where applicable, idempotent result binding, CAS, receipt, and post-write readback.
+Q-mode commands use one immutable shared read lease and return `snapshot_id`; they do not create a writer lock, journal, cache, marker, or temporary file. W-mode mutations require identity, typed target policy where applicable, idempotent result binding, CAS, receipt/evidence, and post-write readback. Repair plans are exact canonical records with an embedded plan digest; application recomputes projections from contract/event facts and never accepts caller-supplied projection bytes. Recovery markers/journals are cleared only after strict readback; incomplete recovery returns `RECOVERY_REQUIRED` or `BLOCKED`.
