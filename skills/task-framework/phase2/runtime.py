@@ -242,6 +242,28 @@ def assert_safe_path(
     return raw
 
 
+def _guarded_path(
+    value: str | Path,
+    *,
+    root: str | Path | None = None,
+    allow_missing: bool = True,
+    require_regular: bool = False,
+) -> Path:
+    """Reject a symlink before any consumer performs filesystem metadata I/O.
+
+    The explicit leaf check documents the ordering required by canonical
+    readers. ``assert_safe_path`` then applies the same lstat-style check to
+    every parent component and enforces containment without resolving an
+    untrusted alias first.
+    """
+    path = _path(value)
+    if path.is_symlink():
+        raise PathSecurityError(f"symlink path refused: {value}")
+    return assert_safe_path(
+        path, root=root, allow_missing=allow_missing, require_regular=require_regular
+    )
+
+
 def _assert_task_tree(root: Path) -> None:
     """Reject unsafe symlinks while allowing contained input aliases.
 
@@ -489,11 +511,14 @@ def _read_source_manifest(root: Path, contract: Mapping[str, Any]) -> dict[str, 
 
 def _projection_paths(root: Path, contract: Mapping[str, Any]) -> tuple[str, ...]:
     paths = ["TASK.md", "metadata", "runtime/state.yaml", "runtime/INDEX.md"]
-    if (root / ".hermes-task.json").is_file():
+    legacy = _guarded_path(root / ".hermes-task.json", root=root, allow_missing=True, require_regular=True)
+    if legacy.is_file():
         paths.append(".hermes-task.json")
     for step_id in contract.get("steps", []):
         for name in ("TODO.md", "LOG.md", "MEMORY.md"):
             paths.append(f"runtime/steps/{step_id}/{name}")
+    for name in paths:
+        _guarded_path(root / name, root=root, allow_missing=True, require_regular=True)
     return tuple(paths)
 
 
@@ -501,6 +526,7 @@ def _projection_source_digest(root: Path, contract: Mapping[str, Any], state: Ma
     """Digest canonical contract/reducer state, never projection bytes."""
     if state is None:
         state_path = root / "runtime" / "state.yaml"
+        _guarded_path(state_path, root=root, allow_missing=False, require_regular=True)
         state = _state_document(validate_document("runtime-state", state_path.read_text(encoding="utf-8")))
     return content_digest({"contract": dict(contract), "state": dict(state)})
 
@@ -514,10 +540,15 @@ def _write_projection_manifest(root: Path, contract: Mapping[str, Any], state: M
 def _projection_manifest_value(root: Path, contract: Mapping[str, Any], state: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Build the reducer-owned manifest without writing it."""
     files = _projection_paths(root, contract)
+    def digest_projection(name: str) -> str:
+        path = _guarded_path(root / name, root=root, allow_missing=False, require_regular=True)
+        return content_digest(path.read_bytes())
+
     value = {"schema": "projection-manifest", "version": "v1", "owner": "runtime-reducer",
              "reversible": False, "task_id": contract["task_id"],
              "source_digest": _projection_source_digest(root, contract, state),
-             "files": {name: content_digest((root / name).read_bytes()) for name in files if (root / name).is_file()}}
+             "files": {name: digest_projection(name) for name in files
+                       if _guarded_path(root / name, root=root, allow_missing=True, require_regular=True).is_file()}}
     value["manifest_digest"] = content_digest(value)
     return value
 
@@ -539,7 +570,11 @@ def _read_projection_manifest(root: Path, contract: Mapping[str, Any], state: Ma
         raise RuntimeIntegrityError("projection manifest digest mismatch")
     expected_paths = _projection_paths(root, contract)
     files = value.get("files")
-    expected_files = {name: content_digest((root / name).read_bytes()) for name in expected_paths if (root / name).is_file()}
+    expected_files = {
+        name: content_digest(_guarded_path(root / name, root=root, allow_missing=False, require_regular=True).read_bytes())
+        for name in expected_paths
+        if _guarded_path(root / name, root=root, allow_missing=True, require_regular=True).is_file()
+    }
     if value.get("task_id") != contract.get("task_id") or files != expected_files:
         raise RuntimeIntegrityError("projection manifest drift detected")
     return value
@@ -1019,7 +1054,12 @@ def _index_value(root: Path, contract: Mapping[str, Any]) -> dict[str, Any]:
                    and not p.name.endswith(".lock") and "subtasks" not in p.relative_to(root).parts
                    and not _is_repair_receipt(p, root))
     return {"contract_digest": content_digest(contract), "entries": files,
-            "digests": {entry: content_digest((root / entry).read_bytes()) for entry in files}}
+            "digests": {
+                entry: content_digest(_guarded_path(
+                    root / entry, root=root, allow_missing=False, require_regular=True,
+                ).read_bytes())
+                for entry in files
+            }}
 
 
 def _is_repair_receipt(path: Path, root: Path) -> bool:
@@ -1041,8 +1081,10 @@ def _validate_index_projection(root: Path, contract: Mapping[str, Any]) -> None:
     indistinguishable from a valid projection.
     """
     path = root / "INDEX"
-    if path.is_symlink() or not path.is_file():
-        raise RuntimeIntegrityError("missing INDEX projection")
+    try:
+        _guarded_path(path, root=root, allow_missing=False, require_regular=True)
+    except PathSecurityError as exc:
+        raise RuntimeIntegrityError(str(exc)) from exc
     try:
         index = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -1055,7 +1097,10 @@ def _validate_index_projection(root: Path, contract: Mapping[str, Any]) -> None:
     if index.get("contract_digest") != content_digest(contract):
         raise RuntimeIntegrityError("INDEX contract digest mismatch")
     digests = index.get("digests")
-    expected_digests = {entry: content_digest((root / entry).read_bytes()) for entry in expected}
+    expected_digests = {
+        entry: content_digest(_guarded_path(root / entry, root=root, allow_missing=False, require_regular=True).read_bytes())
+        for entry in expected
+    }
     indexed_entries = [entry for entry in index.get("entries", [])
                        if is_canonical_task_path(root / entry, root)]
     indexed_digests = {entry: digest for entry, digest in (digests or {}).items()
@@ -1092,8 +1137,10 @@ def _validate_state_projections(root: Path, state: Mapping[str, Any], *, check_i
         _validate_index_projection(root, contract)
     for step_id in contract.get("steps", []):
         brief = root / "runtime" / "steps" / step_id / "BRIEF.yaml"
-        if not brief.is_file():
-            raise RuntimeIntegrityError(f"missing step brief: {brief}")
+        try:
+            _guarded_path(brief, root=root, allow_missing=False, require_regular=True)
+        except PathSecurityError as exc:
+            raise RuntimeIntegrityError(str(exc)) from exc
         validate_document("step-brief", brief.read_text(encoding="utf-8"))
 
 
@@ -1306,8 +1353,10 @@ def _readback_runtime_unlocked(
     store = EventStore(root_path)
     events = store.read_events()
     state_path = root_path / "runtime" / "state.yaml"
-    if not state_path.is_file():
-        raise RuntimeIntegrityError(f"missing state projection: {state_path}")
+    try:
+        _guarded_path(state_path, root=root_path, allow_missing=False, require_regular=True)
+    except PathSecurityError as exc:
+        raise RuntimeIntegrityError(str(exc)) from exc
     state = _state_document(validate_document("runtime-state", state_path.read_text(encoding="utf-8")))
     expected = _initial_state(contract["task_id"], contract["epoch"])
     derived = _state_document(expected) if not events else reduce_events(events, initial=expected)
@@ -1331,10 +1380,12 @@ def _readback_runtime_unlocked(
     task_path = root_path / "TASK.md"
     metadata_path = root_path / "metadata"
     index_path = root_path / "INDEX"
-    if (task_path.is_symlink() or metadata_path.is_symlink() or index_path.is_symlink()
-            or not task_path.is_file() or not metadata_path.is_file()
-            or (check_index and not index_path.is_file())):
-        raise RuntimeIntegrityError("required projection is missing")
+    try:
+        _guarded_path(task_path, root=root_path, allow_missing=False, require_regular=True)
+        _guarded_path(metadata_path, root=root_path, allow_missing=False, require_regular=True)
+        _guarded_path(index_path, root=root_path, allow_missing=not check_index, require_regular=True)
+    except PathSecurityError as exc:
+        raise RuntimeIntegrityError(str(exc)) from exc
     try:
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -1345,8 +1396,6 @@ def _readback_runtime_unlocked(
         _read_projection_manifest(root_path, contract, state)
         if check_projection_manifest else None
     )
-    if index_path.is_symlink():
-        raise RuntimeIntegrityError("INDEX projection symlink refused")
     if index_path.is_file():
         try:
             index = json.loads(index_path.read_text(encoding="utf-8"))
@@ -1363,7 +1412,12 @@ def _readback_runtime_unlocked(
     file_set = set(files)
     missing_from_index = file_set - indexed
     stale_index_entries = indexed - file_set
-    expected_digests = {entry: content_digest((root_path / entry).read_bytes()) for entry in files}
+    expected_digests = {
+        entry: content_digest(_guarded_path(
+            root_path / entry, root=root_path, allow_missing=False, require_regular=True,
+        ).read_bytes())
+        for entry in files
+    }
     indexed_digests = {entry: digest for entry, digest in ((index.get("digests") or {}) if isinstance(index.get("digests"), dict) else {}).items()
                        if is_canonical_task_path(root_path / entry, root_path)}
     if check_index and (stale_index_entries or missing_from_index or indexed_digests != expected_digests):
@@ -1423,10 +1477,16 @@ def _readback_runtime_unlocked(
             if checked["task_id"] != contract["task_id"] or checked["digest"] != observed_digest or checked["readback_digest"] != observed_digest:
                 raise RuntimeIntegrityError(f"evidence readback digest mismatch: {checked.get('evidence_id')}")
     brief_digests = {
-        step_id: content_digest((root_path / "runtime" / "steps" / step_id / "BRIEF.yaml").read_bytes())
+        step_id: content_digest(_guarded_path(
+            root_path / "runtime" / "steps" / step_id / "BRIEF.yaml",
+            root=root_path, allow_missing=False, require_regular=True,
+        ).read_bytes())
         for step_id in steps
     }
-    contract_source_digest = content_digest((root_path / "task-contract.yaml").read_bytes())
+    contract_source_digest = content_digest(_guarded_path(
+        root_path / "task-contract.yaml", root=root_path,
+        allow_missing=False, require_regular=True,
+    ).read_bytes())
     result = {"root": str(root_path), "contract": copy.deepcopy(contract), "state": copy.deepcopy(state),
               "events": copy.deepcopy(events), "steps": copy.deepcopy(steps), "files": files,
               "canonical": {"task-contract.yaml": copy.deepcopy(contract), "runtime/state/events.jsonl": copy.deepcopy(events),
@@ -1448,7 +1508,11 @@ def _readback_runtime_unlocked(
         "recovery_history": recovery_history,
     })
     result["runtime"] = {"state": copy.deepcopy(state), "events": copy.deepcopy(events)}
-    result["needs_recovery"] = (root_path / "needs_recovery.json").is_file()
+    recovery_path = _guarded_path(
+        root_path / _RECOVERY, root=root_path, allow_missing=True,
+        require_regular=True,
+    )
+    result["needs_recovery"] = recovery_path.is_file()
     return result
 
 

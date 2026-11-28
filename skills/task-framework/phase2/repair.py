@@ -28,6 +28,7 @@ from .runtime import (
     _projection_manifest_value,
     _recovery_history_readback,
     _readback_runtime_unlocked,
+    _guarded_path,
     assert_safe_path,
     file_lock,
     file_read_lock,
@@ -68,7 +69,11 @@ class RepairReport:
 
 
 def _files(root: Path) -> tuple[str, ...]:
-    if root.is_symlink() or not root.exists():
+    try:
+        _guarded_path(root, allow_missing=True)
+    except PathSecurityError:
+        return ()
+    if not root.exists():
         return ()
     try:
         assert_safe_path(root, allow_missing=False)
@@ -102,7 +107,12 @@ def _validate_root(path: Path) -> None:
 
 def _root_digest(root: Path, files: tuple[str, ...] | None = None) -> str:
     names = files if files is not None else _files(root)
-    return content_digest({name: content_digest((root / name).read_bytes()) for name in names})
+    return content_digest({
+        name: content_digest(_guarded_path(
+            root / name, root=root, allow_missing=False, require_regular=True,
+        ).read_bytes())
+        for name in names
+    })
 
 
 def _digest_path(root: Path, relative: str) -> str | None:
@@ -150,9 +160,9 @@ def _projection_bytes(value: Mapping[str, Any]) -> str:
 
 
 def _read_json_object(path: Path) -> dict[str, Any] | None:
+    _guarded_path(path, allow_missing=True, require_regular=True)
     if not path.exists():
         return None
-    assert_safe_path(path, allow_missing=False, require_regular=True)
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -171,6 +181,7 @@ def _finding(code: str, path: str, message: str, *, inspect_only: bool = False) 
 
 def _recovery_value(root: Path, name: str) -> tuple[dict[str, Any] | None, str | None]:
     path = root / name
+    _guarded_path(path, root=root, allow_missing=True, require_regular=True)
     if not path.exists():
         return None, None
     value = _read_json_object(path)
@@ -424,19 +435,17 @@ def _remove_recovery_file(root: Path, relative: str, expected: str | None) -> No
     if current != expected:
         raise RuntimeIntegrityError(f"recovery CAS changed: {relative}")
     target = root / relative
+    _guarded_path(target, root=root, allow_missing=True, require_regular=True)
     if target.exists():
-        assert_safe_path(target, root=root, allow_missing=False, require_regular=True)
         target.unlink()
 
 
 def _preserve_recovery_record(root: Path, relative: str, *, stage: str) -> None:
     """Append the exact prior recovery record before replacing or deleting it."""
     source = root / relative
-    if source.is_symlink():
-        raise RuntimeIntegrityError(f"symlink recovery record refused: {source}")
+    _guarded_path(source, root=root, allow_missing=True, require_regular=True)
     if not source.exists():
         return
-    assert_safe_path(source, root=root, allow_missing=False, require_regular=True)
     raw = source.read_bytes()
     entry: dict[str, Any] = {
         "schema": "mutation-recovery-history", "version": "v1",
@@ -452,7 +461,7 @@ def _preserve_recovery_record(root: Path, relative: str, *, stage: str) -> None:
         entry["record"] = copy.deepcopy(parsed)
         entry["record_digest"] = content_digest(parsed)
     history = root / _RECOVERY_HISTORY
-    assert_safe_path(history, root=root, allow_missing=True, require_regular=True)
+    _guarded_path(history, root=root, allow_missing=True, require_regular=True)
     history_readback = _recovery_history_readback(root)
     sequence = len(history_readback["entries"]) + 1
     entry["sequence"] = sequence

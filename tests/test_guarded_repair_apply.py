@@ -14,10 +14,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "task-framework"))
 
 from phase2.mutation import MutationService, _refresh_index, _restore_bytes, _snapshot_bytes
-from phase2.repair import repair_apply, repair_check, repair_fill_plan, reindex
+from phase2.repair import _read_json_object, repair_apply, repair_check, repair_fill_plan, reindex
 from phase3.service import GuardedMutationService, invoke
 from phase3.registry import command_contract
-from phase2.runtime import RuntimeIntegrityError, readback_runtime
+from phase2.runtime import PathSecurityError, RuntimeIntegrityError, _projection_manifest_value, readback_runtime
 from phase2.validator import content_digest
 from schema.artifact import inspect_artifact_tree
 
@@ -352,3 +352,97 @@ def test_failed_apply_preserves_seeded_recovery_facts(tmp_path, monkeypatch):
     assert any(entry.get("record", {}).get("seed") == "marker-fact" for entry in history if entry["path"] == "needs_recovery.json")
     assert any(entry.get("record", {}).get("seed") == "journal-fact" for entry in history if entry["path"] == ".mutation-journal.json")
     assert (root / "needs_recovery.json").is_file() and (root / ".mutation-journal.json").is_file()
+
+
+def _ordinary_bytes(root: Path) -> dict[str, bytes]:
+    """Snapshot only ordinary in-tree files, excluding symlink aliases."""
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in root.rglob("*")
+        if not path.is_symlink() and path.is_file()
+    }
+
+
+def _refuse_sentinel_reads(monkeypatch, sentinel: Path) -> None:
+    original_bytes = Path.read_bytes
+    original_text = Path.read_text
+
+    def guarded_bytes(path, *args, **kwargs):
+        if path.is_symlink() and path.resolve(strict=False) == sentinel:
+            raise AssertionError(f"sentinel bytes were read through {path}")
+        return original_bytes(path, *args, **kwargs)
+
+    def guarded_text(path, *args, **kwargs):
+        if path.is_symlink() and path.resolve(strict=False) == sentinel:
+            raise AssertionError(f"sentinel text was read through {path}")
+        return original_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_bytes", guarded_bytes)
+    monkeypatch.setattr(Path, "read_text", guarded_text)
+
+
+@pytest.mark.parametrize("relative", [
+    "TASK.md",
+    "metadata",
+    "runtime/state.yaml",
+    "runtime/steps/step-1/BRIEF.yaml",
+    "runtime/state/projection-manifest.json",
+    "INDEX",
+    "needs_recovery.json",
+])
+def test_runtime_canonical_and_projection_symlinks_fail_closed_without_reads_or_writes(tmp_path, monkeypatch, relative):
+    root = tmp_path / "task"
+    make_service(root)
+    sentinel = tmp_path / "outside-sentinel.txt"
+    sentinel.write_bytes(b"OUTSIDE-SENTINEL-BYTES\n")
+    target = root / relative
+    target.unlink(missing_ok=True)
+    target.symlink_to(sentinel)
+    before = _ordinary_bytes(root)
+    _refuse_sentinel_reads(monkeypatch, sentinel)
+
+    with pytest.raises((PathSecurityError, RuntimeIntegrityError)):
+        readback_runtime(root)
+
+    assert sentinel.read_bytes() == b"OUTSIDE-SENTINEL-BYTES\n"
+    assert _ordinary_bytes(root) == before
+
+
+def test_projection_manifest_legacy_alias_is_rejected_before_manifest_digest_read(tmp_path, monkeypatch):
+    root = tmp_path / "task"
+    service = make_service(root)
+    snapshot_value = service.describe()["snapshot"]
+    sentinel = tmp_path / "outside-sentinel.json"
+    sentinel.write_bytes(b"{\"outside\":true}\n")
+    alias = root / ".hermes-task.json"
+    alias.symlink_to(sentinel)
+    before = _ordinary_bytes(root)
+    _refuse_sentinel_reads(monkeypatch, sentinel)
+
+    with pytest.raises((PathSecurityError, RuntimeIntegrityError)):
+        _projection_manifest_value(root, snapshot_value["contract"], snapshot_value["state"])
+
+    assert sentinel.read_bytes() == b"{\"outside\":true}\n"
+    assert _ordinary_bytes(root) == before
+
+
+@pytest.mark.parametrize("relative", ["INDEX", "runtime/state/projection-manifest.json", "needs_recovery.json"])
+def test_repair_inspector_rejects_symlink_aliases_without_sentinel_reads_or_writes(tmp_path, monkeypatch, relative):
+    root = tmp_path / "task"
+    make_service(root)
+    sentinel = tmp_path / "outside-inspector-sentinel.json"
+    sentinel.write_bytes(b"{\"secret\":\"do-not-read\"}\n")
+    target = root / relative
+    target.unlink(missing_ok=True)
+    target.symlink_to(sentinel)
+    before = _ordinary_bytes(root)
+    _refuse_sentinel_reads(monkeypatch, sentinel)
+
+    report = repair_check(root)
+    assert report["valid"] is False
+    assert report["mutation_applied"] is False
+    assert all("do-not-read" not in finding for finding in report["findings"])
+    with pytest.raises(PathSecurityError):
+        _read_json_object(target)
+    assert sentinel.read_bytes() == b"{\"secret\":\"do-not-read\"}\n"
+    assert _ordinary_bytes(root) == before
