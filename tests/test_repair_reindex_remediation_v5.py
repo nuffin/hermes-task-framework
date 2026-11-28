@@ -197,6 +197,25 @@ def test_cli_reindex_rejects_configured_symlink_root_before_traversal(tmp_path):
     assert payload["write_set"] == []
 
 
+def test_cli_reindex_rejects_configured_regular_file_root_structured(tmp_path):
+    configured_root = tmp_path / "configured-root-file"
+    configured_root.write_text("not a task directory\n", encoding="utf-8")
+    env = os.environ.copy()
+    env["HERMES_TASKS_ROOT"] = str(configured_root)
+    env["HERMES_HOME"] = str(tmp_path / "hermes-home")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    result = subprocess.run(
+        [sys.executable, str(FRAMEWORK / "scripts" / "manage_task.py"), "reindex"],
+        cwd=str(FRAMEWORK), env=env, capture_output=True, text=True, check=False,
+    )
+    payload = json.loads(result.stdout.strip().splitlines()[-1])
+    assert result.returncode != 0
+    assert payload["code"] == "TARGET_NOT_AUTHORIZED"
+    assert payload["mutation_applied"] is False
+    assert payload["write_set"] == []
+
+
 def test_child_discovery_guards_subtasks_candidate_and_contract(tmp_path):
     parent = tmp_path / "parent"
     parent.mkdir()

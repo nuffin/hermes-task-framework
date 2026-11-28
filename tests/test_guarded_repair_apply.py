@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "task-framework"))
 
 from phase2.mutation import MutationService, _event, _refresh_index, _restore_bytes, _snapshot_bytes
-from phase2.repair import _read_json_object, repair_apply, repair_check, repair_fill_plan, reindex
+from phase2.repair import _read_json_object, repair_apply, repair_check, repair_dry_run, repair_fill_plan, reindex
 from phase3.service import GuardedMutationService, invoke
 from phase3.registry import command_contract
 from phase2.runtime import EventStore, PathSecurityError, RuntimeIntegrityError, _projection_manifest_value, readback_runtime
@@ -221,6 +221,69 @@ def test_public_apply_entrypoints_match_literal_command_contracts(tmp_path):
     assert "event" in result and result["event"] is None
     assert "event" not in command_contract("reindex-apply")["pipeline"]
     assert "reducer" not in command_contract("reindex-apply")["pipeline"]
+
+
+@pytest.mark.parametrize("operation", ["repair-apply", "reindex-apply"])
+def test_direct_w_apply_rejects_symlinked_authorized_root_before_any_write(tmp_path, operation):
+    root = tmp_path / "task"
+    make_service(root)
+    index = json.loads((root / "INDEX").read_text(encoding="utf-8"))
+    index["entries"] = []
+    (root / "INDEX").write_text(json.dumps(index) + "\n", encoding="utf-8")
+
+    real_authorized = root.parent
+    valid_plan = repair_fill_plan(
+        root, operation=operation, authorized_root=real_authorized,
+    )
+    bound_actor = actor(f"symlinked-authorized-{operation}")
+    bound_actor["task_root"] = str(root)
+    approval = {
+        "approved": True,
+        "plan_digest": valid_plan["plan_digest"],
+        "actor_identity_digest": content_digest(bound_actor),
+        "authorized_root": str(real_authorized),
+        "scope": valid_plan["scope"],
+    }
+    authorized_alias = tmp_path / "authorized-alias"
+    authorized_alias.symlink_to(real_authorized, target_is_directory=True)
+
+    before = _ordinary_bytes(root)
+    if operation == "repair-apply":
+        result = repair_apply(
+            root, plan=valid_plan, plan_digest=valid_plan["plan_digest"],
+            approval=approval, actor=bound_actor,
+            authorized_root=authorized_alias,
+        )
+    else:
+        result = reindex(
+            root, mode="W", apply=True, plan=valid_plan,
+            plan_digest=valid_plan["plan_digest"], approval=approval,
+            actor=bound_actor, authorized_root=authorized_alias,
+        )
+
+    assert result["code"] == "TARGET_NOT_AUTHORIZED"
+    assert result["mutation_applied"] is False
+    assert result["write_set"] == []
+    assert _ordinary_bytes(root) == before
+
+
+def test_plan_and_dry_run_reject_symlinked_authorized_root(tmp_path):
+    root = tmp_path / "task"
+    make_service(root)
+    authorized_alias = tmp_path / "authorized-alias"
+    authorized_alias.symlink_to(root.parent, target_is_directory=True)
+
+    refused_plan = repair_fill_plan(root, authorized_root=authorized_alias)
+    assert refused_plan["ok"] is False
+    assert refused_plan["code"] == "TARGET_NOT_AUTHORIZED"
+    assert refused_plan["mutation_applied"] is False
+    assert refused_plan["write_set"] == []
+
+    refused_dry_run = repair_dry_run(root, refused_plan, "0" * 64)
+    assert refused_dry_run["ok"] is False
+    assert refused_dry_run["code"] == "TARGET_NOT_AUTHORIZED"
+    assert refused_dry_run["mutation_applied"] is False
+    assert refused_dry_run["write_set"] == []
 
 
 def test_q_reindex_with_apply_is_rejected_before_any_write(tmp_path):
