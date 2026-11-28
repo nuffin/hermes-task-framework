@@ -78,6 +78,7 @@ _ACCEPTANCE_STATES = {"PENDING", "IN_REVIEW", "ACCEPTED", "REJECTED", "BLOCKED"}
 _LOCK_STATE = threading.local()
 _SOURCE_MANIFEST = Path("runtime/state/source-manifest.json")
 _PROJECTION_MANIFEST = Path("runtime/state/projection-manifest.json")
+_RECOVERY_HISTORY = ".mutation-recovery-history.jsonl"
 
 
 def _held_locks() -> dict[str, Any]:
@@ -1009,8 +1010,8 @@ def _write_index(root: Path, contract: Mapping[str, Any]) -> None:
 def _index_value(root: Path, contract: Mapping[str, Any]) -> dict[str, Any]:
     """Build the canonical task INDEX without trusting its old contents."""
     files = sorted(str(p.relative_to(root)) for p in iter_scoped_paths(root)
-                   if p.is_file() and p.name != "INDEX"
-                   and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json"}
+                   if not p.is_symlink() and p.is_file() and p.name != "INDEX"
+                   and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl"}
                    and not p.name.endswith(".lock") and "subtasks" not in p.relative_to(root).parts
                    and not _is_repair_receipt(p, root))
     return {"contract_digest": content_digest(contract), "entries": files,
@@ -1051,8 +1052,8 @@ def _validate_index_projection(root: Path, contract: Mapping[str, Any]) -> None:
     if not isinstance(digests, Mapping):
         raise RuntimeIntegrityError("INDEX digests must be an object")
     expected = sorted(str(p.relative_to(root)) for p in iter_scoped_paths(root)
-                      if p.is_file()
-                      and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json"}
+                      if not p.is_symlink() and p.is_file()
+                      and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl"}
                       and not p.name.endswith(".lock") and "subtasks" not in p.relative_to(root).parts
                       and not _is_repair_receipt(p, root))
     if index.get("contract_digest") != content_digest(contract):
@@ -1371,8 +1372,8 @@ def _readback_runtime_unlocked(
             raise RuntimeIntegrityError(f"step brief binding mismatch: {step_id}")
         steps[step_id] = brief
     files = sorted(str(p.relative_to(root_path)) for p in iter_scoped_paths(root_path)
-                   if p.is_file()
-                   and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json"}
+                   if not p.is_symlink() and p.is_file()
+                   and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl"}
                    and not p.name.endswith(".lock")
                    and "subtasks" not in p.relative_to(root_path).parts
                    and not _is_repair_receipt(p, root_path))
@@ -1434,6 +1435,8 @@ def _readback_runtime_unlocked(
         from .receipts import _check as _check_receipt
         events_by_digest = {content_digest(event): event for event in events}
         for receipt_path in sorted(receipts_dir.glob("*.json")):
+            if receipt_path.is_symlink():
+                raise RuntimeIntegrityError(f"symlink receipt refused: {receipt_path}")
             try:
                 receipt = _check_receipt(json.loads(receipt_path.read_text(encoding="utf-8")))
                 _validate_raw_paths(receipt, root_path)

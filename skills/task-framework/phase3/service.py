@@ -16,8 +16,7 @@ from typing import Any
 
 from phase2.contracts import exit_code_for
 from phase2.mutation import MutationRejected, MutationService, _refresh_index
-from phase2.repair import reindex as phase2_reindex
-from phase2.repair import repair_apply as phase2_repair_apply
+from phase2.repair import repair_apply as phase2_repair_apply, reindex as phase2_reindex
 from phase2.repair import _reindex_apply_guarded, _repair_apply_guarded
 from phase2.repair import repair_apply, repair_check, repair_dry_run, repair_fill_plan, reindex_query
 from phase2.runtime import (
@@ -53,11 +52,17 @@ def error_result(code: str, message: str, *, mutation_applied: bool = False, exi
 
 
 def _snapshot_files(root: Path) -> dict[str, str]:
+    if root.is_symlink():
+        raise Phase3Error("PATH_ESCAPE", f"symlink snapshot root refused: {root}")
     if not root.exists():
         return {}
-    return {str(path.relative_to(root)): content_digest(path.read_bytes())
-            for path in iter_scoped_paths(root)
-            if path.is_file() and ".runtime.lock" not in str(path)}
+    values: dict[str, str] = {}
+    for path in iter_scoped_paths(root):
+        if path.is_symlink():
+            raise Phase3Error("PATH_ESCAPE", f"symlink snapshot entry refused: {path}")
+        if path.is_file() and ".runtime.lock" not in str(path):
+            values[str(path.relative_to(root))] = content_digest(path.read_bytes())
+    return values
 
 
 def _actor(actor: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -980,6 +985,31 @@ class GuardedMutationService:
             return _quarantine(exc.code, str(exc), value=value, state=current["state"])
         return _quarantine("BLOCKED", f"unrecognized reconcile result status: {status}", value=value, state=current["state"])
 
+    def repair_apply(self, *, plan: Mapping[str, Any] | None = None,
+                     plan_digest: str | None = None,
+                     approval: Mapping[str, Any] | None = None,
+                     actor: Mapping[str, Any] | None = None,
+                     target: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        actor_value = self._identity(actor or {})
+        _validate_target(self.root, target)
+        return phase2_repair_apply(
+            self.root, plan=plan, plan_digest=plan_digest, approval=approval,
+            actor=actor_value, authorized_root=self.authorized_root,
+        )
+
+    def reindex_apply(self, *, plan: Mapping[str, Any] | None = None,
+                      plan_digest: str | None = None,
+                      approval: Mapping[str, Any] | None = None,
+                      actor: Mapping[str, Any] | None = None,
+                      target: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        actor_value = self._identity(actor or {})
+        _validate_target(self.root, target)
+        return phase2_reindex(
+            self.root, mode="W", apply=True, plan=plan, plan_digest=plan_digest,
+            approval=approval, actor=actor_value,
+            authorized_root=self.authorized_root,
+        )
+
     def repair(self, mode: str, *, plan: Mapping[str, Any] | None = None, plan_digest: str | None = None, approval: Mapping[str, Any] | None = None, actor: Mapping[str, Any] | None = None, target: Mapping[str, Any] | None = None) -> dict[str, Any]:
         def finish(value: Mapping[str, Any], command: str, mode_name: str) -> dict[str, Any]:
             result = dict(value)
@@ -1003,29 +1033,20 @@ class GuardedMutationService:
                 raise Phase3Error("SCHEMA_INVALID", "dry-run requires plan and plan_digest")
             return finish(repair_dry_run(self.root, plan, plan_digest), "repair --dry-run", "Q")
         if mode == "apply":
-            actor_value = self._identity(actor or {})
-            _validate_target(self.root, target)
-            result = _repair_apply_guarded(
-                self.root, plan=plan, plan_digest=plan_digest, approval=approval,
-                actor=actor_value, authorized_root=self.authorized_root,
+            return self.repair_apply(
+                plan=plan, plan_digest=plan_digest, approval=approval,
+                actor=actor, target=target,
             )
-            return finish(result, "repair --apply", "W")
         raise Phase3Error("SCHEMA_INVALID", f"unknown repair mode: {mode}")
 
     def reindex(self, *, mode: str = "Q", plan: Mapping[str, Any] | None = None, plan_digest: str | None = None, approval: Mapping[str, Any] | None = None, actor: Mapping[str, Any] | None = None, target: Mapping[str, Any] | None = None) -> dict[str, Any]:
         if mode.upper() != "Q":
-            actor_value = self._identity(actor or {})
-            _validate_target(self.root, target)
-            result = _reindex_apply_guarded(
-                self.root, mode=mode.upper(), apply=True, plan=plan,
-                plan_digest=plan_digest, approval=approval,
-                actor=actor_value, authorized_root=self.authorized_root,
+            return self.reindex_apply(
+                plan=plan, plan_digest=plan_digest, approval=approval,
+                actor=actor, target=target,
             )
-            if result.get("ok") is False:
-                return error_result(str(result.get("code", "BLOCKED")), str(result.get("message", "reindex failed")), details={"command": "reindex", "mode": mode.upper()})
-            return {**result, "command": "reindex", "exit_code": int(result.get("exit_code", 0))}
         result = reindex_query(self.root)
-        result.update({"command": "reindex", "exit_code": 0 if result.get("ok") else 1})
+        result.update({"command": "reindex", "mode": "Q", "exit_code": 0 if result.get("ok") else 1})
         return result
 
     def legacy_refusal(self, command: str, message: str | None = None) -> dict[str, Any]:
@@ -1038,12 +1059,10 @@ class GuardedMutationService:
 def invoke(service: GuardedMutationService, command: str, **kwargs: Any) -> dict[str, Any]:
     """Invoke an API method and turn all failures into unified error JSON."""
     try:
-        method_name = {"execution-record": "execution_record", "review-record": "review_record", "completion-check": "completion_check", "repair-check": "repair", "repair-fill-plan": "repair", "repair-dry-run": "repair", "repair-apply": "repair", "reindex-apply": "reindex", "continue": "continue_task"}.get(command, command.replace("-", "_"))
+        method_name = {"execution-record": "execution_record", "review-record": "review_record", "completion-check": "completion_check", "repair-check": "repair", "repair-fill-plan": "repair", "repair-dry-run": "repair", "repair-apply": "repair_apply", "reindex-apply": "reindex_apply", "continue": "continue_task"}.get(command, command.replace("-", "_"))
         method: Callable[..., Any] = getattr(service, method_name)
-        if command.startswith("repair-"):
+        if command in {"repair-check", "repair-fill-plan", "repair-dry-run"}:
             kwargs["mode"] = command.removeprefix("repair-")
-        if command == "reindex-apply":
-            kwargs["mode"] = "W"
         result = method(**kwargs)
         return result
     except Phase3Error as exc:

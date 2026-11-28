@@ -111,7 +111,10 @@ class CommandSpec:
                            "invalid_request": EXIT_INVALID_REQUEST,
                            "internal": EXIT_INTERNAL,
                            "not_implemented": EXIT_NOT_IMPLEMENTED},
-            "pipeline": ["parse", "validator", "canonical_digest", "lock/CAS", "event", "reducer", "receipt", "projection", "readback"] if self.mode == "W" else ["parse", "validator", "canonical_digest", "readback"],
+            "pipeline": (["parse", "validator", "canonical_digest", "lock/CAS", "event", "reducer", "receipt", "projection", "readback"]
+                         if self.mode == "W" and self.event_type
+                         else (["parse", "validator", "canonical_digest", "lock/CAS", "receipt", "projection", "readback"]
+                               if self.mode == "W" else ["parse", "validator", "canonical_digest", "readback"])),
         }
 
 

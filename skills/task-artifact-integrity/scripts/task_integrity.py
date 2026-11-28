@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import sys
 from pathlib import Path
 
@@ -53,8 +52,8 @@ def build_manifest(root: Path) -> list[dict]:
         if relative == ".git" or relative.startswith(".git/"):
             continue
         if path.is_symlink():
-            entries.append({"path": relative, "type": "symlink", "target": os.readlink(path)})
-        elif path.is_dir():
+            raise ValueError(f"symlink manifest entry refused: {relative}")
+        if path.is_dir():
             entries.append({"path": relative, "type": "directory"})
         elif path.is_file():
             entries.append(

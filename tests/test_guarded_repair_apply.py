@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import json
@@ -13,8 +14,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "task-framework"))
 
 from phase2.mutation import MutationService
-from phase2.repair import repair_check, repair_fill_plan
+from phase2.repair import repair_apply, repair_check, repair_fill_plan, reindex
 from phase3.service import GuardedMutationService, invoke
+from phase3.registry import command_contract
 from phase2.runtime import readback_runtime
 from phase2.validator import content_digest
 
@@ -92,7 +94,7 @@ def test_valid_plan_digest_apply_receipt_readback_and_recovery_cleanup(tmp_path)
     index = json.loads((root / "INDEX").read_text(encoding="utf-8"))
     index["entries"].remove("runtime/steps/step-1/LOG.md")
     (root / "INDEX").write_text(json.dumps(index) + "\n", encoding="utf-8")
-    (root / "needs_recovery.json").write_text(json.dumps({"schema": "recovery", "version": "v1", "needs_recovery": True}) + "\n", encoding="utf-8")
+    (root / "needs_recovery.json").write_text(json.dumps({"schema": "recovery", "version": "v1", "needs_recovery": True, "error": "seeded-marker-fact"}) + "\n", encoding="utf-8")
     (root / ".mutation-journal.json").write_text(json.dumps({"schema": "mutation-journal", "version": "v1", "phase": "needs_recovery", "root": str(root)}) + "\n", encoding="utf-8")
 
     plan = repair_fill_plan(root, authorized_root=root.parent)
@@ -105,6 +107,10 @@ def test_valid_plan_digest_apply_receipt_readback_and_recovery_cleanup(tmp_path)
     assert result["receipt"]["readback_digest"] == result["receipt"]["digest"]
     assert not (root / "needs_recovery.json").exists()
     assert not (root / ".mutation-journal.json").exists()
+    history = [json.loads(line) for line in (root / ".mutation-recovery-history.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert {entry["record"]["phase"] for entry in history if entry["path"] == ".mutation-journal.json"} == {"needs_recovery"}
+    assert any(entry["record"].get("error") == "seeded-marker-fact" for entry in history if entry["path"] == "needs_recovery.json")
+    assert all(entry["raw_digest"] == content_digest(base64.b64decode(entry["raw_base64"])) for entry in history)
     assert service.describe()["snapshot"]["state"]["execution_state"] == "PENDING"
     assert readback_runtime(root)["snapshot_id"] == result["snapshot_id"]
 
@@ -173,3 +179,68 @@ def test_recovery_incomplete_is_structured_and_does_not_clear_marker(tmp_path):
     assert result["mutation_applied"] is False
     assert result["code"] in {"RECOVERY_REQUIRED", "TARGET_NOT_AUTHORIZED", "BLOCKED"}
     assert marker.exists()
+
+
+def test_public_apply_entrypoints_match_literal_command_contracts(tmp_path):
+    direct_root = tmp_path / "direct"
+    direct_service = make_service(direct_root)
+    index = json.loads((direct_root / "INDEX").read_text(encoding="utf-8"))
+    index["entries"] = []
+    (direct_root / "INDEX").write_text(json.dumps(index) + "\n", encoding="utf-8")
+    plan = repair_fill_plan(direct_root, authorized_root=direct_root.parent)
+    direct_actor = actor("direct")
+    direct_actor["task_root"] = str(direct_root)
+    approval = {"approved": True, "plan_digest": plan["plan_digest"],
+                "actor_identity_digest": content_digest(direct_actor),
+                "authorized_root": str(direct_root.parent), "scope": plan["scope"]}
+    direct = repair_apply(direct_root, plan=plan, plan_digest=plan["plan_digest"],
+                          approval=approval, actor=direct_actor,
+                          authorized_root=direct_root.parent)
+    assert direct["code"] == "OK"
+    assert (direct["command"], direct["mode"], direct["mutation_applied"]) == ("repair-apply", "W", True)
+
+    reindex_root = tmp_path / "reindex"
+    reindex_service = make_service(reindex_root)
+    index = json.loads((reindex_root / "INDEX").read_text(encoding="utf-8"))
+    index["entries"] = []
+    (reindex_root / "INDEX").write_text(json.dumps(index) + "\n", encoding="utf-8")
+    reindex_plan = repair_fill_plan(reindex_root, operation="reindex-apply", authorized_root=reindex_root.parent)
+    reindex_actor = actor("reindex-direct")
+    reindex_actor["task_root"] = str(reindex_root)
+    reindex_approval = {"approved": True, "plan_digest": reindex_plan["plan_digest"],
+                        "actor_identity_digest": content_digest(reindex_actor),
+                        "authorized_root": str(reindex_root.parent), "scope": reindex_plan["scope"]}
+    result = reindex(reindex_root, mode="W", apply=True, plan=reindex_plan,
+                     plan_digest=reindex_plan["plan_digest"], approval=reindex_approval,
+                     actor=reindex_actor, authorized_root=reindex_root.parent)
+    assert result["code"] == "OK"
+    assert (result["command"], result["mode"]) == ("reindex-apply", "W")
+    assert "event" in result and result["event"] is None
+    assert "event" not in command_contract("reindex-apply")["pipeline"]
+    assert "reducer" not in command_contract("reindex-apply")["pipeline"]
+
+
+def test_failed_apply_preserves_seeded_recovery_facts(tmp_path, monkeypatch):
+    root = tmp_path / "task"
+    service = make_service(root)
+    index = json.loads((root / "INDEX").read_text(encoding="utf-8"))
+    index["entries"] = []
+    (root / "INDEX").write_text(json.dumps(index) + "\n", encoding="utf-8")
+    (root / "needs_recovery.json").write_text(json.dumps({"schema": "recovery", "version": "v1", "needs_recovery": True, "seed": "marker-fact"}) + "\n", encoding="utf-8")
+    (root / ".mutation-journal.json").write_text(json.dumps({"schema": "mutation-journal", "version": "v1", "phase": "seeded", "seed": "journal-fact", "root": str(root)}) + "\n", encoding="utf-8")
+    plan = repair_fill_plan(root, authorized_root=root.parent)
+
+    def fail_write(self, receipt):
+        raise RuntimeError("seeded failure")
+
+    monkeypatch.setattr("phase2.repair.ReceiptStore.write", fail_write)
+    result = invoke(service, "repair-apply", plan=plan, plan_digest=plan["plan_digest"],
+                    approval={"approved": True, "plan_digest": plan["plan_digest"],
+                              "actor_identity_digest": content_digest({**actor("failed"), "task_root": str(root)}),
+                              "authorized_root": str(root.parent), "scope": plan["scope"]},
+                    actor={**actor("failed"), "task_root": str(root)})
+    assert result["mutation_applied"] is False
+    history = [json.loads(line) for line in (root / ".mutation-recovery-history.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert any(entry.get("record", {}).get("seed") == "marker-fact" for entry in history if entry["path"] == "needs_recovery.json")
+    assert any(entry.get("record", {}).get("seed") == "journal-fact" for entry in history if entry["path"] == ".mutation-journal.json")
+    assert (root / "needs_recovery.json").is_file() and (root / ".mutation-journal.json").is_file()
