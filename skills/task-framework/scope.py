@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import os
+import stat
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, NoReturn
 
 EXTERNAL_CHECKOUT_DIRS = frozenset({"worktrees", "repos", "repositories"})
 GIT_METADATA_DIR = ".git"
@@ -54,6 +55,36 @@ def _is_pruned_directory_name(name: str) -> bool:
     )
 
 
+def _raise_path_security(message: str) -> NoReturn:
+    # Import lazily because phase2.runtime imports this module's traversal API.
+    from phase2.runtime import PathSecurityError
+
+    raise PathSecurityError(message)
+
+
+def _reject_symlinked_root_components(root: Path) -> Path:
+    """Reject root aliases using raw component metadata before resolution."""
+    raw = root.expanduser()
+    absolute = raw if raw.is_absolute() else Path.cwd() / raw
+    current = Path(absolute.anchor)
+    for component in absolute.parts[1:]:
+        if component in {"", "."}:
+            continue
+        if component == "..":
+            current = current.parent
+            continue
+        current /= component
+        try:
+            mode = os.lstat(current).st_mode
+        except FileNotFoundError:
+            continue
+        except OSError:
+            _raise_path_security(f"unable to inspect scoped root component: {current}")
+        if stat.S_ISLNK(mode):
+            _raise_path_security(f"symlink scoped root component refused: {root}")
+    return absolute
+
+
 def iter_scoped_paths(root: Path) -> Iterable[Path]:
     """Yield canonical entries without traversing development workspaces.
 
@@ -63,7 +94,8 @@ def iter_scoped_paths(root: Path) -> Iterable[Path]:
     still yielding a symlink located in a canonical directory.  Canonical
     symlinks therefore remain visible to the fail-closed integrity checks.
     """
-    root = root.resolve(strict=True)
+    raw_root = _reject_symlinked_root_components(root)
+    root = raw_root.resolve(strict=True)
     scoped: list[Path] = []
     for current, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
         dirnames[:] = sorted(name for name in dirnames if not _is_pruned_directory_name(name))
