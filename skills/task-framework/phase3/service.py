@@ -18,7 +18,12 @@ from phase2.contracts import exit_code_for
 from phase2.mutation import MutationRejected, MutationService, _refresh_index
 from phase2.repair import reindex as phase2_reindex
 from phase2.repair import repair_apply, repair_check, repair_dry_run, repair_fill_plan
-from phase2.runtime import MetadataIntegrityError, _validated_step_briefs, readback_runtime
+from phase2.runtime import (
+    MetadataIntegrityError,
+    _INDEX_RECOVERY_CAPABILITY,
+    _validated_step_briefs,
+    readback_runtime,
+)
 from phase2.repository import RepositoryPolicyError, prepare_repository
 from scope import iter_scoped_paths
 from phase2.validator import content_digest, validate_document, validate_policy
@@ -277,9 +282,12 @@ class GuardedMutationService:
         if not self.canonical:
             raise Phase3Error("LEGACY_ONLY", "legacy artifact has no Phase 3 canonical source; mutation refused")
 
-    def _read(self) -> dict[str, Any]:
+    def _read(self, *, recovery_capability: object | None = None) -> dict[str, Any]:
         self._require_canonical()
-        return readback_runtime(self.root)
+        allow_stale_index = recovery_capability is _INDEX_RECOVERY_CAPABILITY
+        if recovery_capability is not None and not allow_stale_index:
+            raise Phase3Error("SCHEMA_INVALID", "invalid stale INDEX recovery capability")
+        return readback_runtime(self.root, allow_stale_index=allow_stale_index)
 
     def _mark_recovery(self, error: BaseException) -> None:
         try:
@@ -288,9 +296,9 @@ class GuardedMutationService:
             raise Phase3Error("RECOVERY_MARKER_UNAVAILABLE", f"recovery marker unavailable: {marker_error}",
                               details={"original_error": str(error)}) from marker_error
 
-    def _mutation_read(self) -> dict[str, Any]:
+    def _mutation_read(self, *, recovery_capability: object | None = None) -> dict[str, Any]:
         try:
-            snapshot = self._read()
+            snapshot = self._read(recovery_capability=recovery_capability)
             events = {content_digest(event): event for event in snapshot.get("events", ())}
             for receipt in snapshot.get("receipts", ()):
                 source_digest = receipt.get("source_digest")
@@ -547,7 +555,11 @@ class GuardedMutationService:
                                 expected_epoch=expected_epoch, result_id=result_id)
 
     def abandon(self, *, actor: Mapping[str, Any], expected_epoch: int | None = None, result_id: str | None = None, reason: str = "", target: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        return self._transition("abandon", "ABANDONED", {"reason": reason}, actor=actor, expected_epoch=expected_epoch, result_id=result_id, target=target)
+        return self._transition(
+            "abandon", "ABANDONED", {"reason": reason}, actor=actor,
+            expected_epoch=expected_epoch, result_id=result_id, target=target,
+            recovery_capability=_INDEX_RECOVERY_CAPABILITY,
+        )
 
     def status(self, new_status: str, *, actor: Mapping[str, Any], expected_epoch: int | None = None, result_id: str | None = None, reason: str = "", target: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Compatibility status transition; TASK.md is never edited here."""
@@ -566,15 +578,20 @@ class GuardedMutationService:
         payload: dict[str, Any] = {"continues_from": continues_from}
         return self._transition("reopen", "REOPENED", payload, actor=actor, expected_epoch=expected_epoch, result_id=result_id, target=target)
 
-    def _transition(self, command: str, event_type: str, payload: Mapping[str, Any], *, actor: Mapping[str, Any], expected_epoch: int | None, result_id: str | None, target: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    def _transition(self, command: str, event_type: str, payload: Mapping[str, Any], *, actor: Mapping[str, Any], expected_epoch: int | None, result_id: str | None, target: Mapping[str, Any] | None = None, recovery_capability: object | None = None) -> dict[str, Any]:
         self._require_canonical()
         actor_value = self._identity(actor)
         target_value = _validate_target(self.root, target)
-        state = self._mutation_read()["state"]
-        current = self.core.completion_check()
-        existing = next((event for event in self._read()["events"] if event.get("payload", {}).get("result_id") == result_id), None) if result_id else None
+        allow_stale_index = recovery_capability is _INDEX_RECOVERY_CAPABILITY
+        if recovery_capability is not None and (
+                not allow_stale_index or command != "abandon" or event_type != "ABANDONED"):
+            raise Phase3Error("SCHEMA_INVALID", "stale INDEX recovery is restricted to guarded abandon")
+        snapshot = self._mutation_read(recovery_capability=recovery_capability)
+        state = snapshot["state"]
+        current = self.core.completion_check(snapshot=snapshot)
+        existing = next((event for event in snapshot["events"] if event.get("payload", {}).get("result_id") == result_id), None) if result_id else None
         if existing is not None:
-            contract = self._read()["contract"]
+            contract = snapshot["contract"]
             actor_value = self._identity(actor)
             event_epoch = state["epoch"] + (1 if event_type in {"REOPENED", "CONTINUED"} else 0)
             replay_payload = {**dict(payload), "result_id": result_id}
@@ -590,26 +607,31 @@ class GuardedMutationService:
             raise Phase3Error("BLOCKED", "terminal task cannot be blocked")
         if event_type in {"REOPENED", "CONTINUED"} and state["execution_state"] not in {"SUCCEEDED", "FAILED", "BLOCKED", "CANCELLED"}:
             raise Phase3Error("BLOCKED", f"{command} requires a terminal execution state")
-        if event_type == "CONTINUED" and payload.get("continues_from") != self._read()["contract"]["task_id"]:
+        if event_type == "CONTINUED" and payload.get("continues_from") != snapshot["contract"]["task_id"]:
             raise Phase3Error("IDENTITY_MISMATCH", "continue must bind continues_from to the current task")
         if event_type == "SUPERSEDED":
             if state["execution_state"] not in {"FAILED", "BLOCKED", "CANCELLED"}:
                 raise Phase3Error("BLOCKED", "supersede is prohibited for running, succeeded, or passed tasks")
-            if payload.get("supersedes") != self._read()["contract"]["task_id"]:
+            if payload.get("supersedes") != snapshot["contract"]["task_id"]:
                 raise Phase3Error("IDENTITY_MISMATCH", "supersede target does not match current task")
         if event_type == "ACCEPTED" and state["execution_state"] != "SUCCEEDED":
             raise Phase3Error("BLOCKED", "accept requires SUCCEEDED execution")
         if event_type == "ACCEPTED" and state["acceptance_state"] == "ACCEPTED":
             raise Phase3Error("BLOCKED", "task has already been accepted")
-        if current.get("eligible") and self._read()["contract"].get("auto_complete", False):
+        if current.get("eligible") and snapshot["contract"].get("auto_complete", False):
             raise Phase3Error("BLOCKED", "auto-complete task is read-only; create a continuation task")
-        if current.get("eligible") and event_type in {"REOPENED", "CONTINUED"} and self._read()["contract"].get("auto_complete", False):
+        if current.get("eligible") and event_type in {"REOPENED", "CONTINUED"} and snapshot["contract"].get("auto_complete", False):
             raise Phase3Error("BLOCKED", "auto-complete task is read-only; create a continuation task")
         if current.get("eligible") and event_type in {"DISPATCHED", "ACCEPTED"}:
             raise Phase3Error("BLOCKED", "completed task is read-only; reopen or create a continuation")
         before = _snapshot_files(self.root)
         try:
-            value = self.core.transition(event_type, payload, actor=self._identity(actor), expected_epoch=expected_epoch, result_id=result_id, target=target_value)
+            value = self.core.transition(
+                event_type, payload, actor=self._identity(actor),
+                expected_epoch=expected_epoch, result_id=result_id,
+                target=target_value,
+                recovery_capability=recovery_capability,
+            )
         except MutationRejected as exc:
             raise Phase3Error(exc.code, str(exc), details=exc.details) from exc
         return self._result(command, before, value, mutation=True)

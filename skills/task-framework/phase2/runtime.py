@@ -32,6 +32,14 @@ class RuntimeIntegrityError(RuntimeErrorBase):
     pass
 
 
+class _IndexRecoveryCapability:
+    """Opaque capability used only by the guarded abandon transaction."""
+
+
+_INDEX_RECOVERY_CAPABILITY = _IndexRecoveryCapability()
+_INDEX_RECOVERY_REASON = "INDEX entries are stale"
+
+
 class MetadataIntegrityError(RuntimeIntegrityError):
     """Metadata projection is unreadable and must remain blocked."""
 
@@ -774,6 +782,31 @@ class EventStore:
 
     def append(self, event: Mapping[str, Any] | None = None, *, result_id: str | None = None,
                expected_revision: int | None = None, **fields: Any) -> dict[str, Any]:
+        if "allow_stale_index" in fields:
+            raise RuntimeIntegrityError(
+                "allow_stale_index is not a public EventStore capability"
+            )
+        return self._append_internal(
+            event, result_id=result_id, expected_revision=expected_revision,
+            check_index=True, **fields,
+        )
+
+    def _append_with_capability(self, event: Mapping[str, Any] | None = None, *,
+                                capability: object, result_id: str | None = None,
+                                expected_revision: int | None = None,
+                                **fields: Any) -> dict[str, Any]:
+        """Append through the private, marker-authorized abandon capability."""
+        if capability is not _INDEX_RECOVERY_CAPABILITY:
+            raise RuntimeIntegrityError("invalid stale INDEX recovery capability")
+        return self._append_internal(
+            event, result_id=result_id, expected_revision=expected_revision,
+            check_index=False, **fields,
+        )
+
+    def _append_internal(self, event: Mapping[str, Any] | None = None, *,
+                         result_id: str | None = None,
+                         expected_revision: int | None = None,
+                         check_index: bool = True, **fields: Any) -> dict[str, Any]:
         candidate = dict(event or {})
         candidate.update(fields)
         if result_id is not None:
@@ -785,6 +818,15 @@ class EventStore:
             _validate_raw_paths(candidate, self.root)
         except Exception as exc:
             raise MalformedEventError(str(exc)) from exc
+        if not check_index and candidate["event_type"] != "ABANDONED":
+            raise RuntimeIntegrityError(
+                "stale INDEX tolerance is restricted to ABANDONED events"
+            )
+        # Guarded mutation transactions already hold the task lease.  Their
+        # receipt-bound INDEX refresh belongs to phase2.mutation after the
+        # receipt write.  Preserve the standalone leaf API's historical
+        # projection completion only when this append owns the lease itself.
+        defer_index = str(_lock_path(self.root)) in _held_locks()
         with file_lock(self.root):
             existing = self._read_events_unlocked()
             candidate_result = _event_result_id(candidate)
@@ -812,11 +854,19 @@ class EventStore:
             if baseline is None and existing:
                 baseline = _initial_state(existing[0]["task_id"], int(existing[0]["epoch"]))
             _event_epoch_check(existing, candidate, int(initial["epoch"]) if initial else (int(baseline["epoch"]) if baseline else 0), baseline)
+            if not check_index:
+                _assert_index_recovery_authorized(
+                    self.root, _read_contract(self.root)
+                )
             # Replay the candidate before touching the append-only log. This
             # rejects duplicate CREATED and all truth-table violations without
             # manufacturing a recovery marker for a rejected request.
             prospective = reduce_events(existing + [candidate], initial=initial if initial is not None else baseline)
-            _validate_state_projections(self.root, prospective)
+            # A guarded ABANDONED append may repair an INDEX-only projection
+            # drift after the canonical event/state/receipt facts have passed
+            # every other integrity check.  The normal path remains strict.
+            _validate_state_projections(self.root, prospective,
+                                        check_index=check_index)
             # Final CAS immediately before the append: the state projection
             # must still equal the snapshot used to derive ``prospective``.
             base_state = initial if initial is not None else baseline
@@ -857,6 +907,8 @@ class EventStore:
                 new_state = prospective
                 _atomic_write(self.root / "runtime" / "state.yaml", _yaml_dump(new_state))
                 _write_state_projections(self.root, new_state)
+                if not defer_index:
+                    _write_index(self.root, _read_contract(self.root))
             except BaseException as exc:
                 # The append-only fact is never deleted after its fsync.  Mark
                 # the tree blocked so a guarded repair can reconcile projections.
@@ -967,20 +1019,73 @@ def _validate_index_projection(root: Path, contract: Mapping[str, Any]) -> None:
         index = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise RuntimeIntegrityError(f"invalid INDEX projection: {exc}") from exc
+    if not isinstance(index, Mapping):
+        raise RuntimeIntegrityError("INDEX must be a JSON object")
+    entries = index.get("entries")
+    if not isinstance(entries, list) or any(not isinstance(entry, str) for entry in entries):
+        raise RuntimeIntegrityError("INDEX entries must be an array of strings")
+    digests = index.get("digests")
+    if not isinstance(digests, Mapping):
+        raise RuntimeIntegrityError("INDEX digests must be an object")
     expected = sorted(str(p.relative_to(root)) for p in iter_scoped_paths(root)
                       if p.is_file()
                       and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json"}
                       and not p.name.endswith(".lock") and "subtasks" not in p.relative_to(root).parts)
     if index.get("contract_digest") != content_digest(contract):
         raise RuntimeIntegrityError("INDEX contract digest mismatch")
-    digests = index.get("digests")
     expected_digests = {entry: content_digest((root / entry).read_bytes()) for entry in expected}
-    indexed_entries = [entry for entry in index.get("entries", [])
+    indexed_entries = [entry for entry in entries
                        if is_canonical_task_path(root / entry, root)]
-    indexed_digests = {entry: digest for entry, digest in (digests or {}).items()
+    indexed_digests = {entry: digest for entry, digest in digests.items()
                        if is_canonical_task_path(root / entry, root)}
     if indexed_entries != expected or indexed_digests != expected_digests:
-        raise RuntimeIntegrityError("INDEX entries are stale or incomplete")
+        raise RuntimeIntegrityError(_INDEX_RECOVERY_REASON)
+
+
+def _recovery_evidence_authorized(root: Path) -> bool:
+    """Return whether either durable recovery artifact authorizes INDEX drift."""
+    marker_path = root / "needs_recovery.json"
+    if marker_path.is_file():
+        try:
+            assert_safe_path(marker_path, root=root, allow_missing=False, require_regular=True)
+            marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        except (OSError, RuntimeError, json.JSONDecodeError):
+            marker = None
+        if (isinstance(marker, Mapping)
+                and marker.get("schema") == "recovery"
+                and marker.get("version") == "v1"
+                and marker.get("needs_recovery") is True
+                and marker.get("error") == _INDEX_RECOVERY_REASON):
+            return True
+    journal_path = root / ".mutation-journal.json"
+    if journal_path.is_file():
+        try:
+            assert_safe_path(journal_path, root=root, allow_missing=False, require_regular=True)
+            journal = json.loads(journal_path.read_text(encoding="utf-8"))
+        except (OSError, RuntimeError, json.JSONDecodeError):
+            journal = None
+        if (isinstance(journal, Mapping)
+                and journal.get("schema") == "mutation-journal"
+                and journal.get("version") == "v1"
+                and journal.get("phase") == "needs_recovery"
+                and journal.get("error") == _INDEX_RECOVERY_REASON):
+            return True
+    return False
+
+
+def _assert_index_recovery_authorized(root: Path, contract: Mapping[str, Any]) -> None:
+    """Re-run the projection and evidence authorization at the append boundary."""
+    try:
+        _validate_index_projection(root, contract)
+    except RuntimeIntegrityError as exc:
+        if str(exc) != _INDEX_RECOVERY_REASON:
+            raise
+    else:
+        return
+    if not _recovery_evidence_authorized(root):
+        raise RuntimeIntegrityError(
+            "INDEX recovery requires an exact recovery marker or journal"
+        )
 
 
 def _validate_state_projections(root: Path, state: Mapping[str, Any], *, check_index: bool = True, check_projection_manifest: bool = True) -> None:
@@ -1013,9 +1118,14 @@ def _validate_state_projections(root: Path, state: Mapping[str, Any], *, check_i
 
 
 def _write_state_projections(root: Path, state: Mapping[str, Any]) -> None:
-    """Refresh only projections owned by the reducer after an event commit."""
-    # state.yaml has already advanced when this function runs, so its old
-    # digest in INDEX cannot be validated until all projections are refreshed.
+    """Refresh reducer/state projections after an event commit.
+
+    INDEX is intentionally excluded here.  It is a receipt-bound derived
+    projection and is refreshed by the guarded mutation transaction only
+    after the corresponding receipt has been durably written.
+    """
+    # state.yaml has already advanced when this function runs.  INDEX remains
+    # at its pre-transaction snapshot until the receipt-bound refresh.
     _validate_state_projections(root, state, check_index=False, check_projection_manifest=False)
     task_path = root / "TASK.md"
     task_text: str | None = None
@@ -1041,7 +1151,6 @@ def _write_state_projections(root: Path, state: Mapping[str, Any]) -> None:
     if metadata_text is not None:
         _atomic_write(metadata_path, metadata_text)
     _write_projection_manifest(root, _read_contract(root), state)
-    _write_index(root, _read_contract(root))
 
 
 def bootstrap_task(root: str | Path, contract: Mapping[str, Any] | None = None, *, task_id: str | None = None,
@@ -1198,8 +1307,13 @@ def compare_and_swap(path: str | Path, expected: Any, replacement: Any) -> bool:
     return True
 
 
-def _readback_runtime_unlocked(root: str | Path) -> dict[str, Any]:
-    """Read and verify the runtime tree without changing any file."""
+def _readback_runtime_unlocked(root: str | Path, *, allow_stale_index: bool = False) -> dict[str, Any]:
+    """Read and verify the runtime tree without changing any file.
+
+    ``allow_stale_index`` is deliberately narrow: it skips only the derived
+    INDEX manifest check.  Canonical contract/event/state/receipt/evidence
+    validation and all projection-manifest checks remain fail-closed.
+    """
     root_path = _path(root)
     contract = _read_contract(root_path)
     manifest = _read_source_manifest(root_path, contract)
@@ -1239,19 +1353,34 @@ def _readback_runtime_unlocked(root: str | Path) -> dict[str, Any]:
     if not isinstance(metadata, dict) or metadata.get("task_id") != contract["task_id"] or metadata.get("contract_digest") != content_digest(contract):
         raise MetadataIntegrityError("metadata projection is stale or not bound to contract")
     projection_manifest = _read_projection_manifest(root_path, contract, state)
-    index = json.loads(index_path.read_text(encoding="utf-8"))
-    if index.get("contract_digest") != content_digest(contract):
-        raise RuntimeIntegrityError("INDEX contract digest mismatch")
-    indexed = {entry for entry in index.get("entries", [])
-               if is_canonical_task_path(root_path / entry, root_path)}
-    file_set = set(files)
-    missing_from_index = file_set - indexed
-    stale_index_entries = indexed - file_set
-    expected_digests = {entry: content_digest((root_path / entry).read_bytes()) for entry in files}
-    indexed_digests = {entry: digest for entry, digest in (index.get("digests") or {}).items()
-                       if is_canonical_task_path(root_path / entry, root_path)}
-    if stale_index_entries or missing_from_index or indexed_digests != expected_digests:
-        raise RuntimeIntegrityError("INDEX entries are stale")
+    index_error: str | None = None
+    try:
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+        if not isinstance(index, Mapping):
+            raise RuntimeIntegrityError("INDEX must be a JSON object")
+        entries = index.get("entries")
+        if not isinstance(entries, list) or any(not isinstance(entry, str) for entry in entries):
+            raise RuntimeIntegrityError("INDEX entries must be an array of strings")
+        digests = index.get("digests")
+        if not isinstance(digests, Mapping):
+            raise RuntimeIntegrityError("INDEX digests must be an object")
+        if index.get("contract_digest") != content_digest(contract):
+            raise RuntimeIntegrityError("INDEX contract digest mismatch")
+        indexed = {entry for entry in entries
+                   if is_canonical_task_path(root_path / entry, root_path)}
+        file_set = set(files)
+        missing_from_index = file_set - indexed
+        stale_index_entries = indexed - file_set
+        expected_digests = {entry: content_digest((root_path / entry).read_bytes()) for entry in files}
+        indexed_digests = {entry: digest for entry, digest in digests.items()
+                           if is_canonical_task_path(root_path / entry, root_path)}
+        if stale_index_entries or missing_from_index or indexed_digests != expected_digests:
+            raise RuntimeIntegrityError("INDEX entries are stale")
+    except (OSError, json.JSONDecodeError, RuntimeIntegrityError) as exc:
+        if not allow_stale_index:
+            raise
+        index_error = str(exc)
+        index = {}
     import re
     task_text = task_path.read_text(encoding="utf-8")
     title_match = re.search(r"^# Task:\s*(.+)$", task_text, re.MULTILINE)
@@ -1316,7 +1445,9 @@ def _readback_runtime_unlocked(root: str | Path) -> dict[str, Any]:
                                            "runtime/state/source-manifest.json": content_digest(manifest)},
               "projections": {"TASK.md": task_text,
                               "metadata": metadata,
-                              "INDEX": index}}
+                              "INDEX": index},
+              "index_valid": index_error is None,
+              "index_error": index_error}
     result["receipts"] = receipt_values
     result["projection_manifest"] = copy.deepcopy(projection_manifest)
     result["snapshot_id"] = content_digest({
@@ -1325,19 +1456,37 @@ def _readback_runtime_unlocked(root: str | Path) -> dict[str, Any]:
         "projection_manifest": projection_manifest, "index": index,
     })
     result["runtime"] = {"state": copy.deepcopy(state), "events": copy.deepcopy(events)}
-    result["needs_recovery"] = (root_path / "needs_recovery.json").is_file()
+    journal_path = root_path / ".mutation-journal.json"
+    journal_needs_recovery = False
+    if journal_path.is_file():
+        try:
+            journal_value = json.loads(journal_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            journal_needs_recovery = True
+        else:
+            journal_needs_recovery = not (
+                isinstance(journal_value, Mapping)
+                and journal_value.get("schema") == "mutation-journal"
+                and journal_value.get("version") == "v1"
+                and journal_value.get("phase") == "prepared"
+            )
+    result["needs_recovery"] = (
+        (root_path / "needs_recovery.json").is_file()
+        or journal_needs_recovery
+    )
     return result
 
 
-def readback_runtime(root: str | Path) -> dict[str, Any]:
+def readback_runtime(root: str | Path, *, allow_stale_index: bool = False) -> dict[str, Any]:
     """Return one coherent shared-lock snapshot of the canonical tree."""
     with file_read_lock(root):
-        return _readback_runtime_unlocked(root)
+        return _readback_runtime_unlocked(root, allow_stale_index=allow_stale_index)
 
 
 def readback_child_binding(parent_root: str | Path, child_root: str | Path,
                            parent_event: Mapping[str, Any], *,
-                           authorized_root: str | Path | None = None) -> dict[str, Any]:
+                           authorized_root: str | Path | None = None,
+                           allow_stale_index: bool = False) -> dict[str, Any]:
     """Verify one canonical parent ``CHILD_CREATED`` edge without discovery.
 
     The caller supplies the already-authoritative parent event and child root;
@@ -1361,7 +1510,7 @@ def readback_child_binding(parent_root: str | Path, child_root: str | Path,
     parent_binding = payload.get("parent")
     if not isinstance(child_binding, Mapping) or not isinstance(parent_binding, Mapping):
         raise RuntimeIntegrityError("parent event has no canonical child binding")
-    parent_snapshot = readback_runtime(parent)
+    parent_snapshot = readback_runtime(parent, allow_stale_index=allow_stale_index)
     parent_contract = parent_snapshot["contract"]
     if parent_event.get("task_id") != parent_contract.get("task_id"):
         raise RuntimeIntegrityError("parent event identity does not match actual parent contract")
