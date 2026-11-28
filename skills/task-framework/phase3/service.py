@@ -19,7 +19,7 @@ from phase2.mutation import MutationRejected, MutationService, _refresh_index
 from phase2.repair import repair_apply as phase2_repair_apply, reindex as phase2_reindex
 from phase2.repair import _reindex_apply_guarded, _repair_apply_guarded
 from phase2.repair import repair_check, repair_dry_run, repair_fill_plan, reindex_query
-from phase2.runtime import MetadataIntegrityError, _validated_step_briefs, readback_runtime
+from phase2.runtime import MetadataIntegrityError, _guarded_path, _validated_step_briefs, readback_runtime
 from phase2.repository import RepositoryPolicyError, prepare_repository
 from scope import iter_scoped_paths
 from phase2.validator import content_digest, validate_document, validate_policy
@@ -179,8 +179,10 @@ def _validate_evidence(root: Path, evidence: list[Any], *, task_id: str, epoch: 
             candidate.relative_to(root.resolve())
         except ValueError as exc:
             raise Phase3Error("PATH_ESCAPE", "evidence path escapes task root") from exc
+        _guarded_path(candidate, root=root, allow_missing=True, require_regular=True)
         if not candidate.is_file():
             raise Phase3Error("BLOCKED", f"evidence path does not exist: {value['path']}")
+        _guarded_path(candidate, root=root, allow_missing=False, require_regular=True)
         digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
         if digest != value["digest"] or value["readback_digest"] != digest:
             raise Phase3Error("DIGEST_MISMATCH", f"evidence digest mismatch: {value['path']}")

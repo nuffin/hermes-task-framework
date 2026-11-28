@@ -13,11 +13,11 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "task-framework"))
 
-from phase2.mutation import MutationService, _refresh_index, _restore_bytes, _snapshot_bytes
+from phase2.mutation import MutationService, _event, _refresh_index, _restore_bytes, _snapshot_bytes
 from phase2.repair import _read_json_object, repair_apply, repair_check, repair_fill_plan, reindex
 from phase3.service import GuardedMutationService, invoke
 from phase3.registry import command_contract
-from phase2.runtime import PathSecurityError, RuntimeIntegrityError, _projection_manifest_value, readback_runtime
+from phase2.runtime import EventStore, PathSecurityError, RuntimeIntegrityError, _projection_manifest_value, readback_runtime
 from phase2.validator import content_digest
 from schema.artifact import inspect_artifact_tree
 
@@ -445,4 +445,116 @@ def test_repair_inspector_rejects_symlink_aliases_without_sentinel_reads_or_writ
     with pytest.raises(PathSecurityError):
         _read_json_object(target)
     assert sentinel.read_bytes() == b"{\"secret\":\"do-not-read\"}\n"
+    assert _ordinary_bytes(root) == before
+
+
+@pytest.mark.parametrize("relative", [
+    "runtime/state/source-manifest.json",
+    "runtime/state/events.jsonl",
+    ".mutation-recovery-history.jsonl",
+])
+def test_runtime_source_event_and_recovery_history_paths_guard_before_sentinel_reads(tmp_path, monkeypatch, relative):
+    root = tmp_path / "task"
+    service = make_service(root)
+    sentinel = tmp_path / "outside-runtime-sentinel.bin"
+    sentinel.write_bytes(b"RUNTIME-SENTINEL-BYTES\n")
+    target = root / relative
+    target.unlink(missing_ok=True)
+    target.symlink_to(sentinel)
+    before = _ordinary_bytes(root)
+    _refuse_sentinel_reads(monkeypatch, sentinel)
+
+    with pytest.raises((PathSecurityError, RuntimeIntegrityError)):
+        readback_runtime(root)
+
+    assert sentinel.read_bytes() == b"RUNTIME-SENTINEL-BYTES\n"
+    assert _ordinary_bytes(root) == before
+
+
+def test_event_store_append_rejects_state_sentinel_before_initial_or_final_cas_read(tmp_path, monkeypatch):
+    root = tmp_path / "task"
+    service = make_service(root)
+    sentinel = tmp_path / "outside-state-sentinel.yaml"
+    sentinel.write_bytes(b"execution_state: OUTSIDE\n")
+    state = root / "runtime" / "state.yaml"
+    state.unlink()
+    state.symlink_to(sentinel)
+    before = _ordinary_bytes(root)
+    _refuse_sentinel_reads(monkeypatch, sentinel)
+    event = _event(
+        "repair-task", 0, "DISPATCHED",
+        {"dispatch_id": "dispatch-append", "attempt_id": "attempt-append"},
+        actor("append"),
+    )
+
+    with pytest.raises((PathSecurityError, RuntimeIntegrityError)):
+        EventStore(root).append(event, expected_revision=1)
+
+    assert sentinel.read_bytes() == b"execution_state: OUTSIDE\n"
+    assert _ordinary_bytes(root) == before
+
+
+def test_receipt_and_evidence_paths_guard_before_sentinel_reads(tmp_path, monkeypatch):
+    root = tmp_path / "task"
+    service = make_service(root)
+    receipt_path = next((root / "runtime" / "receipts").glob("*.json"))
+    receipt_sentinel = tmp_path / "outside-receipt-sentinel.json"
+    receipt_sentinel.write_bytes(b"{\"secret\":\"receipt-sentinel\"}\n")
+    receipt_path.unlink()
+    receipt_path.symlink_to(receipt_sentinel)
+    before = _ordinary_bytes(root)
+    _refuse_sentinel_reads(monkeypatch, receipt_sentinel)
+
+    with pytest.raises((PathSecurityError, RuntimeIntegrityError)):
+        readback_runtime(root)
+
+    assert receipt_sentinel.read_bytes() == b"{\"secret\":\"receipt-sentinel\"}\n"
+    assert _ordinary_bytes(root) == before
+
+    root = tmp_path / "evidence-task"
+    service = make_service(root)
+    service.dispatch(actor=actor("evidence"), expected_epoch=0,
+                     payload={"step_id": "step-1"})
+    evidence_path = root / "runtime" / "evidence" / "evidence.txt"
+    evidence_path.write_bytes(b"ordinary-evidence\n")
+    _refresh_index(root)
+    digest = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+    evidence = {
+        "schema": "evidence", "version": "v1", "evidence_id": "evidence-1",
+        "task_id": "repair-task", "step_id": "step-1", "epoch": 0,
+        "attempt_id": service.describe()["snapshot"]["state"]["attempt_id"],
+        "path": "runtime/evidence/evidence.txt", "digest": digest,
+        "readback_digest": digest, "kind": "readback",
+    }
+    service.execution_record("SUCCEEDED", actor=actor("evidence"), evidence=[evidence])
+    evidence_sentinel = tmp_path / "outside-evidence-sentinel.bin"
+    evidence_sentinel.write_bytes(b"EVIDENCE-SENTINEL-BYTES\n")
+    evidence_path.unlink()
+    evidence_path.symlink_to(evidence_sentinel)
+    before = _ordinary_bytes(root)
+    _refuse_sentinel_reads(monkeypatch, evidence_sentinel)
+
+    with pytest.raises((PathSecurityError, RuntimeIntegrityError)):
+        readback_runtime(root)
+
+    assert evidence_sentinel.read_bytes() == b"EVIDENCE-SENTINEL-BYTES\n"
+    assert _ordinary_bytes(root) == before
+
+
+@pytest.mark.parametrize("relative", ["needs_recovery.json", ".mutation-journal.json"])
+def test_repair_recovery_metadata_guards_existence_before_sentinel_reads(tmp_path, monkeypatch, relative):
+    root = tmp_path / "task"
+    make_service(root)
+    sentinel = tmp_path / "outside-recovery-sentinel.json"
+    sentinel.write_bytes(b"{\"secret\":\"recovery-sentinel\"}\n")
+    target = root / relative
+    target.unlink(missing_ok=True)
+    target.symlink_to(sentinel)
+    before = _ordinary_bytes(root)
+    _refuse_sentinel_reads(monkeypatch, sentinel)
+
+    report = repair_check(root)
+    assert report["valid"] is False
+    assert report["mutation_applied"] is False
+    assert sentinel.read_bytes() == b"{\"secret\":\"recovery-sentinel\"}\n"
     assert _ordinary_bytes(root) == before
