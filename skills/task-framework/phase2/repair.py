@@ -109,6 +109,43 @@ def _validate_root(path: Path) -> None:
         raise RuntimeIntegrityError(f"repair root must be a real directory: {path}")
 
 
+def _safe_authorized_root(path: Path) -> Path:
+    """Validate the raw authorization root before resolving it or the task root."""
+    try:
+        _guarded_path(path, allow_missing=False)
+    except PathSecurityError as exc:
+        raise RuntimeIntegrityError(str(exc)) from exc
+    if not path.is_dir():
+        raise RuntimeIntegrityError(f"authorized root must be a real directory: {path}")
+    return path.resolve()
+
+
+def _prepare_authorized_paths(
+    root: str | Path,
+    authorized_root: str | Path | None,
+) -> tuple[Path, Path, Path, Path]:
+    """Return raw and resolved paths only after both raw authorization checks pass."""
+    raw_path = Path(root).expanduser()
+    raw_authorized = (
+        Path(authorized_root).expanduser()
+        if authorized_root is not None
+        else raw_path.parent
+    )
+    # Authorization is deliberately checked first.  In particular, a
+    # symlinked authorized root must be refused before validating or resolving
+    # the task root, because the alias itself is not an authorized boundary.
+    authorized = _safe_authorized_root(raw_authorized)
+    _validate_root(raw_path)
+    path = raw_path.resolve()
+    try:
+        path.relative_to(authorized)
+    except ValueError as exc:
+        raise RuntimeIntegrityError(
+            f"repair root is outside the authorized root: {raw_path}"
+        ) from exc
+    return raw_path, raw_authorized, path, authorized
+
+
 def _root_digest(root: Path, files: tuple[str, ...] | None = None) -> str:
     names = files if files is not None else _files(root)
     return content_digest({
@@ -291,13 +328,7 @@ def repair_fill_plan(
     try:
         # Validate raw paths before resolve: resolving a supplied alias would
         # turn an unauthorized task-root symlink into a different identity.
-        _validate_root(raw_path)
-        _guarded_path(raw_authorized, allow_missing=False)
-        if not raw_authorized.is_dir():
-            raise RuntimeIntegrityError(f"authorized root must be a real directory: {raw_authorized}")
-        path = raw_path.resolve()
-        authorized = raw_authorized.resolve()
-        path.relative_to(authorized)
+        _, _, path, authorized = _prepare_authorized_paths(raw_path, raw_authorized)
     except (PathSecurityError, RuntimeIntegrityError, ValueError) as exc:
         return {
             "ok": False, "code": "TARGET_NOT_AUTHORIZED", "message": str(exc),
@@ -513,6 +544,13 @@ def _apply_plan(
     authorized_root: Path,
     operation: str,
 ) -> dict[str, Any]:
+    try:
+        _, _, root, authorized_root = _prepare_authorized_paths(root, authorized_root)
+    except (PathSecurityError, RuntimeIntegrityError, ValueError) as exc:
+        return {
+            "ok": False, "code": "TARGET_NOT_AUTHORIZED", "message": str(exc),
+            "mutation_applied": False, "readback": False, "write_set": [],
+        }
     candidate, error = _plan_digest(plan, plan_digest)
     if error:
         return {"ok": False, "code": error, "mutation_applied": False, "readback": False, "write_set": []}
@@ -688,12 +726,16 @@ def repair_dry_run(root: str | Path, plan: Mapping[str, Any], plan_digest: str) 
     supplied = value.pop("plan_digest", None)
     raw_path = Path(root).expanduser()
     try:
-        _validate_root(raw_path)
-        path = raw_path.resolve()
-    except (PathSecurityError, RuntimeIntegrityError) as exc:
+        raw_authorized = Path(value.get("authorized_root", raw_path.parent)).expanduser()
+        _, _, path, authorized = _prepare_authorized_paths(raw_path, raw_authorized)
+    except (PathSecurityError, RuntimeIntegrityError, ValueError) as exc:
         return {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "message": str(exc), "mutation_applied": False, "readback": False, "write_set": []}
     current = repair_check(path)
-    if supplied != plan_digest or content_digest(value) != plan_digest or value.get("root") != str(path) or value.get("root_digest") != current.get("root_digest") or value.get("source_report_digest") != content_digest(current):
+    if (supplied != plan_digest or content_digest(value) != plan_digest
+            or value.get("root") != str(path)
+            or value.get("authorized_root") != str(authorized)
+            or value.get("root_digest") != current.get("root_digest")
+            or value.get("source_report_digest") != content_digest(current)):
         return {"ok": False, "code": "DIGEST_MISMATCH", "mutation_applied": False, "readback": False, "write_set": []}
     return {"ok": True, "code": "OK", "mode": "DRY_RUN", "plan_digest": plan_digest, "write_set": copy.deepcopy(value.get("write_set", [])), "current": current, "mutation_applied": False, "readback": True}
 
@@ -709,16 +751,17 @@ def _repair_apply_guarded(
 ) -> dict[str, Any]:
     path = Path(root).expanduser()
     try:
-        _validate_root(path)
-    except RuntimeIntegrityError as exc:
+        _, _, path, authorized = _prepare_authorized_paths(path, authorized_root)
+    except (PathSecurityError, RuntimeIntegrityError, ValueError) as exc:
         return {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "message": str(exc), "mutation_applied": False, "readback": False, "write_set": []}
     # Keep the old low-level compatibility refusal.  The guarded Phase 3
     # service is the only public writer and must supply a complete actor.
     if not _actor_complete(actor):
         return {"ok": False, "code": NOT_IMPLEMENTED, "message": "repair-apply requires the guarded service actor identity", "mutation_applied": False, "readback": True, "write_set": []}
+    actor_value: dict[str, Any] = dict(actor or {})
     return _apply_plan(
         path, plan=plan or {}, plan_digest=plan_digest or "", approval=approval,
-        actor=dict(actor), authorized_root=Path(authorized_root).expanduser().resolve() if authorized_root is not None else path.parent,
+        actor=actor_value, authorized_root=authorized,
         operation="repair-apply",
     )
 
@@ -742,14 +785,6 @@ def repair_apply(
 ) -> dict[str, Any]:
     """Apply an exact guarded repair plan through the public W entrypoint."""
     path = Path(root).expanduser()
-    try:
-        _validate_root(path)
-    except RuntimeIntegrityError as exc:
-        return _public_command_result(
-            {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "message": str(exc),
-             "mutation_applied": False, "readback": False, "write_set": []},
-            "repair-apply", "W",
-        )
     return _public_command_result(
         _repair_apply_guarded(
             path, plan=plan, plan_digest=plan_digest, approval=approval,
@@ -782,16 +817,17 @@ def _reindex_apply_guarded(
                 "message": "Q-mode reindex is query-only; use mode='W' for apply",
                 "mutation_applied": False, "readback": True, "write_set": []}
     try:
-        _validate_root(path)
-    except RuntimeIntegrityError as exc:
+        _, _, path, authorized = _prepare_authorized_paths(path, authorized_root)
+    except (PathSecurityError, RuntimeIntegrityError, ValueError) as exc:
         return {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "message": str(exc), "mode": mode, "mutation_applied": False, "readback": False, "write_set": []}
     if normalized_mode == "Q" and not apply:
         return reindex_query(path)
     if not _actor_complete(actor):
         return {"ok": False, "code": NOT_IMPLEMENTED, "mode": mode, "message": "reindex-apply requires the guarded service actor identity", "mutation_applied": False, "readback": True, "write_set": []}
+    actor_value: dict[str, Any] = dict(actor or {})
     return _apply_plan(
         path, plan=plan or {}, plan_digest=plan_digest or "", approval=approval,
-        actor=dict(actor), authorized_root=Path(authorized_root).expanduser().resolve() if authorized_root is not None else path.parent,
+        actor=actor_value, authorized_root=authorized,
         operation="reindex-apply",
     )
 
@@ -799,14 +835,6 @@ def _reindex_apply_guarded(
 def reindex(root: str | Path, *, mode: str = "Q", apply: bool = False, **kwargs: Any) -> dict[str, Any]:
     """Preserve Q-mode query behavior and route W-mode through guarded apply."""
     path = Path(root).expanduser()
-    try:
-        _validate_root(path)
-    except RuntimeIntegrityError as exc:
-        return _public_command_result(
-            {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "mode": mode,
-             "message": str(exc), "mutation_applied": False,
-             "readback": False, "write_set": []}, "reindex", mode,
-        )
     normalized_mode = mode.upper()
     if normalized_mode == "Q" and apply:
         return _public_command_result(

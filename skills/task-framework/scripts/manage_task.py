@@ -615,6 +615,8 @@ def cmd_reindex():
     try:
         # Guard the configured root before is_file/exists or scoped traversal.
         _guarded_path(root, allow_missing=True)
+        if root.exists() and not root.is_dir():
+            raise PathSecurityError(f"configured task root must be a directory: {root}")
     except PathSecurityError as exc:
         return _phase3_emit({
             "schema": "error-result", "version": "v1", "ok": False,
