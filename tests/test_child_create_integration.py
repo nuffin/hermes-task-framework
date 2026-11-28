@@ -256,3 +256,34 @@ def test_multi_tree_journal_blocks_after_post_fact_failure(tmp_path, monkeypatch
     with pytest.raises(MutationRejected) as failure:
         service.child_create(request("parent", "other", 1, request_id="other"), actor=ACTOR)
     assert failure.value.code == "BLOCKED"
+
+
+def test_child_fact_failure_before_parent_event_preserves_journal_and_blocks(tmp_path, monkeypatch):
+    root = tmp_path / "parent"
+    service = MutationService(root, authorized_root=tmp_path)
+    service.bootstrap(contract("parent"), actor=ACTOR)
+
+    from phase2 import receipts as receipts_module
+
+    original_write = receipts_module.ReceiptStore.write
+
+    def fail_child_receipt(self, receipt):
+        if self.root.parent.name == "subtasks":
+            raise RuntimeError("injected child receipt failure")
+        return original_write(self, receipt)
+
+    monkeypatch.setattr(receipts_module.ReceiptStore, "write", fail_child_receipt)
+    with pytest.raises(RuntimeError, match="injected child receipt failure"):
+        service.child_create(request("parent", "child", 1), actor=ACTOR)
+
+    child_root = child_dir(root)
+    assert (child_root / "runtime" / "state" / "events.jsonl").read_bytes()
+    assert (child_root / "needs_recovery.json").is_file()
+    journal_path = root / ".child-create-journal.json"
+    assert journal_path.is_file()
+    assert json.loads(journal_path.read_text(encoding="utf-8"))["phase"] == "needs_recovery"
+    assert (root / "needs_recovery.json").is_file()
+
+    with pytest.raises(MutationRejected) as failure:
+        service.child_create(request("parent", "other", 1, request_id="other"), actor=ACTOR)
+    assert failure.value.code == "BLOCKED"

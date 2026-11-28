@@ -227,7 +227,7 @@ def _snapshot_bytes(root: Path) -> dict[str, bytes]:
 def _restore_bytes(root: Path, snapshot: Mapping[str, bytes]) -> None:
     if root.exists():
         for path in sorted(root.rglob("*"), reverse=True):
-            if path.is_file() and path.name not in {_JOURNAL, _RECOVERY}:
+            if path.is_file() and path.name not in {_JOURNAL, _CHILD_JOURNAL, _RECOVERY}:
                 path.unlink()
             elif path.is_dir() and not any(path.iterdir()):
                 path.rmdir()
@@ -311,7 +311,23 @@ def _transaction(root: Path, action, *, allow_child_journal: bool = False):
             return result
         except BaseException as exc:
             event_after = event_path.read_bytes() if event_path.is_file() else b""
-            if isinstance(exc, MetadataIntegrityError):
+            # A child-create action can have durably committed a child event
+            # while the parent event is still unchanged.  Do not let the
+            # ordinary single-tree rollback erase that evidence or the
+            # multi-tree journal; preserve both facts and block the scope.
+            child_journal_path = _child_journal_path(root)
+            if child_journal_path.is_file():
+                _journal(root, {
+                    "schema": "mutation-journal", "version": "v1",
+                    "phase": "needs_recovery", "root": str(root),
+                    "before_digest": before_digest, "error": str(exc),
+                    "child_create_journal": str(child_journal_path),
+                })
+                _atomic_write(root / _RECOVERY, json.dumps({
+                    "schema": "recovery", "version": "v1", "needs_recovery": True,
+                    "error": str(exc), "child_create_journal": str(child_journal_path),
+                }, sort_keys=True) + "\n")
+            elif isinstance(exc, MetadataIntegrityError):
                 # A malformed projection is itself durable evidence that the
                 # tree cannot be trusted. Preserve every original byte, then
                 # block all subsequent writes until an explicit recovery path
