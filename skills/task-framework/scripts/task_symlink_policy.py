@@ -62,7 +62,7 @@ def _eligible_symlinks(tasks_root: Path) -> list[tuple[Path, Path]]:
         )
         candidates = [root / item.decode(errors="surrogateescape") for item in output.split(b"\0") if item]
     except (OSError, subprocess.CalledProcessError):
-        candidates = list(root.rglob("*"))
+        candidates = list(iter_scoped_paths(root))
     entries: list[tuple[Path, Path]] = []
     for path in candidates:
         if not path.is_symlink():

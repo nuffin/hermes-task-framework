@@ -7,8 +7,10 @@ writes external checkout trees.
 """
 from __future__ import annotations
 
+import base64
 import copy
 import json
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,6 +36,7 @@ from .validator import canonicalize, content_digest
 NOT_IMPLEMENTED = "NOT_IMPLEMENTED"
 _JOURNAL = ".mutation-journal.json"
 _RECOVERY = "needs_recovery.json"
+_RECOVERY_HISTORY = ".mutation-recovery-history.jsonl"
 _CHILD_JOURNAL = ".child-create-journal.json"
 _ALLOWED_PROJECTION_PATHS = frozenset({"INDEX", "runtime/state/projection-manifest.json"})
 _EXTERNAL_PARTS = frozenset({"worktrees", "repos", "repositories"})
@@ -78,7 +81,7 @@ def _files(root: Path) -> tuple[str, ...]:
         relative = path.relative_to(root)
         if (
             not path.is_file()
-            or path.name in {_JOURNAL, _CHILD_JOURNAL, _RECOVERY}
+            or path.name in {_JOURNAL, _CHILD_JOURNAL, _RECOVERY, _RECOVERY_HISTORY}
             or path.name.endswith(".lock")
         ):
             continue
@@ -425,6 +428,36 @@ def _remove_recovery_file(root: Path, relative: str, expected: str | None) -> No
         target.unlink()
 
 
+def _preserve_recovery_record(root: Path, relative: str, *, stage: str) -> None:
+    """Append the exact prior recovery record before replacing or deleting it."""
+    source = root / relative
+    if source.is_symlink():
+        raise RuntimeIntegrityError(f"symlink recovery record refused: {source}")
+    if not source.exists():
+        return
+    assert_safe_path(source, root=root, allow_missing=False, require_regular=True)
+    raw = source.read_bytes()
+    entry: dict[str, Any] = {
+        "schema": "mutation-recovery-history", "version": "v1",
+        "stage": stage, "path": relative,
+        "raw_base64": base64.b64encode(raw).decode("ascii"),
+        "raw_digest": content_digest(raw),
+    }
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        parsed = None
+    if isinstance(parsed, dict):
+        entry["record"] = copy.deepcopy(parsed)
+        entry["record_digest"] = content_digest(parsed)
+    history = root / _RECOVERY_HISTORY
+    assert_safe_path(history, root=root, allow_missing=True, require_regular=True)
+    with history.open("ab") as handle:
+        handle.write((canonicalize(entry) + "\n").encode("utf-8"))
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
 def _apply_plan(
     root: Path,
     *,
@@ -504,6 +537,8 @@ def _apply_plan(
                 "previous_recovery_digest": _digest_path(root, _RECOVERY),
             }
             try:
+                _preserve_recovery_record(root, _JOURNAL, stage="before-apply")
+                _preserve_recovery_record(root, _RECOVERY, stage="before-apply")
                 _atomic_write(journal_path, canonicalize(journal_value) + "\n")
                 if any(a["path"] == "runtime/state/projection-manifest.json" for a in write_set):
                     _atomic_write(root / "runtime/state/projection-manifest.json", _projection_bytes(expected_manifest))
@@ -580,6 +615,8 @@ def _apply_plan(
                     "error": str(exc), "operation": operation, "plan_digest": plan_digest,
                 }
                 try:
+                    _preserve_recovery_record(root, _RECOVERY, stage="before-failure-marker")
+                    _preserve_recovery_record(root, _JOURNAL, stage="before-failure-journal")
                     _atomic_write(root / _RECOVERY, canonicalize(failure) + "\n")
                     journal_value["phase"] = "needs_recovery"
                     journal_value["error"] = str(exc)
@@ -630,6 +667,14 @@ def _repair_apply_guarded(
     )
 
 
+def _public_command_result(value: Mapping[str, Any], command: str, mode: str) -> dict[str, Any]:
+    result = dict(value)
+    result.setdefault("command", command)
+    result.setdefault("mode", mode)
+    result.setdefault("exit_code", 0 if result.get("ok") else 1)
+    return result
+
+
 def repair_apply(
     root: str | Path,
     *,
@@ -639,10 +684,23 @@ def repair_apply(
     actor: Mapping[str, Any] | None = None,
     authorized_root: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Refuse the legacy low-level writer; Phase 3 is the guarded entrypoint."""
-    return {"ok": False, "code": NOT_IMPLEMENTED,
-            "message": "repair-apply requires the guarded Phase 3 service actor identity",
-            "mutation_applied": False, "readback": True, "write_set": []}
+    """Apply an exact guarded repair plan through the public W entrypoint."""
+    path = Path(root).expanduser()
+    try:
+        _validate_root(path)
+    except RuntimeIntegrityError as exc:
+        return _public_command_result(
+            {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "message": str(exc),
+             "mutation_applied": False, "readback": False, "write_set": []},
+            "repair-apply", "W",
+        )
+    return _public_command_result(
+        _repair_apply_guarded(
+            path, plan=plan, plan_digest=plan_digest, approval=approval,
+            actor=actor, authorized_root=authorized_root,
+        ),
+        "repair-apply", "W",
+    )
 
 
 def reindex_query(root: str | Path) -> dict[str, Any]:
@@ -678,17 +736,22 @@ def _reindex_apply_guarded(
 
 
 def reindex(root: str | Path, *, mode: str = "Q", apply: bool = False, **kwargs: Any) -> dict[str, Any]:
-    """Preserve Q-mode query behavior and refuse direct W-mode writes."""
+    """Preserve Q-mode query behavior and route W-mode through guarded apply."""
     path = Path(root).expanduser()
     try:
         _validate_root(path)
     except RuntimeIntegrityError as exc:
-        return {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "mode": mode, "message": str(exc), "mutation_applied": False, "readback": False, "write_set": []}
+        return _public_command_result(
+            {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "mode": mode,
+             "message": str(exc), "mutation_applied": False,
+             "readback": False, "write_set": []}, "reindex", mode,
+        )
     if mode.upper() == "Q" and not apply:
         return reindex_query(path)
-    return {"ok": False, "code": NOT_IMPLEMENTED, "mode": mode,
-            "message": "reindex-apply requires the guarded Phase 3 service actor identity",
-            "mutation_applied": False, "readback": True, "write_set": []}
+    result = _reindex_apply_guarded(
+        path, mode=mode.upper(), apply=True, **kwargs,
+    )
+    return _public_command_result(result, "reindex-apply", "W")
 
 
 __all__ = [
