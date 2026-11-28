@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -10,6 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "task-framework"))
 
 from phase2.mutation import MutationRejected, MutationService
+from phase2.runtime import readback_child_binding
+from phase2.validator import content_digest
 from phase3.cli import build_parser
 from phase3.registry import COMMANDS
 
@@ -76,7 +79,11 @@ def test_depth_guard_is_zero_write_then_authorized_nested_create_succeeds(tmp_pa
     service.bootstrap(contract("parent"), actor=ACTOR)
     first = service.child_create(request("parent", "child", 1), actor=ACTOR)
     child_root = child_dir(root)
-    nested = MutationService(child_root, authorized_root=tmp_path)
+    nested = MutationService(
+        child_root,
+        authorized_root=tmp_path,
+        authorization_verifier=lambda value: value["authorized_input_id"] == "authorization-1",
+    )
     before = sorted(str(path.relative_to(child_root)) for path in child_root.rglob("*"))
 
     with pytest.raises(MutationRejected) as failure:
@@ -138,3 +145,114 @@ def test_cli_registry_parity_includes_one_child_create_operation():
     assert choices == {name for name, spec in COMMANDS.items() if spec.cli_available}
     assert "child-create" in choices
     assert "child-of-child-create" not in choices
+
+
+def test_duplicate_child_identity_with_new_request_id_is_zero_write(tmp_path):
+    root = tmp_path / "parent"
+    service = MutationService(root, authorized_root=tmp_path)
+    service.bootstrap(contract("parent"), actor=ACTOR)
+    service.child_create(request("parent", "child", 1), actor=ACTOR)
+    before_events = (root / "runtime" / "state" / "events.jsonl").read_bytes()
+    before_children = sorted(path.name for path in (root / "subtasks").iterdir())
+    with pytest.raises(MutationRejected) as failure:
+        service.child_create(request("parent", "child", 2, request_id="request-new"), actor=ACTOR)
+    assert failure.value.code == "CHILD_DESTINATION_CONFLICT"
+    assert (root / "runtime" / "state" / "events.jsonl").read_bytes() == before_events
+    assert sorted(path.name for path in (root / "subtasks").iterdir()) == before_children
+
+
+def test_authorization_source_is_required_for_deeper_replay_and_write(tmp_path):
+    root = tmp_path / "parent"
+    service = MutationService(root, authorized_root=tmp_path)
+    service.bootstrap(contract("parent"), actor=ACTOR)
+    service.child_create(request("parent", "child", 1), actor=ACTOR)
+    child_root = child_dir(root)
+    marker = {
+        "schema": "child-depth-confirmation", "version": "v1",
+        "kind": "explicit-current-confirmation", "confirmed": True,
+        "confirmation_id": "confirmation-1", "authorized_input_id": "authorization-1",
+        "parent_task_id": "child", "parent_epoch": 0, "parent_revision": 1,
+        "confirmed_depth": 2,
+    }
+    nested = MutationService(child_root, authorized_root=tmp_path)
+    with pytest.raises(MutationRejected) as failure:
+        nested.child_create(request("child", "grandchild", 1, confirmation=marker), actor=ACTOR)
+    assert failure.value.code == "AUTHORIZATION_UNAVAILABLE"
+    assert not (child_root / "subtasks").exists()
+
+
+def test_symlinked_authorized_root_parent_and_destination_are_refused(tmp_path):
+    root = tmp_path / "parent"
+    service = MutationService(root, authorized_root=tmp_path)
+    service.bootstrap(contract("parent"), actor=ACTOR)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    authorized_link = tmp_path / "authorized-link"
+    os.symlink(tmp_path, authorized_link)
+    with pytest.raises(MutationRejected) as failure:
+        MutationService(root, authorized_root=authorized_link).child_create(
+            request("parent", "child", 1), actor=ACTOR
+        )
+    assert failure.value.code == "PATH_ESCAPE"
+    parent_link = tmp_path / "parent-link"
+    os.symlink(root, parent_link)
+    with pytest.raises(Exception):
+        MutationService(parent_link, authorized_root=tmp_path).child_create(
+            request("parent", "child", 1), actor=ACTOR
+        )
+    link_id = "child-link-" + content_digest({
+        "request_id": "request-child", "parent_task_id": "parent", "child_task_id": "child"
+    })[:24]
+    destination = root / "subtasks" / ("child-child-" + link_id[-6:])
+    (root / "subtasks").mkdir()
+    os.symlink(outside, destination)
+    with pytest.raises(MutationRejected) as failure:
+        service.child_create(request("parent", "child", 1), actor=ACTOR)
+    assert failure.value.code in {"PATH_ESCAPE", "BLOCKED"}
+    assert not any(outside.iterdir())
+
+
+def test_bidirectional_readback_rejects_child_tamper_and_receipt_tamper(tmp_path):
+    root = tmp_path / "parent"
+    service = MutationService(root, authorized_root=tmp_path)
+    service.bootstrap(contract("parent"), actor=ACTOR)
+    result = service.child_create(request("parent", "child", 1), actor=ACTOR)
+    child_root = child_dir(root)
+    child_contract_path = child_root / "task-contract.yaml"
+    child_contract = json.loads(json.dumps(result["child"]["contract"]))
+    child_contract["parent_link_id"] = "tampered-link"
+    child_contract_path.write_text("\n".join(f"{key}: {json.dumps(value)}" for key, value in child_contract.items()) + "\n", encoding="utf-8")
+    with pytest.raises(Exception):
+        readback_child_binding(root, child_root, result["event"], authorized_root=tmp_path)
+
+    # A separately tampered receipt is also a blocked canonical readback, not a replay success.
+    receipt_path = next(
+        path for path in root.joinpath("runtime", "receipts").glob("*.json")
+        if json.loads(path.read_text(encoding="utf-8")).get("kind") == "child-create"
+    )
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    receipt["result"]["readback"]["binding_verified"] = False
+    receipt_path.write_text(json.dumps(receipt, sort_keys=True) + "\n", encoding="utf-8")
+    with pytest.raises(MutationRejected) as failure:
+        service.child_create(request("parent", "child", 1), actor=ACTOR)
+    assert failure.value.code == "BLOCKED"
+
+
+def test_multi_tree_journal_blocks_after_post_fact_failure(tmp_path, monkeypatch):
+    root = tmp_path / "parent"
+    service = MutationService(root, authorized_root=tmp_path)
+    service.bootstrap(contract("parent"), actor=ACTOR)
+    import phase2.mutation as mutation_module
+    monkeypatch.setattr(
+        mutation_module,
+        "readback_child_binding",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("injected readback failure")),
+    )
+    with pytest.raises(RuntimeError):
+        service.child_create(request("parent", "child", 1), actor=ACTOR)
+    journal = json.loads((root / ".child-create-journal.json").read_text(encoding="utf-8"))
+    assert journal["phase"] == "needs_recovery"
+    assert (root / "needs_recovery.json").is_file()
+    with pytest.raises(MutationRejected) as failure:
+        service.child_create(request("parent", "other", 1, request_id="other"), actor=ACTOR)
+    assert failure.value.code == "BLOCKED"

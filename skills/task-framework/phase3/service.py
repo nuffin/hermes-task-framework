@@ -219,7 +219,8 @@ def _quarantine(code: str, message: str, *, value: Mapping[str, Any], state: Map
 class GuardedMutationService:
     """Single guarded API for canonical task mutations and read-only queries."""
 
-    def __init__(self, root: str | Path, *, authorized_root: str | Path | None = None) -> None:
+    def __init__(self, root: str | Path, *, authorized_root: str | Path | None = None,
+                 authorization_verifier: Callable[[Mapping[str, Any]], bool] | None = None) -> None:
         raw_root = Path(root).expanduser()
         if raw_root.is_symlink() or any(parent.is_symlink() for parent in (raw_root, *raw_root.parents)):
             raise Phase3Error("TARGET_NOT_AUTHORIZED", "task root path contains a symlink")
@@ -235,7 +236,10 @@ class GuardedMutationService:
             self.root.relative_to(self.authorized_root)
         except ValueError as exc:
             raise Phase3Error("TARGET_NOT_AUTHORIZED", "task root is outside the authorized root") from exc
-        self.core = MutationService(self.root, authorized_root=self.authorized_root)
+        self.core = MutationService(
+            self.root, authorized_root=self.authorized_root,
+            authorization_verifier=authorization_verifier,
+        )
 
     def _identity(self, actor: Mapping[str, Any]) -> dict[str, Any]:
         value = _actor(actor)

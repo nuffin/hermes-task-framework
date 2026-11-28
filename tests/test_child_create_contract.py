@@ -39,6 +39,18 @@ def test_child_create_request_is_strict_and_rejects_derived_paths():
         validate({**value, "depth_confirmation": {"schema": "child-depth-confirmation"}}, "child-create-request")
 
 
+def test_child_step_briefs_require_contract_order():
+    value = request()
+    value["child_contract"]["steps"] = ["first", "second"]
+    brief = lambda step_id: {
+        "step_id": step_id, "title": step_id, "objective": "do " + step_id,
+        "inputs": ["input"], "outputs": ["output"], "acceptance": ["accepted"],
+    }
+    value["child_step_briefs"] = [brief("second"), brief("first")]
+    with pytest.raises(ValidationError, match="order"):
+        validate(value, "child-create-request")
+
+
 def test_child_create_commits_bidirectional_binding_and_replays(tmp_path):
     root = tmp_path / "parent"
     service = MutationService(root)

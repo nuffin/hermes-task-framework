@@ -226,6 +226,8 @@ def _child_create_request(data: Mapping[str, Any]) -> None:
         seen.append(entry["step_id"])
         _step_brief_schema({"objective": entry["objective"], "inputs": entry["inputs"],
                             "outputs": entry["outputs"], "acceptance": entry["acceptance"]})
+    if seen != expected:
+        raise ValidationError("child_step_briefs order must match child contract steps")
     marker = data.get("depth_confirmation")
     if marker is not None:
         _depth_confirmation(marker)

@@ -166,7 +166,7 @@ def describe_path(task_dir: Path) -> dict:
             expected_child_relpath = child_path.relative_to(authorized_root).as_posix()
             if payload["child"].get("root_relpath") != expected_child_relpath:
                 continue
-            readback_child_binding(task_dir, child_path, event)
+            readback_child_binding(task_dir, child_path, event, authorized_root=authorized_root)
         except (OSError, RuntimeError, ValueError):
             continue
         children.append({"hash": manage_task._task_hash_from_dir(child) or child_contract.get("task_id"),

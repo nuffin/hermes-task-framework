@@ -943,7 +943,7 @@ def _validated_step_briefs(contract: Mapping[str, Any], step_entries: list[Any] 
 
 
 def _write_index(root: Path, contract: Mapping[str, Any]) -> None:
-    files = sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file() and p.name != "INDEX" and p.name not in {".mutation-journal.json", "needs_recovery.json"} and not p.name.endswith(".lock") and "subtasks" not in p.relative_to(root).parts)
+    files = sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file() and p.name != "INDEX" and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json"} and not p.name.endswith(".lock") and "subtasks" not in p.relative_to(root).parts)
     index = {"contract_digest": content_digest(contract), "entries": files,
              "digests": {entry: content_digest((root / entry).read_bytes()) for entry in files}}
     _atomic_write(root / "INDEX", canonicalize(index) + "\n")
@@ -964,8 +964,8 @@ def _validate_index_projection(root: Path, contract: Mapping[str, Any]) -> None:
     except (OSError, json.JSONDecodeError) as exc:
         raise RuntimeIntegrityError(f"invalid INDEX projection: {exc}") from exc
     expected = sorted(str(p.relative_to(root)) for p in root.rglob("*")
-                      if p.is_file() and p.name != "INDEX"
-                      and p.name not in {".mutation-journal.json", "needs_recovery.json"}
+                      if p.is_file()
+                      and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json"}
                       and not p.name.endswith(".lock") and "subtasks" not in p.relative_to(root).parts)
     if index.get("contract_digest") != content_digest(contract):
         raise RuntimeIntegrityError("INDEX contract digest mismatch")
@@ -1045,7 +1045,7 @@ def bootstrap_task(root: str | Path, contract: Mapping[str, Any] | None = None, 
     assert_safe_path(root_path, allow_missing=True)
     if root_path.is_symlink():
         raise RuntimeIntegrityError(f"task root symlink refused: {root_path}")
-    if root_path.exists() and any(p.name not in {".mutation-journal.json", "needs_recovery.json"} for p in root_path.iterdir()):
+    if root_path.exists() and any(p.name not in {".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json"} for p in root_path.iterdir()):
         raise RuntimeIntegrityError(f"task root is not empty: {root_path}")
     step_entries = list(steps) if steps is not None else None
     contract_value = _normalize_contract(contract, task_id=task_id, title=title, description=description, steps=step_entries)
@@ -1214,7 +1214,11 @@ def _readback_runtime_unlocked(root: str | Path) -> dict[str, Any]:
         if brief.get("task_id") != contract["task_id"] or brief.get("step_id") != step_id:
             raise RuntimeIntegrityError(f"step brief binding mismatch: {step_id}")
         steps[step_id] = brief
-    files = sorted(str(p.relative_to(root_path)) for p in root_path.rglob("*") if p.is_file() and p.name != "INDEX" and not p.name.endswith(".lock") and p.name not in {".mutation-journal.json", "needs_recovery.json"} and "subtasks" not in p.relative_to(root_path).parts)
+    files = sorted(str(p.relative_to(root_path)) for p in root_path.rglob("*")
+                   if p.is_file()
+                   and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json"}
+                   and not p.name.endswith(".lock")
+                   and "subtasks" not in p.relative_to(root_path).parts)
     task_path = root_path / "TASK.md"
     metadata_path = root_path / "metadata"
     index_path = root_path / "INDEX"
@@ -1321,7 +1325,8 @@ def readback_runtime(root: str | Path) -> dict[str, Any]:
 
 
 def readback_child_binding(parent_root: str | Path, child_root: str | Path,
-                           parent_event: Mapping[str, Any]) -> dict[str, Any]:
+                           parent_event: Mapping[str, Any], *,
+                           authorized_root: str | Path | None = None) -> dict[str, Any]:
     """Verify one canonical parent ``CHILD_CREATED`` edge without discovery.
 
     The caller supplies the already-authoritative parent event and child root;
@@ -1329,22 +1334,52 @@ def readback_child_binding(parent_root: str | Path, child_root: str | Path,
     """
     parent = assert_safe_path(parent_root, allow_missing=False)
     child = assert_safe_path(child_root, allow_missing=False)
+    authorized = None
+    if authorized_root is not None:
+        authorized = assert_safe_path(authorized_root, allow_missing=False)
+        parent = assert_safe_path(parent, root=authorized, allow_missing=False)
+        child = assert_safe_path(child, root=authorized, allow_missing=False)
     if not parent.is_dir() or not child.is_dir() or child.parent != parent / "subtasks":
         raise PathSecurityError("child root is not a direct parent/subtasks descendant")
-    payload = parent_event.get("payload") if isinstance(parent_event, Mapping) else None
+    if not isinstance(parent_event, Mapping):
+        raise RuntimeIntegrityError("parent event is not a mapping")
+    payload = parent_event.get("payload")
     if parent_event.get("event_type") != "CHILD_CREATED" or not isinstance(payload, Mapping):
         raise RuntimeIntegrityError("parent event is not CHILD_CREATED")
     child_binding = payload.get("child")
     parent_binding = payload.get("parent")
     if not isinstance(child_binding, Mapping) or not isinstance(parent_binding, Mapping):
         raise RuntimeIntegrityError("parent event has no canonical child binding")
+    parent_snapshot = readback_runtime(parent)
+    parent_contract = parent_snapshot["contract"]
+    if parent_event.get("task_id") != parent_contract.get("task_id"):
+        raise RuntimeIntegrityError("parent event identity does not match actual parent contract")
+    if parent_binding.get("task_id") != parent_contract.get("task_id"):
+        raise RuntimeIntegrityError("parent binding identity does not match actual parent contract")
+    if sum(content_digest(event) == content_digest(parent_event)
+           for event in parent_snapshot.get("events", [])) != 1:
+        raise RuntimeIntegrityError("parent event is not the unique canonical event in the parent root")
+    if parent_event.get("epoch") != parent_binding.get("epoch"):
+        raise RuntimeIntegrityError("parent event epoch does not match its binding")
+    if parent_binding.get("revision_after") != parent_binding.get("revision_before", -1) + 1:
+        raise RuntimeIntegrityError("parent event revision binding is not a single CAS step")
+    if authorized is not None:
+        parent_relpath = parent.relative_to(authorized).as_posix()
+        child_relpath = child.relative_to(authorized).as_posix()
+        if parent_binding.get("root_relpath") != parent_relpath:
+            raise RuntimeIntegrityError("parent event root does not match actual parent root")
+        if child_binding.get("root_relpath") != child_relpath:
+            raise RuntimeIntegrityError("child event root does not match actual child root")
     child_snapshot = readback_runtime(child)
     contract = child_snapshot["contract"]
     if contract.get("task_id") != child_binding.get("task_id"):
         raise RuntimeIntegrityError("child task identity does not match parent event")
-    for key in ("parent_task_id", "parent_link_id", "parent_epoch", "parent_revision", "depth"):
+    if child_binding.get("epoch") != contract.get("epoch"):
+        raise RuntimeIntegrityError("child event epoch does not match child contract")
+    for key in ("parent_task_id", "parent_root_relpath", "parent_link_id", "parent_epoch", "parent_revision", "depth"):
         expected = {
             "parent_task_id": parent_binding.get("task_id"),
+            "parent_root_relpath": parent_binding.get("root_relpath"),
             "parent_link_id": payload.get("parent_link_id"),
             "parent_epoch": parent_binding.get("epoch"),
             "parent_revision": parent_binding.get("revision_before"),
@@ -1359,14 +1394,19 @@ def readback_child_binding(parent_root: str | Path, child_root: str | Path,
     if not events or events[0].get("event_type") != "CREATED":
         raise RuntimeIntegrityError("child event stream must start with CREATED")
     created = events[0]
+    if created.get("task_id") != contract.get("task_id") or created.get("epoch") != contract.get("epoch"):
+        raise RuntimeIntegrityError("child CREATED identity does not match child contract")
     created_payload = created.get("payload") or {}
-    for key, expected in (("parent_link_id", payload.get("parent_link_id")),
+    for key, expected in (("parent_root_relpath", parent_binding.get("root_relpath")),
+                          ("parent_link_id", payload.get("parent_link_id")),
                           ("parent_task_id", parent_binding.get("task_id")),
                           ("parent_epoch", parent_binding.get("epoch")),
                           ("parent_revision", parent_binding.get("revision_before")),
                           ("depth", child_binding.get("depth"))):
         if created_payload.get(key) != expected:
             raise RuntimeIntegrityError(f"child CREATED binding mismatch: {key}")
+    if created.get("actor", {}) != parent_event.get("actor", {}):
+        raise RuntimeIntegrityError("parent and child actors do not agree")
     created_digest = content_digest(created)
     if created_digest != child_binding.get("created_event_digest") or created.get("source_digest") != child_binding.get("created_event_source_digest"):
         raise RuntimeIntegrityError("child CREATED digest does not match parent event")

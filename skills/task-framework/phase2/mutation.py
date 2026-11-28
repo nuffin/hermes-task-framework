@@ -11,7 +11,7 @@ import datetime as dt
 import json
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .contracts import exit_code_for, result_exit
 from .receipts import ReceiptStore, build_receipt, error_result
@@ -109,7 +109,7 @@ def _replay_identity(event: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _refresh_index(root: Path) -> None:
-    entries = sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file() and p.name != "INDEX" and p.name != ".mutation-journal.json" and p.name != "needs_recovery.json" and ".runtime.lock" not in str(p) and "subtasks" not in p.relative_to(root).parts)
+    entries = sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file() and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json"} and ".runtime.lock" not in str(p) and "subtasks" not in p.relative_to(root).parts)
     contract = validate_document("task-contract", (root / "task-contract.yaml").read_text(encoding="utf-8"))
     value = {"contract_digest": content_digest(contract), "entries": entries,
              "digests": {entry: content_digest((root / entry).read_bytes()) for entry in entries}}
@@ -119,6 +119,99 @@ def _refresh_index(root: Path) -> None:
 
 _JOURNAL = ".mutation-journal.json"
 _RECOVERY = "needs_recovery.json"
+_CHILD_JOURNAL = ".child-create-journal.json"
+
+
+def _scope_root(root: Path) -> Path:
+    """Return the top-level canonical task tree shared by nested children."""
+    scope = root
+    while scope.parent.name == "subtasks":
+        scope = scope.parent.parent
+    return scope
+
+
+def _child_journal_path(root: Path) -> Path:
+    return _scope_root(root) / _CHILD_JOURNAL
+
+
+def _read_child_journal(root: Path) -> dict[str, Any] | None:
+    path = _child_journal_path(root)
+    if not path.is_file():
+        return None
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise MutationRejected("BLOCKED", f"child-create recovery journal is unreadable: {exc}") from exc
+    if not isinstance(value, dict) or value.get("schema") != "child-create-journal" or value.get("version") != "v1":
+        raise MutationRejected("BLOCKED", "child-create recovery journal is invalid")
+    return value
+
+
+def _write_child_journal(root: Path, value: Mapping[str, Any]) -> None:
+    path = _child_journal_path(root)
+    _atomic_write(path, json.dumps(dict(value), sort_keys=True, separators=(",", ":")) + "\n")
+
+
+def _assert_no_child_recovery(root: Path) -> None:
+    journal = _read_child_journal(root)
+    if journal is not None:
+        raise MutationRejected("BLOCKED", "child-create has unresolved multi-tree recovery")
+
+
+def _canonical_child_task_id_exists(parent: Mapping[str, Any], root: Path,
+                                    child_task_id: str) -> bool:
+    """Reject an identity already attached, even when the request key changes."""
+    for event in parent.get("events", []):
+        payload = event.get("payload") or {}
+        child = payload.get("child") or {}
+        if event.get("event_type") == "CHILD_CREATED" and child.get("task_id") == child_task_id:
+            return True
+    subtasks = root / "subtasks"
+    if not subtasks.exists():
+        return False
+    assert_safe_path(subtasks, root=root, allow_missing=False)
+    if not subtasks.is_dir():
+        return False
+    for candidate in subtasks.iterdir():
+        assert_safe_path(candidate, root=root, allow_missing=False)
+        if not candidate.is_dir():
+            continue
+        contract_path = candidate / "task-contract.yaml"
+        if not contract_path.is_file():
+            continue
+        try:
+            value = validate_document("task-contract", contract_path.read_text(encoding="utf-8"))
+        except (OSError, RuntimeError, ValueError, TypeError):
+            continue
+        if value.get("task_id") == child_task_id:
+            return True
+    return False
+
+
+def _verify_child_receipt(receipt: Mapping[str, Any], parent_event: Mapping[str, Any],
+                          child_binding: Mapping[str, Any], binding_readback: Mapping[str, Any]) -> None:
+    result = receipt.get("result") or {}
+    payload = parent_event.get("payload") or {}
+    parent = payload.get("parent") or {}
+    child = payload.get("child") or {}
+    if receipt.get("kind") != "child-create" or receipt.get("task_id") != parent.get("task_id"):
+        raise MutationRejected("BLOCKED", "child-create receipt is not bound to the parent event")
+    if receipt.get("source_digest") != content_digest(parent_event):
+        raise MutationRejected("BLOCKED", "child-create receipt source digest does not match parent event")
+    if result.get("parent_link_id") != payload.get("parent_link_id") or result.get("request_id") != payload.get("request_id"):
+        raise MutationRejected("BLOCKED", "child-create receipt link or request binding mismatch")
+    if result.get("parent", {}).get("event_digest") != content_digest(parent_event):
+        raise MutationRejected("BLOCKED", "child-create receipt parent event digest mismatch")
+    if result.get("parent", {}).get("event_source_digest") != parent_event.get("source_digest"):
+        raise MutationRejected("BLOCKED", "child-create receipt parent source digest mismatch")
+    receipt_child = result.get("child") or {}
+    for key in ("task_id", "root_relpath", "epoch", "depth", "contract_digest", "created_event_digest", "created_event_source_digest"):
+        if receipt_child.get(key) != child.get(key) or child_binding.get(key) != child.get(key):
+            raise MutationRejected("BLOCKED", f"child-create receipt child binding mismatch: {key}")
+    if result.get("readback", {}).get("binding_verified") is not True:
+        raise MutationRejected("BLOCKED", "child-create receipt does not attest verified readback")
+    if result.get("readback", {}).get("parent_snapshot_id") != binding_readback.get("parent_snapshot_id") or result.get("readback", {}).get("child_snapshot_id") != binding_readback.get("child_snapshot_id"):
+        raise MutationRejected("BLOCKED", "child-create receipt readback digest mismatch")
 
 
 def _snapshot_bytes(root: Path) -> dict[str, bytes]:
@@ -127,7 +220,7 @@ def _snapshot_bytes(root: Path) -> dict[str, bytes]:
     return {
         str(path.relative_to(root)): path.read_bytes()
         for path in root.rglob("*")
-        if path.is_file() and path.name not in {_JOURNAL, _RECOVERY}
+        if path.is_file() and path.name not in {_JOURNAL, _CHILD_JOURNAL, _RECOVERY}
     }
 
 
@@ -164,10 +257,18 @@ def _cleanup_new_empty_root(root: Path, *, existed_before: bool) -> None:
 
 def _request_matches_child(request: Mapping[str, Any], child_root: Path,
                            binding: Mapping[str, Any]) -> bool:
-    """Compare every caller-controlled child fact with canonical readback."""
+    """Compare every caller-controlled child fact with canonical readback.
+
+    A readable canonical child whose content differs from the request is a
+    replay conflict.  An unreadable or internally inconsistent child is a
+    blocked integrity failure, not merely a different replay payload.
+    """
     try:
         snapshot = readback_runtime(child_root)
         expected_contract = dict(request["child_contract"])
+        for key, expected in binding.items():
+            if key in expected_contract and expected_contract[key] != expected:
+                return False
         expected_contract.update(binding)
         expected_contract = validate_document("task-contract", expected_contract)
         if snapshot["contract"] != expected_contract:
@@ -182,11 +283,11 @@ def _request_matches_child(request: Mapping[str, Any], child_root: Path,
                 if key in {"budget", "target"} and key not in entry and key in actual:
                     return False
         return True
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-        return False
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+        raise MutationRejected("BLOCKED", f"replay child canonical readback failed: {exc}") from exc
 
 
-def _transaction(root: Path, action):
+def _transaction(root: Path, action, *, allow_child_journal: bool = False):
     """Run a write-set with durable recovery metadata and no false success."""
     # The lease covers discovery, preflight, CAS, append, receipt, projection,
     # index refresh, and readback.  Taking it only around the final append lets
@@ -194,6 +295,8 @@ def _transaction(root: Path, action):
     # task-writer contract.
     root_existed_before = root.exists()
     with file_lock(root):
+        if not allow_child_journal:
+            _assert_no_child_recovery(root)
         if (root / _JOURNAL).is_file() or (root / _RECOVERY).is_file():
             raise MutationRejected("BLOCKED", "task has unresolved mutation recovery state")
         before = _snapshot_bytes(root)
@@ -227,9 +330,11 @@ def _transaction(root: Path, action):
 
 
 class MutationService:
-    def __init__(self, root: str | Path, *, authorized_root: str | Path | None = None) -> None:
+    def __init__(self, root: str | Path, *, authorized_root: str | Path | None = None,
+                 authorization_verifier: Callable[[Mapping[str, Any]], bool] | None = None) -> None:
         self.root = Path(root).expanduser()
-        self.authorized_root = Path(authorized_root).expanduser().resolve() if authorized_root is not None else self.root.parent.resolve()
+        self.authorized_root = Path(authorized_root).expanduser() if authorized_root is not None else self.root.parent
+        self.authorization_verifier = authorization_verifier
         self.events = EventStore(self.root)
         self.receipts = ReceiptStore(self.root)
 
@@ -301,7 +406,9 @@ class MutationService:
         if event_child.get("root_relpath") != actual_relpath:
             raise MutationRejected("CHILD_BINDING_CONFLICT", "canonical parent edge path does not match child root")
         try:
-            readback_child_binding(parent_root, root, event)
+            readback_child_binding(
+                parent_root, root, event, authorized_root=self.authorized_root
+            )
         except Exception as exc:
             raise MutationRejected("CHILD_BINDING_CONFLICT", f"canonical parent/child readback failed: {exc}") from exc
         parent_depth = self._canonical_parent_depth(parent_snapshot["contract"], parent_root, seen)
@@ -323,6 +430,25 @@ class MutationService:
             raise
         except Exception as exc:
             raise MutationRejected("SCHEMA_INVALID", f"invalid child-create request: {exc}") from exc
+        try:
+            assert_safe_path(self.authorized_root, allow_missing=False)
+            assert_safe_path(self.root, root=self.authorized_root, allow_missing=False)
+            _assert_no_child_recovery(self.root)
+        except MutationRejected:
+            raise
+        except Exception as exc:
+            raise MutationRejected("PATH_ESCAPE", f"authorized parent path is unsafe: {exc}") from exc
+        target = {
+            "schema": "typed-target", "version": "v1", "target_type": "directory",
+            "path": str(self.root / "subtasks"), "operation": "create",
+            "capability": "task.write", "scope": "task-subtasks",
+        }
+        try:
+            target_value = validate_typed_target(target)
+        except Exception as exc:
+            raise MutationRejected("TARGET_NOT_AUTHORIZED", str(exc)) from exc
+        if any(target_value.get(key) != target[key] for key in ("target_type", "operation", "capability", "scope")):
+            raise MutationRejected("TARGET_NOT_AUTHORIZED", "child-create target is not task-subtasks directory create")
         parent = self._mutation_readback()
         contract = parent["contract"]
         state = parent["state"]
@@ -339,8 +465,18 @@ class MutationService:
             if (len(prior) != 1 or child_id != requested_id
                     or event.get("actor", {}) != actor_value
                     or request_value["expected_parent_epoch"] != event_parent.get("epoch")
-                    or request_value["expected_parent_revision"] != event_parent.get("revision_before")):
+                    or request_value["expected_parent_revision"] != event_parent.get("revision_before")
+                    or request_value.get("depth_confirmation") != event_payload.get("depth_confirmation")):
                 raise MutationRejected("REPLAY_CONFLICT", "request_id was committed with different content")
+            if int(event_child.get("depth", 1)) > 1:
+                if self.authorization_verifier is None:
+                    raise MutationRejected("AUTHORIZATION_UNAVAILABLE", "no external authorization verifier is configured")
+                try:
+                    authorized = self.authorization_verifier(dict(event_payload.get("depth_confirmation") or {}))
+                except Exception as exc:
+                    raise MutationRejected("AUTHORIZATION_REQUIRED", f"depth authorization could not be verified: {exc}") from exc
+                if authorized is not True:
+                    raise MutationRejected("AUTHORIZATION_REQUIRED", "depth authorization was not accepted by the caller boundary")
             child_relpath = event_child.get("root_relpath")
             child_root = self.authorized_root / str(child_relpath)
             binding = {
@@ -354,17 +490,27 @@ class MutationService:
             if not _request_matches_child(request_value, child_root, binding):
                 raise MutationRejected("REPLAY_CONFLICT", "request_id was committed with different child content")
             try:
-                binding_readback = readback_child_binding(self.root, child_root, event)
+                binding_readback = readback_child_binding(
+                    self.root, child_root, event, authorized_root=self.authorized_root
+                )
             except Exception as exc:
                 raise MutationRejected("BLOCKED", f"replay child readback failed: {exc}") from exc
             receipt = next((item for item in parent.get("receipts", []) if item.get("kind") == "child-create" and item.get("result", {}).get("request_id") == request_value["request_id"]), None)
             if receipt is None:
                 raise MutationRejected("BLOCKED", "replay receipt is missing")
+            _verify_child_receipt(receipt, event, event_child, binding_readback)
             return {**parent, "event": event, "receipt": receipt, "child": readback_runtime(child_root), "binding": binding_readback, "replay": True}
         if request_value["expected_parent_epoch"] != state["epoch"]:
             raise MutationRejected("EPOCH_CONFLICT", "expected parent epoch is stale")
         if request_value["expected_parent_revision"] != state["revision"]:
             raise MutationRejected("CAS_CONFLICT", "expected parent revision is stale")
+        child_task_id = request_value["child_contract"]["task_id"]
+        try:
+            duplicate_child = _canonical_child_task_id_exists(parent, self.root, child_task_id)
+        except Exception as exc:
+            raise MutationRejected("PATH_ESCAPE", f"child destination is unsafe: {exc}") from exc
+        if duplicate_child:
+            raise MutationRejected("CHILD_DESTINATION_CONFLICT", "canonical child task_id already exists")
         parent_depth = self._canonical_parent_depth(contract, self.root)
         depth = parent_depth + 1
         confirmation = request_value.get("depth_confirmation")
@@ -375,6 +521,14 @@ class MutationService:
                 "parent_task_id": contract["task_id"], "parent_epoch": state["epoch"],
                 "parent_revision": state["revision"], "confirmed_depth": depth}.items()):
                 raise MutationRejected("CONFIRMATION_STALE", "depth confirmation is not current")
+            if self.authorization_verifier is None:
+                raise MutationRejected("AUTHORIZATION_UNAVAILABLE", "no external authorization verifier is configured")
+            try:
+                authorized = self.authorization_verifier(dict(confirmation))
+            except Exception as exc:
+                raise MutationRejected("AUTHORIZATION_REQUIRED", f"depth authorization could not be verified: {exc}") from exc
+            if authorized is not True:
+                raise MutationRejected("AUTHORIZATION_REQUIRED", "depth authorization was not accepted by the caller boundary")
         elif confirmation is not None:
             raise MutationRejected("CONFIRMATION_STALE", "depth confirmation is invalid at depth one")
         child_contract = dict(request_value["child_contract"])
@@ -407,15 +561,27 @@ class MutationService:
                 raise MutationRejected("CAS_CONFLICT", "parent changed before child commit")
             if child_root.exists():
                 raise MutationRejected("CHILD_DESTINATION_CONFLICT", "child destination already exists")
+            journal_written = False
             child_fact = False
             parent_fact = False
+            journal = {
+                "schema": "child-create-journal", "version": "v1", "operation": "child-create",
+                "phase": "prepared", "parent_root": str(self.root), "child_root": str(child_root),
+                "parent_task_id": contract["task_id"], "child_task_id": child_contract["task_id"],
+                "request_digest": content_digest(request_value), "parent_link_id": link_id,
+                "expected_parent_epoch": state["epoch"], "expected_parent_revision": state["revision"],
+            }
             try:
+                _write_child_journal(self.root, journal)
+                journal_written = True
                 child_root.parent.mkdir(parents=True, exist_ok=True)
                 bootstrap_task(child_root, child_contract, steps=request_value["child_step_briefs"])
-                child_payload = {"execution_state": "PENDING", "acceptance_state": "PENDING", "result_id": "child-create:" + request_value["request_id"], **binding}
+                child_payload = {"execution_state": "PENDING", "acceptance_state": "PENDING", "result_id": "child-create:" + request_value["request_id"], "parent_root_relpath": parent_relpath, **binding}
                 child_event = _event(child_contract["task_id"], 0, "CREATED", child_payload, actor_value)
                 child_event = EventStore(child_root).append(child_event, result_id=child_payload["result_id"], expected_revision=0)
                 child_fact = True
+                journal["phase"] = "child_committed"
+                _write_child_journal(self.root, journal)
                 child_receipt = build_receipt(task_id=child_contract["task_id"], epoch=0, kind="bootstrap", result={"ok": True, "event_type": "CREATED", "result_id": child_payload["result_id"], "payload": child_payload}, source_digest=content_digest(child_event), identity=actor_value)
                 ReceiptStore(child_root).write(child_receipt)
                 _refresh_index(child_root)
@@ -427,7 +593,11 @@ class MutationService:
                 parent_event = _event(contract["task_id"], state["epoch"], "CHILD_CREATED", parent_payload, actor_value)
                 parent_event = self.events.append(parent_event, expected_revision=state["revision"])
                 parent_fact = True
-                binding_readback = readback_child_binding(self.root, child_root, parent_event)
+                journal["phase"] = "parent_committed"
+                _write_child_journal(self.root, journal)
+                binding_readback = readback_child_binding(
+                    self.root, child_root, parent_event, authorized_root=self.authorized_root
+                )
                 receipt_result = {"ok": True, "operation": "child-create", "event_type": "CHILD_CREATED", "request_id": request_value["request_id"],
                     "parent": {**parent_payload["parent"], "event_digest": content_digest(parent_event), "event_source_digest": parent_event["source_digest"]},
                     "child": {**child_binding, "bootstrap_receipt_id": child_receipt["receipt_id"]}, "parent_link_id": link_id,
@@ -436,24 +606,40 @@ class MutationService:
                     "readback": {"parent_snapshot_id": content_digest(parent_event), "child_snapshot_id": binding_readback["child_snapshot_id"], "binding_verified": True}}
                 receipt = build_receipt(task_id=contract["task_id"], epoch=state["epoch"], kind="child-create", result=receipt_result, source_digest=content_digest(parent_event), identity=actor_value)
                 receipt = self.receipts.write(receipt)
+                _verify_child_receipt(receipt, parent_event, child_binding, binding_readback)
                 _refresh_index(self.root)
-                return {**self.readback(), "event": parent_event, "receipt": receipt, "child": readback_runtime(child_root), "binding": binding_readback}
+                result = {**self.readback(), "event": parent_event, "receipt": receipt, "child": readback_runtime(child_root), "binding": binding_readback}
+                journal["phase"] = "committed"
+                _write_child_journal(self.root, journal)
+                _child_journal_path(self.root).unlink(missing_ok=True)
+                return result
             except BaseException as exc:
                 child_event_path = child_root / "runtime" / "state" / "events.jsonl"
                 child_fact = child_fact or (child_event_path.is_file() and bool(child_event_path.read_bytes()))
-                if child_fact or parent_fact:
+                if journal_written and (child_fact or parent_fact):
+                    journal["phase"] = "needs_recovery"
+                    journal["error"] = str(exc)
                     try:
-                        self.mark_recovery(exc)
-                        MutationService(child_root, authorized_root=self.authorized_root).mark_recovery(exc)
+                        _write_child_journal(self.root, journal)
                     except BaseException:
                         pass
-                elif child_root.exists():
-                    for path in sorted(child_root.rglob("*"), reverse=True):
-                        if path.is_file(): path.unlink()
-                        elif path.is_dir(): path.rmdir()
-                    child_root.rmdir()
+                    try:
+                        if child_fact:
+                            MutationService(child_root, authorized_root=self.authorized_root).mark_recovery(exc)
+                        if parent_fact:
+                            self.mark_recovery(exc)
+                    except BaseException:
+                        pass
+                else:
+                    if journal_written:
+                        _child_journal_path(self.root).unlink(missing_ok=True)
+                    if child_root.exists():
+                        for path in sorted(child_root.rglob("*"), reverse=True):
+                            if path.is_file(): path.unlink()
+                            elif path.is_dir(): path.rmdir()
+                        child_root.rmdir()
                 raise
-        return _transaction(self.root, commit)
+        return _transaction(self.root, commit, allow_child_journal=True)
 
     def validate(self) -> dict[str, Any]:
         return readback_runtime(self.root)
