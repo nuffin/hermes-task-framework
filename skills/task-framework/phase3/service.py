@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -17,8 +18,10 @@ from phase2.contracts import exit_code_for
 from phase2.mutation import MutationRejected, MutationService, _refresh_index
 from phase2.repair import reindex as phase2_reindex
 from phase2.repair import repair_apply, repair_check, repair_dry_run, repair_fill_plan
-from phase2.runtime import MetadataIntegrityError, readback_runtime
-from phase2.validator import content_digest, validate_document
+from phase2.runtime import MetadataIntegrityError, _validated_step_briefs, readback_runtime
+from phase2.repository import RepositoryPolicyError, prepare_repository
+from scope import iter_scoped_paths
+from phase2.validator import content_digest, validate_document, validate_policy
 
 from .registry import (
     PHASE3_DESTRUCTIVE_OPERATIONS,
@@ -35,6 +38,9 @@ class Phase3Error(RuntimeError):
         super().__init__(message)
 
 
+_REPOSITORY_POLICY_UNSET = object()
+
+
 def error_result(code: str, message: str, *, mutation_applied: bool = False, exit_code: int | None = None, details: Mapping[str, Any] | None = None, artifact_refs: list[str] | None = None) -> dict[str, Any]:
     return {"schema": "error-result", "version": "v1", "ok": False, "code": code, "error_code": code, "message": message, "details": dict(details or {}), "artifact_refs": list(artifact_refs or []), "evidence": [], "write_set": [], "mutation_applied": mutation_applied, "readback": False, "exit_code": exit_code_for(code, requested=exit_code)}
 
@@ -42,7 +48,9 @@ def error_result(code: str, message: str, *, mutation_applied: bool = False, exi
 def _snapshot_files(root: Path) -> dict[str, str]:
     if not root.exists():
         return {}
-    return {str(path.relative_to(root)): content_digest(path.read_bytes()) for path in root.rglob("*") if path.is_file() and ".runtime.lock" not in str(path)}
+    return {str(path.relative_to(root)): content_digest(path.read_bytes())
+            for path in iter_scoped_paths(root)
+            if path.is_file() and ".runtime.lock" not in str(path)}
 
 
 def _actor(actor: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -331,9 +339,8 @@ class GuardedMutationService:
         result.update({"command": command, "pre_digest": content_digest(before), "post_digest": content_digest(post), "mutation_applied": mutation, "readback": True})
         return result
 
-    def bootstrap(self, contract: Mapping[str, Any], *, actor: Mapping[str, Any], steps: list[Any] | None = None, result_id: str = "bootstrap", auxiliary_dirs: list[str] | None = None, auxiliary_files: Mapping[str, str] | None = None, inbox_source: str | Path | None = None) -> dict[str, Any]:
+    def bootstrap(self, contract: Mapping[str, Any], *, actor: Mapping[str, Any], steps: list[Any] | None = None, result_id: str = "bootstrap", auxiliary_dirs: list[str] | None = None, auxiliary_files: Mapping[str, str] | None = None, inbox_source: str | Path | None = None, repository_policy: str | None | object = _REPOSITORY_POLICY_UNSET) -> dict[str, Any]:
         spec = get_command("bootstrap")
-        before = _snapshot_files(self.root)
         if inbox_source is not None:
             source = Path(inbox_source).expanduser()
             if source.is_symlink():
@@ -342,13 +349,33 @@ class GuardedMutationService:
                 source.resolve().relative_to(self.authorized_root)
             except ValueError as exc:
                 raise Phase3Error("TARGET_NOT_AUTHORIZED", "inbox source is outside the authorized root") from exc
-        if self.root.exists() and any(p.name not in {".mutation-journal.json", "needs_recovery.json"} for p in self.root.iterdir()):
+        if self.root.exists() and any(p.name not in {".mutation-journal.json", "needs_recovery.json", ".git", ".gitignore"} for p in self.root.iterdir()):
             raise Phase3Error("CAS_CONFLICT", "task root is not empty")
+        try:
+            contract_value = validate_document("task-contract", dict(contract))
+            validate_policy(contract_value)
+            _validated_step_briefs(contract_value, steps)
+            self._identity(actor)
+        except (RuntimeError, TypeError, ValueError, KeyError) as exc:
+            raise Phase3Error("SCHEMA_INVALID", f"bootstrap validation failed: {exc}") from exc
+        if repository_policy is _REPOSITORY_POLICY_UNSET:
+            repository_policy = os.environ.get("HERMES_REPOSITORY_BOOTSTRAP_POLICY")
+        try:
+            repository = prepare_repository(
+                self.root,
+                policy=repository_policy if isinstance(repository_policy, str) else None,
+            )
+        except RepositoryPolicyError as exc:
+            raise Phase3Error(exc.code, str(exc), details=exc.details) from exc
+        before = _snapshot_files(self.root)
         try:
             value = self.core.bootstrap(contract, steps=steps, actor=self._identity(actor), result_id=result_id, auxiliary_dirs=auxiliary_dirs, auxiliary_files=auxiliary_files, inbox_source=inbox_source)
         except MutationRejected as exc:
             raise Phase3Error(exc.code, str(exc), details=exc.details) from exc
-        return self._result(spec.name, before, value, mutation=True)
+        result = self._result(spec.name, before, value, mutation=True)
+        if repository is not None:
+            result["repository"] = repository.as_dict()
+        return result
 
     def child_create(self, request: Mapping[str, Any], *, actor: Mapping[str, Any]) -> dict[str, Any]:
         """Public guarded dispatch for the canonical child-create operation."""
@@ -606,7 +633,7 @@ class GuardedMutationService:
                 try:
                     index = json.loads((self.root / "INDEX").read_text(encoding="utf-8"))
                     indexed = set(index.get("entries", []))
-                    actual = {str(path.relative_to(self.root)) for path in self.root.rglob("*")
+                    actual = {str(path.relative_to(self.root)) for path in iter_scoped_paths(self.root)
                               if path.is_file() and path.name != "INDEX" and path.name not in {".mutation-journal.json", "needs_recovery.json"} and not path.name.endswith(".lock")}
                     missing = actual - indexed
                     evidence_paths = {str(item.get("path")) for item in evidence if isinstance(item, Mapping) and item.get("path")}
@@ -996,6 +1023,8 @@ def invoke(service: GuardedMutationService, command: str, **kwargs: Any) -> dict
     except Phase3Error as exc:
         return error_result(exc.code, str(exc), mutation_applied=False, exit_code=exc.exit_code, details=exc.details)
     except MutationRejected as exc:
+        return error_result(exc.code, str(exc), mutation_applied=False, details=exc.details)
+    except RepositoryPolicyError as exc:
         return error_result(exc.code, str(exc), mutation_applied=False, details=exc.details)
     except RuntimeError as exc:
         return error_result("BLOCKED", str(exc), mutation_applied=False)

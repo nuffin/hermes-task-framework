@@ -32,7 +32,7 @@ class TaskScopeBoundaryTests(unittest.TestCase):
                                            "acceptance": ["scope output is readable"]}]))
         subprocess.run(
             [sys.executable, str(MANAGE), "create", "scope-boundary",
-             "--steps-file", str(steps_file)],
+             "--steps-file", str(steps_file), "--repository-policy", "create-authorized"],
             env=environment,
             check=True,
             capture_output=True,

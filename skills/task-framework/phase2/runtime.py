@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .validator import canonicalize, content_digest, validate_document
+from scope import is_canonical_task_path, iter_scoped_paths
 
 
 class RuntimeErrorBase(RuntimeError):
@@ -197,7 +198,7 @@ def _assert_task_tree(root: Path) -> None:
         return
     if not root.is_dir():
         raise PathSecurityError(f"task root must be a directory: {root}")
-    for entry in root.rglob("*"):
+    for entry in iter_scoped_paths(root):
         if entry.is_symlink() and not _is_allowed_input_alias(entry, root):
             raise PathSecurityError(f"symlink path component refused: {entry}")
 
@@ -943,7 +944,10 @@ def _validated_step_briefs(contract: Mapping[str, Any], step_entries: list[Any] 
 
 
 def _write_index(root: Path, contract: Mapping[str, Any]) -> None:
-    files = sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file() and p.name != "INDEX" and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json"} and not p.name.endswith(".lock") and "subtasks" not in p.relative_to(root).parts)
+    files = sorted(str(p.relative_to(root)) for p in iter_scoped_paths(root)
+                   if p.is_file() and p.name != "INDEX"
+                   and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json"}
+                   and not p.name.endswith(".lock") and "subtasks" not in p.relative_to(root).parts)
     index = {"contract_digest": content_digest(contract), "entries": files,
              "digests": {entry: content_digest((root / entry).read_bytes()) for entry in files}}
     _atomic_write(root / "INDEX", canonicalize(index) + "\n")
@@ -963,7 +967,7 @@ def _validate_index_projection(root: Path, contract: Mapping[str, Any]) -> None:
         index = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise RuntimeIntegrityError(f"invalid INDEX projection: {exc}") from exc
-    expected = sorted(str(p.relative_to(root)) for p in root.rglob("*")
+    expected = sorted(str(p.relative_to(root)) for p in iter_scoped_paths(root)
                       if p.is_file()
                       and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json"}
                       and not p.name.endswith(".lock") and "subtasks" not in p.relative_to(root).parts)
@@ -971,7 +975,11 @@ def _validate_index_projection(root: Path, contract: Mapping[str, Any]) -> None:
         raise RuntimeIntegrityError("INDEX contract digest mismatch")
     digests = index.get("digests")
     expected_digests = {entry: content_digest((root / entry).read_bytes()) for entry in expected}
-    if index.get("entries") != expected or digests != expected_digests:
+    indexed_entries = [entry for entry in index.get("entries", [])
+                       if is_canonical_task_path(root / entry, root)]
+    indexed_digests = {entry: digest for entry, digest in (digests or {}).items()
+                       if is_canonical_task_path(root / entry, root)}
+    if indexed_entries != expected or indexed_digests != expected_digests:
         raise RuntimeIntegrityError("INDEX entries are stale or incomplete")
 
 
@@ -1045,7 +1053,7 @@ def bootstrap_task(root: str | Path, contract: Mapping[str, Any] | None = None, 
     assert_safe_path(root_path, allow_missing=True)
     if root_path.is_symlink():
         raise RuntimeIntegrityError(f"task root symlink refused: {root_path}")
-    if root_path.exists() and any(p.name not in {".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json"} for p in root_path.iterdir()):
+    if root_path.exists() and any(p.name not in {".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json", ".git", ".gitignore"} for p in root_path.iterdir()):
         raise RuntimeIntegrityError(f"task root is not empty: {root_path}")
     step_entries = list(steps) if steps is not None else None
     contract_value = _normalize_contract(contract, task_id=task_id, title=title, description=description, steps=step_entries)
@@ -1214,7 +1222,7 @@ def _readback_runtime_unlocked(root: str | Path) -> dict[str, Any]:
         if brief.get("task_id") != contract["task_id"] or brief.get("step_id") != step_id:
             raise RuntimeIntegrityError(f"step brief binding mismatch: {step_id}")
         steps[step_id] = brief
-    files = sorted(str(p.relative_to(root_path)) for p in root_path.rglob("*")
+    files = sorted(str(p.relative_to(root_path)) for p in iter_scoped_paths(root_path)
                    if p.is_file()
                    and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json"}
                    and not p.name.endswith(".lock")
@@ -1234,12 +1242,15 @@ def _readback_runtime_unlocked(root: str | Path) -> dict[str, Any]:
     index = json.loads(index_path.read_text(encoding="utf-8"))
     if index.get("contract_digest") != content_digest(contract):
         raise RuntimeIntegrityError("INDEX contract digest mismatch")
-    indexed = set(index.get("entries", []))
+    indexed = {entry for entry in index.get("entries", [])
+               if is_canonical_task_path(root_path / entry, root_path)}
     file_set = set(files)
     missing_from_index = file_set - indexed
     stale_index_entries = indexed - file_set
     expected_digests = {entry: content_digest((root_path / entry).read_bytes()) for entry in files}
-    if stale_index_entries or missing_from_index or index.get("digests") != expected_digests:
+    indexed_digests = {entry: digest for entry, digest in (index.get("digests") or {}).items()
+                       if is_canonical_task_path(root_path / entry, root_path)}
+    if stale_index_entries or missing_from_index or indexed_digests != expected_digests:
         raise RuntimeIntegrityError("INDEX entries are stale")
     import re
     task_text = task_path.read_text(encoding="utf-8")

@@ -86,9 +86,13 @@ Every write stops at the first failed precondition:
 
 Parse, digest, root, identity, evidence, replay, path, scope, and readback conflicts fail closed. A partial write is not success: preserve available event/receipt evidence, mark `needs_recovery` or the exact schema equivalent, and do not silently retry, delete, roll back facts, or claim a coherent projection. Recovery is separately authorized.
 
-## 5. Identity and scope
+## 5. Identity, repository policy, and scope
 
 Use the actual configuration/registry authority for the task root. The configured task root is the default filesystem boundary for task-local operations; this wording does not infer authorization from the document or grant access outside the resolved root. Keep the conceptual boundary of `input/`, `output/`, runtime, and evidence separate from authorized external targets. Complete provider/model/resolver and process/session/dispatch identity, plus author/reviewer roles where required, is part of the machine contract. Missing identity, changed target/CAS, or unresolved path scope is a structured refusal or `PENDING`/`UNKNOWN` finding, never a fabricated default.
+
+At top-level task bootstrap, the framework first runs Git ownership detection against the canonical task root. An already-owned task root uses that repository and ensures its owning `.gitignore` contains exactly one of each `**/worktrees/`, `**/repos/`, and `**/repositories/`. If no repository owns the root, creation is allowed only with the explicit `existing-only` or `create-authorized` repository-bootstrap policy input; a missing or invalid policy returns a structured refusal and never infers or runs `git init`. A successful repository disposition is included in bootstrap readback.
+
+`worktrees/`, `repos/`, and `repositories/` are explicit external checkout boundaries in task-framework scope logic. Their files, symlinks, manifests, and nested Git repositories are excluded from canonical task manifests, projection/index integrity traversal, symlink inspection, readback, and task-parent staging. Symlinks and path components outside those boundaries remain fail-closed.
 
 ### Authorized External Targets
 

@@ -120,7 +120,11 @@ _COMMON_ERRORS = (
     "CAS_CONFLICT", "TARGET_NOT_AUTHORIZED", "PATH_ESCAPE", "REWORK_REQUIRED",
     "BLOCKED", "REPLAY_IDEMPOTENT", "REPLAY_CONFLICT", "PROVIDER_UNAVAILABLE",
     "LEGACY_ONLY", "NOT_IMPLEMENTED", "CONFIRMATION_REQUIRED", "CONFIRMATION_STALE",
-    "AUTHORIZATION_UNAVAILABLE", "AUTHORIZATION_REQUIRED",
+    "AUTHORIZATION_UNAVAILABLE", "AUTHORIZATION_REQUIRED", "REPOSITORY_POLICY_INVALID",
+    "REPOSITORY_POLICY_REQUIRED", "REPOSITORY_REQUIRED", "REPOSITORY_DETECTION_FAILED",
+    "REPOSITORY_BOOTSTRAP_FAILED", "REPOSITORY_BOOTSTRAP_READBACK_FAILED",
+    "REPOSITORY_IGNORE_UNREADABLE", "REPOSITORY_IGNORE_UPDATE_FAILED",
+    "REPOSITORY_IGNORE_READBACK_FAILED",
     "CHILD_BINDING_CONFLICT", "CHILD_DESTINATION_CONFLICT",
 )
 
@@ -136,7 +140,7 @@ COMMANDS: dict[str, CommandSpec] = {
     # authoritative owner table rather than an undocumented second registry.
     "commands": _spec("commands", args=(), mode="Q", reads=(), query_exit_code=0),
     "contract": _spec("contract", args=("name",), mode="Q", reads=(), query_exit_code=0),
-    "bootstrap": _spec("bootstrap", args=("task-contract",), mode="W", reads=("task-contract.yaml",), writes=("task-contract.yaml", "runtime/state/events.jsonl", "runtime/receipts/*", "TASK.md", "metadata", "INDEX"), event="CREATED", receipt="bootstrap"),
+    "bootstrap": _spec("bootstrap", args=("task-contract", "repository-policy"), mode="W", reads=("task-contract.yaml", ".gitignore"), writes=("task-contract.yaml", "runtime/state/events.jsonl", "runtime/receipts/*", "TASK.md", "metadata", "INDEX", ".gitignore"), event="CREATED", receipt="bootstrap"),
     "child-create": _spec("child-create", args=("request",), mode="W", reads=("task-contract.yaml", "runtime/state.yaml", "runtime/state/events.jsonl", "subtasks/"), writes=("runtime/state/events.jsonl", "runtime/receipts/*", "runtime/state.yaml", "subtasks/<child>/"), event="CHILD_CREATED", receipt="child-create", legacy="refuse"),
     "status": _spec("status", args=("task", "status"), mode="W", reads=("task-contract.yaml", "runtime/state/events.jsonl"), writes=("runtime/state/events.jsonl", "runtime/receipts/*", "runtime/state.yaml", "TASK.md", "metadata", "INDEX"), event="DISPATCHED", receipt="execution"),
     "accept": _spec("accept", args=("task",), mode="W", reads=("task-contract.yaml", "runtime/state/events.jsonl"), writes=("runtime/state/events.jsonl", "runtime/receipts/*"), event="ACCEPTED", receipt="completion"),

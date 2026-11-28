@@ -176,6 +176,7 @@ def test_manage_task_create_cli_accepts_explicit_structured_steps_and_reads_back
         "HERMES_INFERENCE_MODEL": "test/model",
         "HERMES_INFERENCE_PROVIDER": "test-provider",
         "HERMES_MODEL_RESOLVER": "test-resolver",
+        "HERMES_REPOSITORY_BOOTSTRAP_POLICY": "create-authorized",
     })
     result = subprocess.run(
         [sys.executable, str(FRAMEWORK / "scripts" / "manage_task.py"),
@@ -220,6 +221,7 @@ def test_manage_task_create_desc_refuses_without_creating_blank_brief(tmp_path):
         "HERMES_INFERENCE_MODEL": "test/model",
         "HERMES_INFERENCE_PROVIDER": "test-provider",
         "HERMES_MODEL_RESOLVER": "test-resolver",
+        "HERMES_REPOSITORY_BOOTSTRAP_POLICY": "create-authorized",
     })
     result = subprocess.run(
         [sys.executable, str(FRAMEWORK / "scripts" / "manage_task.py"),

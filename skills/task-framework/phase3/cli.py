@@ -99,7 +99,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("commands")
     contract = sub.add_parser("contract"); contract.add_argument("name")
-    p = sub.add_parser("bootstrap"); p.add_argument("contract_json"); p.add_argument("--result-id", default="bootstrap")
+    p = sub.add_parser("bootstrap"); p.add_argument("contract_json"); p.add_argument("--result-id", default="bootstrap"); p.add_argument("--repository-policy", default=os.environ.get("HERMES_REPOSITORY_BOOTSTRAP_POLICY"))
     p = sub.add_parser("child-create"); p.add_argument("request_json")
     p = sub.add_parser("status"); p.add_argument("status"); p.add_argument("--reason", default=""); p.add_argument("--expected-epoch", type=int); p.add_argument("--result-id")
     sub.add_parser("describe")
@@ -148,7 +148,7 @@ def main(argv: list[str] | None = None) -> int:
             except (OSError, json.JSONDecodeError, TypeError) as exc:
                 result = error_result("SCHEMA_INVALID", str(exc))
             else:
-                result = invoke(service, "bootstrap", contract=contract, actor=actor_value, result_id=args.result_id)
+                result = invoke(service, "bootstrap", contract=contract, actor=actor_value, result_id=args.result_id, repository_policy=args.repository_policy)
         elif args.command == "child-create":
             try:
                 request = json.loads(Path(args.request_json).read_text(encoding="utf-8"))

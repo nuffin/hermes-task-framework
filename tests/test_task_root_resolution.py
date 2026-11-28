@@ -84,7 +84,8 @@ class TaskRootResolutionTests(unittest.TestCase):
                                                "inputs": ["root input"], "outputs": ["root output"],
                                                "acceptance": ["root output is readable"]}]))
             result = subprocess.run(
-                [sys.executable, str(SCRIPT), "create", "root-only-test", "--steps-file", str(steps_file)],
+                [sys.executable, str(SCRIPT), "create", "root-only-test", "--steps-file", str(steps_file),
+                 "--repository-policy", "create-authorized"],
                 cwd=SCRIPT.parent,
                 env=env,
                 capture_output=True,
@@ -111,19 +112,20 @@ class TaskRootResolutionTests(unittest.TestCase):
                                                "inputs": ["duplicate input"], "outputs": ["duplicate output"],
                                                "acceptance": ["duplicate output is readable"]}]))
             first = subprocess.run(
-                [sys.executable, str(SCRIPT), "create", "duplicate-test", "--steps-file", str(steps_file)],
+                [sys.executable, str(SCRIPT), "create", "duplicate-test", "--steps-file", str(steps_file),
+                 "--repository-policy", "create-authorized"],
                 check=False, env=env, capture_output=True, text=True,
             )
             self.assertEqual(first.returncode, 0)
             rejected = subprocess.run(
-                [sys.executable, str(SCRIPT), "create", "duplicate-test"],
+                [sys.executable, str(SCRIPT), "create", "duplicate-test", "--repository-policy", "create-authorized"],
                 check=False, env=env, capture_output=True, text=True,
             )
             self.assertEqual(rejected.returncode, 70)
             self.assertIn("already exists", rejected.stdout)
             allowed = subprocess.run(
                 [sys.executable, str(SCRIPT), "create", "duplicate-test", "--allow-duplicate",
-                 "--steps-file", str(steps_file)],
+                 "--steps-file", str(steps_file), "--repository-policy", "create-authorized"],
                 check=False, env=env, capture_output=True, text=True,
             )
             self.assertEqual(allowed.returncode, 0)

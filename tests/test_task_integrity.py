@@ -34,7 +34,7 @@ class TaskIntegrityTests(unittest.TestCase):
         }]))
         subprocess.run(
             [sys.executable, str(MANAGE), "create", "integrity-test", "--desc", "Integrity fixture",
-             "--steps-file", str(self.steps_file)],
+             "--steps-file", str(self.steps_file), "--repository-policy", "create-authorized"],
             env=self.env,
             check=True,
             capture_output=True,

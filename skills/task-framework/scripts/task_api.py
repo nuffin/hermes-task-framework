@@ -16,6 +16,7 @@ if str(_FRAMEWORK_ROOT) not in sys.path:
     sys.path.insert(0, str(_FRAMEWORK_ROOT))
 from phase2.contracts import result_exit
 from phase2.runtime import readback_child_binding, readback_runtime
+from scope import is_canonical_task_path, is_external_checkout_path, iter_scoped_paths
 from phase3 import error_result
 
 
@@ -219,7 +220,7 @@ def command_reconcile(identifier: str, result_json: str) -> dict:
     """Reconcile through the guarded Phase 3 service only."""
     try:
         task_dir = resolve(identifier)
-    except ValueError:
+    except (ValueError, FileNotFoundError):
         candidate = Path(identifier).expanduser()
         if candidate.is_dir():
             return manage_task._phase3_service(candidate).legacy_refusal("reconcile")
@@ -329,7 +330,7 @@ def command_set_extension(identifier: str, namespace: str, key: str, value_json:
     """Metadata extension writes are refused until a canonical event contract exists."""
     try:
         task_dir = resolve(identifier)
-    except ValueError:
+    except (ValueError, FileNotFoundError):
         candidate = Path(identifier).expanduser()
         if candidate.is_dir():
             return manage_task._phase3_service(candidate).legacy_refusal("set-extension")

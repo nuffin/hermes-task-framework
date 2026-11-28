@@ -34,6 +34,7 @@ from .validator import (
     validate_policy,
     validate_typed_target,
 )
+from scope import iter_scoped_paths
 
 
 class MutationRejected(RuntimeError):
@@ -109,7 +110,9 @@ def _replay_identity(event: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _refresh_index(root: Path) -> None:
-    entries = sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file() and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json"} and ".runtime.lock" not in str(p) and "subtasks" not in p.relative_to(root).parts)
+    entries = sorted(str(p.relative_to(root)) for p in iter_scoped_paths(root)
+                     if p.is_file() and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json"}
+                     and ".runtime.lock" not in str(p) and "subtasks" not in p.relative_to(root).parts)
     contract = validate_document("task-contract", (root / "task-contract.yaml").read_text(encoding="utf-8"))
     value = {"contract_digest": content_digest(contract), "entries": entries,
              "digests": {entry: content_digest((root / entry).read_bytes()) for entry in entries}}
@@ -219,14 +222,14 @@ def _snapshot_bytes(root: Path) -> dict[str, bytes]:
         return {}
     return {
         str(path.relative_to(root)): path.read_bytes()
-        for path in root.rglob("*")
+        for path in iter_scoped_paths(root)
         if path.is_file() and path.name not in {_JOURNAL, _CHILD_JOURNAL, _RECOVERY}
     }
 
 
 def _restore_bytes(root: Path, snapshot: Mapping[str, bytes]) -> None:
     if root.exists():
-        for path in sorted(root.rglob("*"), reverse=True):
+        for path in sorted(iter_scoped_paths(root), reverse=True):
             if path.is_file() and path.name not in {_JOURNAL, _CHILD_JOURNAL, _RECOVERY}:
                 path.unlink()
             elif path.is_dir() and not any(path.iterdir()):
@@ -362,7 +365,7 @@ class MutationService:
         validate_policy(value)
         actor_value = _actor(actor)
         def commit():
-            if self.root.exists() and any(p.name not in {_JOURNAL, _RECOVERY} for p in self.root.iterdir()):
+            if self.root.exists() and any(p.name not in {_JOURNAL, _RECOVERY, ".git", ".gitignore"} for p in self.root.iterdir()):
                 raise MutationRejected("CAS_CONFLICT", "task root is not empty")
             event = _event(value["task_id"], value["epoch"], "CREATED", {"execution_state": value["execution_state"], "acceptance_state": value["acceptance_state"], "result_id": result_id}, actor_value)
             receipt = build_receipt(
@@ -650,7 +653,7 @@ class MutationService:
                     if journal_written:
                         _child_journal_path(self.root).unlink(missing_ok=True)
                     if child_root.exists():
-                        for path in sorted(child_root.rglob("*"), reverse=True):
+                        for path in sorted(iter_scoped_paths(child_root), reverse=True):
                             if path.is_file(): path.unlink()
                             elif path.is_dir(): path.rmdir()
                         child_root.rmdir()

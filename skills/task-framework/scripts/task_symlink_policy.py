@@ -5,6 +5,8 @@ import os
 import subprocess
 from pathlib import Path
 
+from scope import is_canonical_task_path, iter_scoped_paths
+
 CANONICAL_TASK_FILES = frozenset({"TASK.md", "README.md", "MEMORY.md", "CHANGELOG.md", ".hermes-task.json"})
 ROOT_INDEX_FILES = frozenset({"README.md", "TASKS.md"})
 
@@ -45,7 +47,7 @@ def _entry(path: Path, task_root: Path) -> dict:
 
 def inspect_task(task_root: Path) -> dict:
     root = task_root.resolve(strict=True)
-    entries = [_entry(path, root) for path in sorted(root.rglob("*")) if path.is_symlink()]
+    entries = [_entry(path, root) for path in iter_scoped_paths(root) if path.is_symlink()]
     rejected = [entry for entry in entries if not entry["allowed"]]
     return {"scope": "task", "root": str(root), "ok": not rejected, "symlinks": entries, "rejected": rejected}
 
@@ -66,7 +68,7 @@ def _eligible_symlinks(tasks_root: Path) -> list[tuple[Path, Path]]:
         if not path.is_symlink():
             continue
         relative = path.relative_to(root)
-        if not relative.parts or not relative.parts[0].startswith("2"):
+        if not relative.parts or not relative.parts[0].startswith("2") or not is_canonical_task_path(path, root):
             continue
         task_root = root / relative.parts[0]
         if task_root.is_dir() and not task_root.is_symlink():

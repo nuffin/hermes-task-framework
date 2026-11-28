@@ -10,6 +10,12 @@ The conceptual task boundary is `input/` for accepted source material, `output/`
 
 Exact path policy, task-local `tmp` behavior, and authorized external targets remain `PENDING` where the bounded evidence matrix leaves them unresolved. Keep external targets separate from canonical state authority and reject path escapes, ambiguous roots, and unauthorized targets.
 
+## Repository bootstrap and external checkout boundaries
+
+Top-level bootstrap detects whether the canonical task root is already inside Git. Existing ownership is used without `git init`; the owning repository `.gitignore` is read back with exactly one of each required rule: `**/worktrees/`, `**/repos/`, and `**/repositories/`. When no owner is detected, the caller must supply an explicit repository-bootstrap policy: `existing-only` refuses a missing repository, while `create-authorized` is the only policy that permits creating one. Missing or invalid policy fails closed with a structured disposition and no task artifact mutation.
+
+The directory components `worktrees/`, `repos/`, and `repositories/` are external checkout boundaries. Canonical manifest, INDEX, projection, artifact, integrity, symlink, and readback traversals stop at these components, so checkout files, symlinks, manifests, and nested Git metadata do not become task artifacts or block task status/describe. This scope exclusion is separate from Git ignore. Symlinks and path escapes everywhere else remain rejected.
+
 ## Three-layer model
 
 The task is the user-visible objective and acceptance boundary. An operation is one guarded transition or read-only query with identity, input, result, and evidence. The container/tooling layer contains task directory, runtime, provider, model, resolver, scripts, and artifacts. This separation is methodology and does not itself create a registry/schema/CLI capability.

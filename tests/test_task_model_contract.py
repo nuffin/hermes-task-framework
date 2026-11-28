@@ -17,6 +17,7 @@ class TaskModelContractTests(unittest.TestCase):
             "HERMES_SESSION_ID": "test-session",
             "HERMES_DISPATCH_ID": "test-dispatch",
             "HERMES_MODEL_RESOLVER": "test-resolver",
+            "HERMES_REPOSITORY_BOOTSTRAP_POLICY": "create-authorized",
         })
         steps_file = Path(env["HERMES_TASKS_ROOT"]).parent / "structured-steps.json"
         steps_file.write_text(json.dumps([{

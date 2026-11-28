@@ -128,6 +128,7 @@ def test_guarded_create_path_bootstraps_canonical_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv("HERMES_MODEL_RESOLVER", "test-resolver")
     monkeypatch.setenv("HERMES_SESSION_ID", "create-session")
     monkeypatch.setenv("HERMES_DISPATCH_ID", "create-dispatch")
+    monkeypatch.setenv("HERMES_REPOSITORY_BOOTSTRAP_POLICY", "create-authorized")
     steps_file = tmp_path / "structured-steps.json"
     steps_file.write_text(json.dumps([{"step_id": "step-1", "title": "Guarded create step",
                                        "objective": "exercise the guarded create path",

@@ -21,6 +21,7 @@ from .runtime import (
     file_read_lock,
 )
 from .validator import content_digest
+from scope import iter_scoped_paths
 
 NOT_IMPLEMENTED = "NOT_IMPLEMENTED"
 _TRANSIENT_DIRS = frozenset({"cache", "tmp", "__pycache__", ".pytest_cache"})
@@ -53,7 +54,7 @@ def _files(root: Path) -> tuple[str, ...]:
     except PathSecurityError:
         return ()
     result = []
-    for path in root.rglob("*"):
+    for path in iter_scoped_paths(root):
         if path.is_symlink():
             continue
         relative = path.relative_to(root)

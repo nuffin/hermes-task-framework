@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .core import SchemaError, canonical_digest, parse_document, parse_json
+from scope import iter_scoped_paths
 
 CANONICAL_NAMES = {"task-contract.yaml", "task-contract.yml", "task-contract.json"}
 PROJECTION_NAMES = {"TASK.md", "metadata", "INDEX", "TODO.md", "LOG.md", "MEMORY.md"}
@@ -53,7 +54,7 @@ def _finding(items: list[StructuralFinding], code: str, path: str, message: str)
 
 
 def _relative_files(root: Path) -> list[str]:
-    return sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file() or p.is_symlink())
+    return sorted(str(p.relative_to(root)) for p in iter_scoped_paths(root) if p.is_file() or p.is_symlink())
 
 
 def _read(root: Path, rel: str) -> str | None:

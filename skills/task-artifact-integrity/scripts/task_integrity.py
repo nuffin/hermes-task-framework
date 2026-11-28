@@ -11,9 +11,12 @@ import sys
 from pathlib import Path
 
 TASK_SCRIPTS = Path(__file__).resolve().parents[2] / "task-framework" / "scripts"
+TASK_FRAMEWORK_ROOT = TASK_SCRIPTS.parent
+sys.path.insert(0, str(TASK_FRAMEWORK_ROOT))
 sys.path.insert(0, str(TASK_SCRIPTS))
 import task_api  # pyright: ignore[reportMissingImports]
 from task_symlink_policy import inspect_task  # pyright: ignore[reportMissingImports]
+from scope import is_canonical_task_path, is_external_checkout_path, iter_scoped_paths
 
 CANONICAL = ("TASK.md", "README.md", "MEMORY.md", "CHANGELOG.md", ".hermes-task.json")
 RELATION_KEYS = ("dependencies", "related", "supersedes", "requires", "required_by")
@@ -45,7 +48,7 @@ def file_hash(path: Path) -> str:
 
 def build_manifest(root: Path) -> list[dict]:
     entries: list[dict] = []
-    for path in sorted(root.rglob("*")):
+    for path in iter_scoped_paths(root):
         relative = path.relative_to(root).as_posix()
         if relative == ".git" or relative.startswith(".git/"):
             continue
@@ -104,7 +107,8 @@ def check_runtime_consistency(root: Path) -> tuple[list[str], list[str]]:
     if index_error:
         errors.append(index_error)
         return errors, warnings
-    actual = sorted(entry.name for entry in runtime.iterdir() if entry.is_dir())
+    actual = sorted(entry.name for entry in runtime.iterdir()
+                    if entry.is_dir() and not is_external_checkout_path(entry, root))
     orphan = sorted(set(indexed) - set(actual))
     unregistered = sorted(set(actual) - set(indexed))
     errors.extend(f"runtime index orphan entry (no directory): {name}" for name in orphan)

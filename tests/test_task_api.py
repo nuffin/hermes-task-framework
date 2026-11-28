@@ -24,6 +24,7 @@ class TaskApiTests(unittest.TestCase):
             "HERMES_INFERENCE_MODEL": "test/model",
             "HERMES_INFERENCE_PROVIDER": "test-provider",
             "HERMES_MODEL_RESOLVER": "test-resolver",
+            "HERMES_REPOSITORY_BOOTSTRAP_POLICY": "create-authorized",
         })
         self.steps_file = self.tasks_root / "structured-steps.json"
         self.steps_file.write_text(json.dumps([{

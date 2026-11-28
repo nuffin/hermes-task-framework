@@ -614,7 +614,11 @@ def cmd_reindex():
     if str(framework_root) not in sys.path:
         sys.path.insert(0, str(framework_root))
     from schema.artifact import inspect_artifact_tree
-    contracts = sorted(root.rglob("task-contract.yaml")) if root.exists() else []
+    from scope import iter_scoped_paths
+    contracts = sorted(
+        path for path in iter_scoped_paths(root)
+        if path.is_file() and path.name == "task-contract.yaml"
+    ) if root.exists() else []
     if not contracts:
         return _legacy_bypass("reindex")
     reports = []
@@ -738,7 +742,7 @@ def _load_structured_steps(steps_file):
 def _legacy_cmd_create(name, from_inbox=None, description=None, allow_duplicate=False, parent=None, model=None, provider=None):
     """Legacy create implementation is retained only as a fail-closed entry."""
     return _legacy_bypass("legacy-create")
-def cmd_create(name, from_inbox=None, description=None, allow_duplicate=False, parent=None, model=None, provider=None, steps_file=None):
+def cmd_create(name, from_inbox=None, description=None, allow_duplicate=False, parent=None, model=None, provider=None, steps_file=None, repository_policy=None):
     """Create through the canonical Phase 3 bootstrap and projection writer."""
     slug = re.sub(r"[^a-z0-9-]", "", name.lower().replace(" ", "-")).strip("-") or "task"
     try:
@@ -805,6 +809,7 @@ def cmd_create(name, from_inbox=None, description=None, allow_duplicate=False, p
             contract, actor=creation_actor, steps=structured_steps,
             auxiliary_dirs=["input", "output/docs", "output/logs", "cache", "scripts", "tmp"],
             auxiliary_files=auxiliary_files, inbox_source=inbox_source,
+            repository_policy=repository_policy,
         )
     except Phase3Error as exc:
         return _phase3_emit({"schema": "error-result", "version": "v1", "ok": False,
@@ -815,6 +820,8 @@ def cmd_create(name, from_inbox=None, description=None, allow_duplicate=False, p
     if not result.get("readback"):
         return _phase3_emit(result)
     print(f"Created task:\n  hash={h}\n  dir={task_dir}")
+    if result.get("repository"):
+        print("  repository=" + json.dumps(result["repository"], ensure_ascii=False, sort_keys=True))
     return True
 
 
@@ -920,6 +927,9 @@ new commands:
                         help='(create) persist the task creation model for remote dispatch')
     parser.add_argument('--provider', dest='provider', default=None,
                         help='(create) persist the task creation provider for remote dispatch')
+    parser.add_argument('--repository-policy', dest='repository_policy',
+                        default=os.environ.get('HERMES_REPOSITORY_BOOTSTRAP_POLICY'),
+                        help='(create) existing-only or explicit authorization to create a new owning Git repository')
     parser.add_argument('--name', dest='task_name', default=None,
                         help='(accept) override auto-derived task name')
     parser.add_argument('--reason', dest='reason', default='',
@@ -937,7 +947,7 @@ new commands:
         'list':       lambda: cmd_list(args.args[0] if args.args else None),
 
         'ensure-all': cmd_ensure_all,
-        'create':     lambda: cmd_create(args.args[0], from_inbox=args.from_inbox, description=args.description, allow_duplicate=args.allow_duplicate, parent=args.parent, model=args.model, provider=args.provider, steps_file=args.steps_file) if args.args else False,
+        'create':     lambda: cmd_create(args.args[0], from_inbox=args.from_inbox, description=args.description, allow_duplicate=args.allow_duplicate, parent=args.parent, model=args.model, provider=args.provider, steps_file=args.steps_file, repository_policy=args.repository_policy) if args.args else False,
         'accept':     lambda: cmd_accept(args.args[0], name=args.task_name) if args.args else False,
         'decline':    lambda: cmd_decline(args.args[0], reason=args.reason) if args.args else False,
         'status':     lambda: cmd_status(args.args[0], args.args[1], reason=args.reason) if len(args.args) >= 2 else False,
