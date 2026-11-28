@@ -73,6 +73,7 @@ def _files(root: Path) -> tuple[str, ...]:
         _guarded_path(root, allow_missing=True)
     except PathSecurityError:
         return ()
+    _guarded_path(root, allow_missing=True)
     if not root.exists():
         return ()
     try:
@@ -84,7 +85,9 @@ def _files(root: Path) -> tuple[str, ...]:
     for path in iter_scoped_paths(root):
         if path.is_symlink():
             continue
+        _guarded_path(path, root=root, allow_missing=False)
         relative = path.relative_to(root)
+        _guarded_path(path, root=root, allow_missing=False)
         if (
             not path.is_file()
             or path.name in {_JOURNAL, _CHILD_JOURNAL, _RECOVERY, _RECOVERY_HISTORY}
@@ -101,6 +104,7 @@ def _validate_root(path: Path) -> None:
         _assert_task_tree(path)
     except PathSecurityError as exc:
         raise RuntimeIntegrityError(str(exc)) from exc
+    _guarded_path(path, allow_missing=False)
     if not path.is_dir():
         raise RuntimeIntegrityError(f"repair root must be a real directory: {path}")
 
@@ -118,11 +122,13 @@ def _root_digest(root: Path, files: tuple[str, ...] | None = None) -> str:
 def _digest_path(root: Path, relative: str) -> str | None:
     target = root / relative
     try:
-        assert_safe_path(target, root=root, allow_missing=True, require_regular=True)
+        _guarded_path(target, root=root, allow_missing=True, require_regular=True)
     except PathSecurityError:
         raise RuntimeIntegrityError(f"unsafe repair path: {relative}")
+    _guarded_path(target, root=root, allow_missing=True, require_regular=True)
     if not target.exists():
         return None
+    _guarded_path(target, root=root, allow_missing=False, require_regular=True)
     return content_digest(target.read_bytes())
 
 
@@ -164,6 +170,7 @@ def _read_json_object(path: Path) -> dict[str, Any] | None:
     if not path.exists():
         return None
     try:
+        _guarded_path(path, allow_missing=False, require_regular=True)
         value = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         # A malformed derived projection is an inspectable drift finding.  It
@@ -202,6 +209,7 @@ def repair_check(root: str | Path) -> dict[str, Any]:
     path = Path(root).expanduser()
     findings: list[dict[str, Any]] = []
     files = _files(path)
+    _guarded_path(path, allow_missing=True)
     root_digest: str | None = _root_digest(path, files) if path.exists() and files else None
     contract_digest: str | None = None
     source_digest: str | None = None
@@ -214,7 +222,9 @@ def repair_check(root: str | Path) -> dict[str, Any]:
         with file_read_lock(path):
             snapshot = _canonical_snapshot(path)
             contract_digest = content_digest(snapshot["contract"])
-            source_digest = content_digest((path / "task-contract.yaml").read_bytes())
+            contract_path = path / "task-contract.yaml"
+            _guarded_path(contract_path, root=path, allow_missing=False, require_regular=True)
+            source_digest = content_digest(contract_path.read_bytes())
             canonical_digest = _canonical_snapshot_digest(snapshot)
             snapshot_id = canonical_digest
             expected_index = _index_value_for(path, snapshot)
@@ -436,7 +446,9 @@ def _remove_recovery_file(root: Path, relative: str, expected: str | None) -> No
         raise RuntimeIntegrityError(f"recovery CAS changed: {relative}")
     target = root / relative
     _guarded_path(target, root=root, allow_missing=True, require_regular=True)
+    _guarded_path(target, root=root, allow_missing=True, require_regular=True)
     if target.exists():
+        _guarded_path(target, root=root, allow_missing=False, require_regular=True)
         target.unlink()
 
 
@@ -444,8 +456,10 @@ def _preserve_recovery_record(root: Path, relative: str, *, stage: str) -> None:
     """Append the exact prior recovery record before replacing or deleting it."""
     source = root / relative
     _guarded_path(source, root=root, allow_missing=True, require_regular=True)
+    _guarded_path(source, root=root, allow_missing=True, require_regular=True)
     if not source.exists():
         return
+    _guarded_path(source, root=root, allow_missing=False, require_regular=True)
     raw = source.read_bytes()
     entry: dict[str, Any] = {
         "schema": "mutation-recovery-history", "version": "v1",
@@ -465,6 +479,7 @@ def _preserve_recovery_record(root: Path, relative: str, *, stage: str) -> None:
     history_readback = _recovery_history_readback(root)
     sequence = len(history_readback["entries"]) + 1
     entry["sequence"] = sequence
+    _guarded_path(history, root=root, allow_missing=True, require_regular=True)
     with history.open("ab") as handle:
         handle.write((canonicalize(entry) + "\n").encode("utf-8"))
         handle.flush()
@@ -512,7 +527,9 @@ def _apply_plan(
             snapshot = _canonical_snapshot(root)
             if _canonical_snapshot_digest(snapshot) != candidate["canonical_snapshot_digest"]:
                 return {"ok": False, "code": "CAS_CONFLICT", "mutation_applied": False, "readback": False, "write_set": []}
-            if candidate["source_digest"] != content_digest((root / "task-contract.yaml").read_bytes()):
+            contract_path = root / "task-contract.yaml"
+            _guarded_path(contract_path, root=root, allow_missing=False, require_regular=True)
+            if candidate["source_digest"] != content_digest(contract_path.read_bytes()):
                 return {"ok": False, "code": "CAS_CONFLICT", "message": "canonical contract source digest changed", "mutation_applied": False, "readback": False, "write_set": []}
             fresh_report = repair_check(root)
             if content_digest(fresh_report) != candidate["source_report_digest"]:
@@ -567,7 +584,12 @@ def _apply_plan(
                 evidence = []
                 for relative in target_paths:
                     target = root / relative
-                    digest = content_digest(target.read_bytes()) if target.exists() else content_digest(b"")
+                    _guarded_path(target, root=root, allow_missing=True, require_regular=True)
+                    if target.exists():
+                        _guarded_path(target, root=root, allow_missing=False, require_regular=True)
+                        digest = content_digest(target.read_bytes())
+                    else:
+                        digest = content_digest(b"")
                     evidence.append({"path": relative, "digest": digest, "readback_digest": digest, "kind": "readback"})
                 receipt_result = {
                     "ok": True, "operation": operation, "mode": "W", "plan_digest": plan_digest,
@@ -606,9 +628,10 @@ def _apply_plan(
                     if action["action"] == "clear-recovery":
                         _remove_recovery_file(root, action["path"], action["expected_digest"])
                 clear_journal = next(item for item in system_set if item["action"] == "clear-journal")
+                _guarded_path(journal_path, root=root, allow_missing=True, require_regular=True)
                 if clear_journal["path"] != _JOURNAL or not journal_path.exists():
                     raise RuntimeIntegrityError("journal cleanup path is not the declared transaction path")
-                assert_safe_path(journal_path, root=root, allow_missing=False, require_regular=True)
+                _guarded_path(journal_path, root=root, allow_missing=False, require_regular=True)
                 journal_path.unlink()
                 final = _readback_runtime_unlocked(root)
                 return {
@@ -620,7 +643,7 @@ def _apply_plan(
                     "post_digest": _root_digest(root),
                     "recovery_history": copy.deepcopy(final["recovery_history"]),
                     "recovery_history_digest": final["recovery_history"]["digest"],
-                    "recovery_cleared": not (root / _RECOVERY).exists() and not (root / _JOURNAL).exists(),
+                    "recovery_cleared": not _guarded_path(root / _RECOVERY, root=root, allow_missing=True, require_regular=True).exists() and not _guarded_path(root / _JOURNAL, root=root, allow_missing=True, require_regular=True).exists(),
                 }
             except BaseException as exc:
                 # Never roll back canonical facts or delete evidence.  The

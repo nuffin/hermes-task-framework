@@ -19,7 +19,7 @@ from typing import Any
 from schema import RECEIPT_KINDS as _RECEIPT_KINDS, validate as _validate_schema
 
 from .contracts import exit_code_for
-from .runtime import file_lock, file_read_lock
+from .runtime import _guarded_path, file_lock, file_read_lock
 from .validator import canonicalize, content_digest
 
 RECEIPT_KINDS = frozenset(_RECEIPT_KINDS)
@@ -138,6 +138,7 @@ class ReceiptStore:
     def _read_unlocked(self, receipt_id: str) -> dict[str, Any]:
         path = self._path(receipt_id)
         try:
+            _guarded_path(path, root=self.root, allow_missing=False, require_regular=True)
             value = json.loads(path.read_text(encoding="utf-8"))
         except (FileNotFoundError, json.JSONDecodeError) as exc:
             raise ReceiptIntegrityError(f"cannot read receipt {receipt_id}: {exc}") from exc
@@ -146,6 +147,7 @@ class ReceiptStore:
     def preflight(self, receipt: Mapping[str, Any]) -> None:
         checked = _check(receipt)
         path = self._path(str(checked["receipt_id"]))
+        _guarded_path(path, root=self.root, allow_missing=True, require_regular=True)
         if path.exists():
             prior = self._read_unlocked(str(checked["receipt_id"]))
             if content_digest(prior) != content_digest(checked):
@@ -155,11 +157,13 @@ class ReceiptStore:
         checked = _check(receipt)
         path = self._path(str(checked["receipt_id"]))
         with file_lock(self.root):
+            _guarded_path(path, root=self.root, allow_missing=True, require_regular=True)
             if path.exists():
                 prior = self._read_unlocked(str(checked["receipt_id"]))
                 if content_digest(prior) == content_digest(checked):
                     return prior
                 raise ReceiptConflictError(f"receipt already exists with different content: {checked['receipt_id']}")
+            _guarded_path(path, root=self.root, allow_missing=True, require_regular=True)
             _atomic_write(path, canonicalize(checked) + "\n")
             return self._read_unlocked(str(checked["receipt_id"]))
 
@@ -167,18 +171,21 @@ class ReceiptStore:
         path = self._path(receipt_id)
         with file_read_lock(self.root):
             try:
+                _guarded_path(path, root=self.root, allow_missing=False, require_regular=True)
                 value = json.loads(path.read_text(encoding="utf-8"))
             except (FileNotFoundError, json.JSONDecodeError) as exc:
                 raise ReceiptIntegrityError(f"cannot read receipt {receipt_id}: {exc}") from exc
             return _check(value)
 
     def list(self) -> list[dict[str, Any]]:
+        _guarded_path(self.directory, root=self.root, allow_missing=True)
         if not self.directory.exists():
             return []
         with file_read_lock(self.root):
             values = []
             for path in sorted(self.directory.glob("*.json")):
                 try:
+                    _guarded_path(path, root=self.root, allow_missing=False, require_regular=True)
                     value = json.loads(path.read_text(encoding="utf-8"))
                 except (OSError, json.JSONDecodeError) as exc:
                     raise ReceiptIntegrityError(f"cannot read receipt {path.stem}: {exc}") from exc

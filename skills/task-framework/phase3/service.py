@@ -23,6 +23,7 @@ from phase2.runtime import (
     MetadataIntegrityError,
     _INDEX_RECOVERY_CAPABILITY,
     _validated_step_briefs,
+    _guarded_path,
     readback_runtime,
 )
 from phase2.repository import RepositoryPolicyError, prepare_repository
@@ -184,8 +185,10 @@ def _validate_evidence(root: Path, evidence: list[Any], *, task_id: str, epoch: 
             candidate.relative_to(root.resolve())
         except ValueError as exc:
             raise Phase3Error("PATH_ESCAPE", "evidence path escapes task root") from exc
+        _guarded_path(candidate, root=root, allow_missing=True, require_regular=True)
         if not candidate.is_file():
             raise Phase3Error("BLOCKED", f"evidence path does not exist: {value['path']}")
+        _guarded_path(candidate, root=root, allow_missing=False, require_regular=True)
         digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
         if digest != value["digest"] or value["readback_digest"] != digest:
             raise Phase3Error("DIGEST_MISMATCH", f"evidence digest mismatch: {value['path']}")
