@@ -22,6 +22,7 @@ from .runtime import (
     StaleEpochError,
     _atomic_write,
     assert_safe_path,
+    _guarded_path,
     bootstrap_task,
     content_digest,
     file_lock,
@@ -29,7 +30,6 @@ from .runtime import (
     readback_child_binding,
     RuntimeIntegrityError,
     _INDEX_RECOVERY_CAPABILITY,
-    _INDEX_RECOVERY_REASON,
     _recovery_evidence_authorized,
 )
 from .validator import (
@@ -73,6 +73,13 @@ def _now() -> str:
     return dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def _reject_scoped_symlink(path: Path, *, operation: str) -> bool:
+    """Reject opaque scope entries before any metadata or byte operation."""
+    if path.is_symlink():
+        raise RuntimeIntegrityError(f"symlink {operation} entry refused: {path}")
+    return True
+
+
 def _actor(value: Mapping[str, Any] | None) -> dict[str, Any]:
     actor = dict(value or {})
     if not actor.get("session_id") or not actor.get("dispatch_id"):
@@ -113,12 +120,25 @@ def _replay_identity(event: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _refresh_index(root: Path) -> None:
+    if root.is_symlink():
+        raise RuntimeIntegrityError(f"symlink index root refused: {root}")
     entries = sorted(str(p.relative_to(root)) for p in iter_scoped_paths(root)
-                     if p.is_file() and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json"}
-                     and ".runtime.lock" not in str(p) and "subtasks" not in p.relative_to(root).parts)
-    contract = validate_document("task-contract", (root / "task-contract.yaml").read_text(encoding="utf-8"))
+                     if _reject_scoped_symlink(p, operation="index") and p.is_file()
+                     and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json"}
+                     and ".runtime.lock" not in str(p) and "subtasks" not in p.relative_to(root).parts
+                     and not (p.relative_to(root).parts[:2] == ("runtime", "receipts")
+                               and (p.name.startswith("repair-") or p.name.startswith("receipt-repair-")
+                                    or p.name.startswith("receipt-reindex-apply-"))))
+    contract_path = root / "task-contract.yaml"
+    assert_safe_path(contract_path, root=root, allow_missing=False, require_regular=True)
+    contract = validate_document("task-contract", contract_path.read_text(encoding="utf-8"))
+    digests: dict[str, str] = {}
+    for entry in entries:
+        target = root / entry
+        assert_safe_path(target, root=root, allow_missing=False, require_regular=True)
+        digests[entry] = content_digest(target.read_bytes())
     value = {"contract_digest": content_digest(contract), "entries": entries,
-             "digests": {entry: content_digest((root / entry).read_bytes()) for entry in entries}}
+             "digests": digests}
     from .runtime import _atomic_write
     _atomic_write(root / "INDEX", json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n")
 
@@ -142,8 +162,11 @@ def _child_journal_path(root: Path) -> Path:
 
 def _read_child_journal(root: Path) -> dict[str, Any] | None:
     path = _child_journal_path(root)
-    if not path.is_file():
+    if path.is_symlink():
+        raise MutationRejected("PATH_ESCAPE", "child-create recovery journal symlink refused")
+    if not path.exists():
         return None
+    assert_safe_path(path, root=_scope_root(root), allow_missing=False, require_regular=True)
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -173,18 +196,21 @@ def _canonical_child_task_id_exists(parent: Mapping[str, Any], root: Path,
         if event.get("event_type") == "CHILD_CREATED" and child.get("task_id") == child_task_id:
             return True
     subtasks = root / "subtasks"
+    _guarded_path(subtasks, root=root, allow_missing=True)
     if not subtasks.exists():
         return False
-    assert_safe_path(subtasks, root=root, allow_missing=False)
+    _guarded_path(subtasks, root=root, allow_missing=False)
     if not subtasks.is_dir():
         return False
     for candidate in subtasks.iterdir():
-        assert_safe_path(candidate, root=root, allow_missing=False)
+        _guarded_path(candidate, root=root, allow_missing=False)
         if not candidate.is_dir():
             continue
         contract_path = candidate / "task-contract.yaml"
+        _guarded_path(contract_path, root=root, allow_missing=True)
         if not contract_path.is_file():
             continue
+        _guarded_path(contract_path, root=root, allow_missing=False, require_regular=True)
         try:
             value = validate_document("task-contract", contract_path.read_text(encoding="utf-8"))
         except (OSError, RuntimeError, ValueError, TypeError):
@@ -221,36 +247,47 @@ def _verify_child_receipt(receipt: Mapping[str, Any], parent_event: Mapping[str,
 
 
 def _snapshot_bytes(root: Path) -> dict[str, bytes]:
+    if root.is_symlink():
+        raise RuntimeIntegrityError(f"symlink snapshot root refused: {root}")
     if not root.exists():
         return {}
     return {
         str(path.relative_to(root)): path.read_bytes()
         for path in iter_scoped_paths(root)
-        if path.is_file() and path.name not in {_JOURNAL, _CHILD_JOURNAL, _RECOVERY}
+        if _reject_scoped_symlink(path, operation="snapshot") and path.is_file()
+        and path.name not in {_JOURNAL, _CHILD_JOURNAL, _RECOVERY}
     }
 
 
 def _restore_bytes(root: Path, snapshot: Mapping[str, bytes]) -> None:
+    if root.is_symlink():
+        raise RuntimeIntegrityError(f"symlink restore root refused: {root}")
     if root.exists():
         for path in sorted(iter_scoped_paths(root), reverse=True):
+            _reject_scoped_symlink(path, operation="restore")
             if path.is_file() and path.name not in {_JOURNAL, _CHILD_JOURNAL, _RECOVERY}:
                 path.unlink()
             elif path.is_dir() and not any(path.iterdir()):
                 path.rmdir()
     for relative, content in snapshot.items():
         destination = root / relative
+        assert_safe_path(destination, root=root, allow_missing=True, require_regular=True)
         destination.parent.mkdir(parents=True, exist_ok=True)
+        assert_safe_path(destination, root=root, allow_missing=True, require_regular=True)
         destination.write_bytes(content)
 
 
 def _journal(root: Path, state: Mapping[str, Any]) -> None:
+    path = root / _JOURNAL
+    assert_safe_path(path, root=root, allow_missing=True, require_regular=True)
     root.mkdir(parents=True, exist_ok=True)
-    (root / _JOURNAL).write_text(json.dumps(dict(state), sort_keys=True) + "\n", encoding="utf-8")
+    assert_safe_path(path, root=root, allow_missing=True, require_regular=True)
+    path.write_text(json.dumps(dict(state), sort_keys=True) + "\n", encoding="utf-8")
 
 
 def _cleanup_new_empty_root(root: Path, *, existed_before: bool) -> None:
     """Remove only a newly-created, now-empty task root after pre-commit failure."""
-    if existed_before or not root.is_dir() or root.is_symlink():
+    if existed_before or root.is_symlink() or not root.is_dir():
         return
     try:
         if not any(root.iterdir()):
@@ -263,6 +300,8 @@ def _cleanup_new_empty_root(root: Path, *, existed_before: bool) -> None:
 
 def _cleanup_recovery_evidence(root: Path) -> None:
     """Remove transaction evidence only after strict readback succeeds."""
+    assert_safe_path(root / _JOURNAL, root=root, allow_missing=True, require_regular=True)
+    assert_safe_path(root / _RECOVERY, root=root, allow_missing=True, require_regular=True)
     (root / _JOURNAL).unlink(missing_ok=True)
     (root / _RECOVERY).unlink(missing_ok=True)
 
@@ -306,16 +345,23 @@ def _transaction(root: Path, action, *, allow_child_journal: bool = False,
     # index refresh, and readback.  Taking it only around the final append lets
     # two writers prepare against the same snapshot and violates the single
     # task-writer contract.
+    if root.is_symlink():
+        raise MutationRejected("PATH_ESCAPE", "transaction root symlink refused")
     root_existed_before = root.exists()
     with file_lock(root):
         if not allow_child_journal:
             _assert_no_child_recovery(root)
-        preexisting_recovery = (root / _JOURNAL).is_file() or (root / _RECOVERY).is_file()
+        journal_path = root / _JOURNAL
+        recovery_path = root / _RECOVERY
+        assert_safe_path(journal_path, root=root, allow_missing=True, require_regular=True)
+        assert_safe_path(recovery_path, root=root, allow_missing=True, require_regular=True)
+        preexisting_recovery = journal_path.exists() or recovery_path.exists()
         if preexisting_recovery and not allow_recovery:
             raise MutationRejected("BLOCKED", "task has unresolved mutation recovery state")
         before = _snapshot_bytes(root)
         event_path = root / "runtime" / "state" / "events.jsonl"
-        event_before = event_path.read_bytes() if event_path.is_file() else b""
+        assert_safe_path(event_path, root=root, allow_missing=True, require_regular=True)
+        event_before = event_path.read_bytes() if event_path.exists() else b""
         before_digest = content_digest({relative: content_digest(content) for relative, content in before.items()})
         if not (preexisting_recovery and allow_recovery):
             _journal(root, {"schema": "mutation-journal", "version": "v1", "phase": "prepared", "root": str(root), "before_digest": before_digest})
@@ -324,7 +370,8 @@ def _transaction(root: Path, action, *, allow_child_journal: bool = False,
             _cleanup_recovery_evidence(root)
             return result
         except BaseException as exc:
-            event_after = event_path.read_bytes() if event_path.is_file() else b""
+            assert_safe_path(event_path, root=root, allow_missing=True, require_regular=True)
+            event_after = event_path.read_bytes() if event_path.exists() else b""
             # A child-create action can have durably committed a child event
             # while the parent event is still unchanged.  Do not let the
             # ordinary single-tree rollback erase that evidence or the
@@ -351,8 +398,9 @@ def _transaction(root: Path, action, *, allow_child_journal: bool = False,
                 (root / _RECOVERY).write_text(json.dumps({"schema": "recovery", "version": "v1", "needs_recovery": True, "error": str(exc)}, sort_keys=True) + "\n", encoding="utf-8")
             elif event_after == event_before:
                 _restore_bytes(root, before)
+                assert_safe_path(journal_path, root=root, allow_missing=True, require_regular=True)
                 if not preexisting_recovery:
-                    (root / _JOURNAL).unlink(missing_ok=True)
+                    journal_path.unlink(missing_ok=True)
                 _cleanup_new_empty_root(root, existed_before=root_existed_before)
             else:
                 _journal(root, {"schema": "mutation-journal", "version": "v1", "phase": "needs_recovery", "root": str(root), "before_digest": before_digest, "error": str(exc)})
@@ -627,8 +675,7 @@ class MutationService:
                 journal["phase"] = "parent_committed"
                 _write_child_journal(self.root, journal)
                 binding_readback = readback_child_binding(
-                    self.root, child_root, parent_event,
-                    authorized_root=self.authorized_root, allow_stale_index=True
+                    self.root, child_root, parent_event, authorized_root=self.authorized_root
                 )
                 receipt_result = {"ok": True, "operation": "child-create", "event_type": "CHILD_CREATED", "request_id": request_value["request_id"],
                     "parent": {**parent_payload["parent"], "event_digest": content_digest(parent_event), "event_source_digest": parent_event["source_digest"]},
@@ -647,7 +694,8 @@ class MutationService:
                 return result
             except BaseException as exc:
                 child_event_path = child_root / "runtime" / "state" / "events.jsonl"
-                child_fact = child_fact or (child_event_path.is_file() and bool(child_event_path.read_bytes()))
+                assert_safe_path(child_event_path, root=child_root, allow_missing=True, require_regular=True)
+                child_fact = child_fact or (child_event_path.exists() and bool(child_event_path.read_bytes()))
                 if journal_written and (child_fact or parent_fact):
                     journal["phase"] = "needs_recovery"
                     journal["error"] = str(exc)
@@ -667,6 +715,7 @@ class MutationService:
                         _child_journal_path(self.root).unlink(missing_ok=True)
                     if child_root.exists():
                         for path in sorted(iter_scoped_paths(child_root), reverse=True):
+                            _reject_scoped_symlink(path, operation="child cleanup")
                             if path.is_file(): path.unlink()
                             elif path.is_dir(): path.rmdir()
                         child_root.rmdir()
@@ -701,10 +750,7 @@ class MutationService:
 
     def _mutation_readback(self, *, recovery_capability: object | None = None) -> dict[str, Any]:
         try:
-            allow_stale_index = recovery_capability is _INDEX_RECOVERY_CAPABILITY
-            if recovery_capability is not None and not allow_stale_index:
-                raise MutationRejected("SCHEMA_INVALID", "invalid stale INDEX recovery capability")
-            return readback_runtime(self.root, allow_stale_index=allow_stale_index)
+            return readback_runtime(self.root, recovery_capability=recovery_capability)
         except MetadataIntegrityError:
             raise
         except (OSError, ValueError, RuntimeError) as exc:
@@ -721,26 +767,14 @@ class MutationService:
             value = json.loads(journal.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return True
-        return not (
-            isinstance(value, Mapping)
-            and value.get("schema") == "mutation-journal"
-            and value.get("version") == "v1"
-            and value.get("phase") == "prepared"
-        )
+        return not (isinstance(value, Mapping) and value.get("schema") == "mutation-journal"
+                    and value.get("version") == "v1" and value.get("phase") == "prepared")
 
     @staticmethod
     def _index_recovery_is_authorized(root: Path, snapshot: Mapping[str, Any]) -> bool:
-        """Recognize only the framework's INDEX-only recovery marker.
-
-        The marker is not canonical authority.  It is accepted here only when
-        tolerant readback independently proves that the contract, event log,
-        reducer state, projection manifest, receipts, and evidence are sound,
-        and the durable recovery metadata names exactly the INDEX drift.
-        """
-        if (snapshot.get("index_valid")
-                or snapshot.get("index_error") != _INDEX_RECOVERY_REASON):
-            return False
-        return _recovery_evidence_authorized(root)
+        return (snapshot.get("index_valid") is False
+                and snapshot.get("index_error") == "INDEX entries are stale"
+                and _recovery_evidence_authorized(root))
 
     def _mutate(self, kind: str, payload: Mapping[str, Any], *, actor: Mapping[str, Any] | None,
                 expected_epoch: int | None, result_id: str | None, step_id: str | None = None,
@@ -750,10 +784,7 @@ class MutationService:
         if recovery_capability is not None and not allow_stale_index_recovery:
             raise MutationRejected("SCHEMA_INVALID", "invalid stale INDEX recovery capability")
         if allow_stale_index_recovery and kind != "ABANDONED":
-            raise MutationRejected(
-                "SCHEMA_INVALID",
-                "stale INDEX recovery is restricted to ABANDONED",
-            )
+            raise MutationRejected("SCHEMA_INVALID", "stale INDEX recovery is restricted to ABANDONED")
         _target_gate(self.root, target)
         try:
             actor_value = _actor(actor)
@@ -772,33 +803,15 @@ class MutationService:
         def commit():
             # Preparation and preflight intentionally happen inside the same
             # lease as the commit.  This is the snapshot/CAS boundary.
-            current = self._mutation_readback(
-                recovery_capability=recovery_capability
-            )
+            current = self._mutation_readback(recovery_capability=recovery_capability)
             if current.get("needs_recovery") and not (
-                    allow_stale_index_recovery
-                    and self._index_recovery_is_authorized(self.root, current)):
-                if (allow_stale_index_recovery
-                        and not self._recovery_evidence_present(self.root)):
-                    self.mark_recovery(
-                        RuntimeIntegrityError(
-                            current.get("index_error") or "INDEX recovery authorization failed"
-                        )
-                    )
+                    allow_stale_index_recovery and self._index_recovery_is_authorized(self.root, current)):
                 raise MutationRejected("BLOCKED", "task has needs_recovery state; repair must resolve the journal")
-            if (allow_stale_index_recovery
-                    and not current.get("index_valid")
+            if (allow_stale_index_recovery and not current.get("index_valid")
                     and not self._index_recovery_is_authorized(self.root, current)):
                 if not self._recovery_evidence_present(self.root):
-                    self.mark_recovery(
-                        RuntimeIntegrityError(
-                            current.get("index_error") or "INDEX recovery authorization failed"
-                        )
-                    )
-                raise MutationRejected(
-                    "BLOCKED",
-                    "stale INDEX requires an exact recovery marker or journal",
-                )
+                    self.mark_recovery(RuntimeIntegrityError(current.get("index_error") or "INDEX recovery authorization failed"))
+                raise MutationRejected("BLOCKED", "stale INDEX requires an exact recovery marker or journal")
             contract = current["contract"]
             epoch = current["state"]["epoch"]
             if expected_epoch is not None and expected_epoch != epoch:
@@ -879,14 +892,10 @@ class MutationService:
             try:
                 if allow_stale_index_recovery:
                     committed_event = self.events._append_with_capability(
-                        event,
-                        capability=_INDEX_RECOVERY_CAPABILITY,
-                        result_id=result_id,
+                        event, capability=_INDEX_RECOVERY_CAPABILITY, result_id=result_id,
                     )
                 else:
-                    committed_event = self.events.append(
-                        event, result_id=result_id,
-                    )
+                    committed_event = self.events.append(event, result_id=result_id)
             except StaleEpochError as exc:
                 raise MutationRejected("EPOCH_CONFLICT", str(exc)) from exc
             except CASConflictError as exc:
@@ -896,13 +905,8 @@ class MutationService:
             snapshot = self.readback()
             snapshot.update({"event": committed_event, "receipt": committed_receipt})
             return snapshot
-        return _transaction(
-            self.root, commit,
-            allow_recovery=(
-                allow_stale_index_recovery
-                and self._recovery_evidence_present(self.root)
-            ),
-        )
+        return _transaction(self.root, commit,
+                            allow_recovery=allow_stale_index_recovery and self._recovery_evidence_present(self.root))
 
     def transition(self, event_type: str, payload: Mapping[str, Any] | None = None, *, actor: Mapping[str, Any] | None = None,
                    expected_epoch: int | None = None, result_id: str | None = None, step_id: str | None = None,
@@ -922,12 +926,7 @@ class MutationService:
             result = self._mutate_reopen(reopen_payload, actor=actor, expected_epoch=reopen_epoch, result_id=result_id, step_id=step_id, event_type=event_type)
             return result
         receipt_kind = "completion" if event_type == "ACCEPTED" else ("review" if event_type == "BLOCKED" else ("supersede" if event_type == "SUPERSEDED" else "execution"))
-        return self._mutate(
-            event_type, payload or {}, actor=actor, expected_epoch=expected_epoch,
-            result_id=result_id, step_id=step_id, receipt_kind=receipt_kind,
-            target=target,
-            recovery_capability=recovery_capability,
-        )
+        return self._mutate(event_type, payload or {}, actor=actor, expected_epoch=expected_epoch, result_id=result_id, step_id=step_id, receipt_kind=receipt_kind, target=target, recovery_capability=recovery_capability)
 
     def _mutate_reopen(self, payload: Mapping[str, Any], *, actor: Mapping[str, Any] | None,
                        expected_epoch: int, result_id: str | None, step_id: str | None, event_type: str = "REOPENED") -> dict[str, Any]:

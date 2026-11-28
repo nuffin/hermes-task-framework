@@ -8,8 +8,7 @@ from typing import Iterable
 EXTERNAL_CHECKOUT_DIRS = frozenset({"worktrees", "repos", "repositories"})
 GIT_METADATA_DIR = ".git"
 
-# These names are development/runtime workspace material, not task evidence.
-# Keep this policy here so every canonical-scope consumer has the same boundary.
+# Development/runtime workspace material is outside canonical task evidence.
 TRANSIENT_DIRECTORY_NAMES = frozenset({
     "tmp", "cache", ".cache", "node_modules", "__pycache__", ".pytest_cache",
     ".mypy_cache", ".ruff_cache", "dist", "build", "coverage", ".venv", "venv",
@@ -31,45 +30,46 @@ def is_git_metadata_path(path: Path, root: Path) -> bool:
 
 def is_transient_path(path: Path, root: Path) -> bool:
     parts = relative_parts(path, root)
-    return bool(
-        TRANSIENT_DIRECTORY_NAMES.intersection(parts)
-        or path.name.endswith(tuple(TRANSIENT_FILE_SUFFIXES))
-    )
+    return bool(TRANSIENT_DIRECTORY_NAMES.intersection(parts)
+                or path.name.endswith(tuple(TRANSIENT_FILE_SUFFIXES)))
 
 
 def is_canonical_task_path(path: Path, root: Path) -> bool:
-    return (
-        not is_external_checkout_path(path, root)
-        and not is_git_metadata_path(path, root)
-        and not is_transient_path(path, root)
-    )
-
-
-def _is_pruned_directory_name(name: str) -> bool:
-    return (
-        name == GIT_METADATA_DIR
-        or name in EXTERNAL_CHECKOUT_DIRS
-        or name in TRANSIENT_DIRECTORY_NAMES
-        or name.endswith(tuple(TRANSIENT_FILE_SUFFIXES))
-    )
+    return (not is_external_checkout_path(path, root)
+            and not is_git_metadata_path(path, root)
+            and not is_transient_path(path, root))
 
 
 def iter_scoped_paths(root: Path) -> Iterable[Path]:
-    """Yield canonical entries without traversing development workspaces.
+    """Yield task-scope entries without following links or entering boundaries.
 
-    ``Path.rglob`` does not provide a prune hook and can expose entries below
-    package-manager workspaces before scope validation sees them.  ``os.walk``
-    with ``followlinks=False`` lets us prune those directories top-down while
-    still yielding a symlink located in a canonical directory.  Canonical
-    symlinks therefore remain visible to the fail-closed integrity checks.
+    ``Path.rglob`` enumerates before callers can prune a directory and its
+    ``is_file``/``is_dir`` helpers follow symlinks.  Use ``scandir`` so the
+    boundary decision is made from the directory entry itself, and yield a
+    symlink as an opaque entry without ever descending through it.  Callers
+    that consume file bytes must reject such entries before asking for file
+    metadata or opening them.
     """
     root = root.resolve(strict=True)
-    scoped: list[Path] = []
-    for current, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
-        dirnames[:] = sorted(name for name in dirnames if not _is_pruned_directory_name(name))
-        entries = [Path(current) / name for name in (*dirnames, *sorted(filenames))]
-        scoped.extend(path for path in entries if is_canonical_task_path(path, root))
-    yield from sorted(scoped)
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = sorted(Path(entry.path) for entry in os.scandir(current)
+                             if entry.name not in {GIT_METADATA_DIR, *EXTERNAL_CHECKOUT_DIRS})
+        except OSError:
+            raise
+        for path in entries:
+            if path.is_symlink():
+                yield path
+                continue
+            if path.is_dir():
+                if is_canonical_task_path(path, root):
+                    yield path
+                    stack.append(path)
+                continue
+            if is_canonical_task_path(path, root):
+                yield path
 
 
 __all__ = [

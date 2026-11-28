@@ -16,6 +16,8 @@ sys.path.insert(0, str(ROOT / "skills" / "task-artifact-integrity" / "scripts"))
 from phase2.repository import IGNORE_RULES, detect_repository
 from phase2.runtime import PathSecurityError, readback_runtime
 from phase3 import GuardedMutationService, invoke
+from phase3.service import Phase3Error, _snapshot_files
+from scope import iter_scoped_paths
 from task_api import describe_path
 from task_integrity import build_manifest
 from task_symlink_policy import inspect_task
@@ -153,6 +155,25 @@ def test_external_checkout_boundary_is_excluded_from_manifest_readback_and_paren
     subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
     staged = subprocess.run(["git", "-C", str(repo), "diff", "--cached", "--name-only"], check=True, capture_output=True, text=True).stdout.splitlines()
     assert not any(boundary in path.split("/") for path in staged)
+
+
+def test_pruned_scope_and_service_snapshot_reject_symlink_bytes(tmp_path: Path):
+    repo = tmp_path / "parent"
+    init_repo(repo)
+    service = bootstrap(repo / "task", None)
+    task = service.root
+    outside = tmp_path / "outside-secret.txt"
+    outside.write_text("secret\n", encoding="utf-8")
+    (task / "output" / "link.txt").symlink_to(outside)
+    external = task / "repos" / "checkout"
+    external.mkdir(parents=True)
+    (external / "link.txt").symlink_to(outside)
+
+    scoped = {path.relative_to(task).as_posix() for path in iter_scoped_paths(task)}
+    assert "repos" not in scoped
+    assert "repos/checkout/link.txt" not in scoped
+    with pytest.raises(Phase3Error, match="symlink snapshot entry refused"):
+        _snapshot_files(task)
 
 
 def test_symlink_outside_external_boundaries_still_blocks(tmp_path: Path):

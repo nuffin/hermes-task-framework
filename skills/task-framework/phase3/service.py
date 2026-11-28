@@ -16,13 +16,12 @@ from typing import Any
 
 from phase2.contracts import exit_code_for
 from phase2.mutation import MutationRejected, MutationService, _refresh_index
-from phase2.repair import reindex as phase2_reindex
-from phase2.repair import repair_apply, repair_check, repair_dry_run, repair_fill_plan
+from phase2.repair import repair_apply as phase2_repair_apply, reindex as phase2_reindex
+from phase2.repair import _reindex_apply_guarded, _repair_apply_guarded
+from phase2.repair import repair_check, repair_dry_run, repair_fill_plan, reindex_query
 from phase2.runtime import (
-    MetadataIntegrityError,
-    _INDEX_RECOVERY_CAPABILITY,
-    _validated_step_briefs,
-    readback_runtime,
+    MetadataIntegrityError, PathSecurityError, _INDEX_RECOVERY_CAPABILITY,
+    _guarded_path, _validated_step_briefs, readback_runtime,
 )
 from phase2.repository import RepositoryPolicyError, prepare_repository
 from scope import iter_scoped_paths
@@ -51,11 +50,17 @@ def error_result(code: str, message: str, *, mutation_applied: bool = False, exi
 
 
 def _snapshot_files(root: Path) -> dict[str, str]:
+    if root.is_symlink():
+        raise Phase3Error("PATH_ESCAPE", f"symlink snapshot root refused: {root}")
     if not root.exists():
         return {}
-    return {str(path.relative_to(root)): content_digest(path.read_bytes())
-            for path in iter_scoped_paths(root)
-            if path.is_file() and ".runtime.lock" not in str(path)}
+    values: dict[str, str] = {}
+    for path in iter_scoped_paths(root):
+        if path.is_symlink():
+            raise Phase3Error("PATH_ESCAPE", f"symlink snapshot entry refused: {path}")
+        if path.is_file() and ".runtime.lock" not in str(path):
+            values[str(path.relative_to(root))] = content_digest(path.read_bytes())
+    return values
 
 
 def _actor(actor: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -177,8 +182,10 @@ def _validate_evidence(root: Path, evidence: list[Any], *, task_id: str, epoch: 
             candidate.relative_to(root.resolve())
         except ValueError as exc:
             raise Phase3Error("PATH_ESCAPE", "evidence path escapes task root") from exc
+        _guarded_path(candidate, root=root, allow_missing=True, require_regular=True)
         if not candidate.is_file():
             raise Phase3Error("BLOCKED", f"evidence path does not exist: {value['path']}")
+        _guarded_path(candidate, root=root, allow_missing=False, require_regular=True)
         digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
         if digest != value["digest"] or value["readback_digest"] != digest:
             raise Phase3Error("DIGEST_MISMATCH", f"evidence digest mismatch: {value['path']}")
@@ -276,7 +283,16 @@ class GuardedMutationService:
 
     @property
     def canonical(self) -> bool:
-        return (self.root / "task-contract.yaml").is_file() and (self.root / "runtime" / "state" / "events.jsonl").is_file()
+        contract = self.root / "task-contract.yaml"
+        events = self.root / "runtime" / "state" / "events.jsonl"
+        try:
+            _guarded_path(contract, root=self.root, allow_missing=True, require_regular=True)
+            contract_is_file = contract.is_file()
+            _guarded_path(events, root=self.root, allow_missing=True, require_regular=True)
+            events_is_file = events.is_file()
+        except PathSecurityError:
+            return False
+        return contract_is_file and events_is_file
 
     def _require_canonical(self) -> None:
         if not self.canonical:
@@ -284,10 +300,7 @@ class GuardedMutationService:
 
     def _read(self, *, recovery_capability: object | None = None) -> dict[str, Any]:
         self._require_canonical()
-        allow_stale_index = recovery_capability is _INDEX_RECOVERY_CAPABILITY
-        if recovery_capability is not None and not allow_stale_index:
-            raise Phase3Error("SCHEMA_INVALID", "invalid stale INDEX recovery capability")
-        return readback_runtime(self.root, allow_stale_index=allow_stale_index)
+        return readback_runtime(self.root, recovery_capability=recovery_capability)
 
     def _mark_recovery(self, error: BaseException) -> None:
         try:
@@ -554,12 +567,16 @@ class GuardedMutationService:
         return self._transition("supersede", "SUPERSEDED", payload, actor=actor_value,
                                 expected_epoch=expected_epoch, result_id=result_id)
 
+    def _index_recovery_hint(self) -> bool:
+        """Read-only detection for the narrowly authorized stale-INDEX path."""
+        try:
+            snapshot = self._read(recovery_capability=_INDEX_RECOVERY_CAPABILITY)
+        except (Phase3Error, OSError, RuntimeError, ValueError, TypeError):
+            return False
+        return snapshot.get("index_error") == "INDEX entries are stale"
+
     def abandon(self, *, actor: Mapping[str, Any], expected_epoch: int | None = None, result_id: str | None = None, reason: str = "", target: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        return self._transition(
-            "abandon", "ABANDONED", {"reason": reason}, actor=actor,
-            expected_epoch=expected_epoch, result_id=result_id, target=target,
-            recovery_capability=_INDEX_RECOVERY_CAPABILITY,
-        )
+        return self._transition("abandon", "ABANDONED", {"reason": reason}, actor=actor, expected_epoch=expected_epoch, result_id=result_id, target=target, recovery_capability=_INDEX_RECOVERY_CAPABILITY if self._index_recovery_hint() else None)
 
     def status(self, new_status: str, *, actor: Mapping[str, Any], expected_epoch: int | None = None, result_id: str | None = None, reason: str = "", target: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Compatibility status transition; TASK.md is never edited here."""
@@ -582,10 +599,6 @@ class GuardedMutationService:
         self._require_canonical()
         actor_value = self._identity(actor)
         target_value = _validate_target(self.root, target)
-        allow_stale_index = recovery_capability is _INDEX_RECOVERY_CAPABILITY
-        if recovery_capability is not None and (
-                not allow_stale_index or command != "abandon" or event_type != "ABANDONED"):
-            raise Phase3Error("SCHEMA_INVALID", "stale INDEX recovery is restricted to guarded abandon")
         snapshot = self._mutation_read(recovery_capability=recovery_capability)
         state = snapshot["state"]
         current = self.core.completion_check(snapshot=snapshot)
@@ -607,31 +620,26 @@ class GuardedMutationService:
             raise Phase3Error("BLOCKED", "terminal task cannot be blocked")
         if event_type in {"REOPENED", "CONTINUED"} and state["execution_state"] not in {"SUCCEEDED", "FAILED", "BLOCKED", "CANCELLED"}:
             raise Phase3Error("BLOCKED", f"{command} requires a terminal execution state")
-        if event_type == "CONTINUED" and payload.get("continues_from") != snapshot["contract"]["task_id"]:
+        if event_type == "CONTINUED" and payload.get("continues_from") != self._read()["contract"]["task_id"]:
             raise Phase3Error("IDENTITY_MISMATCH", "continue must bind continues_from to the current task")
         if event_type == "SUPERSEDED":
             if state["execution_state"] not in {"FAILED", "BLOCKED", "CANCELLED"}:
                 raise Phase3Error("BLOCKED", "supersede is prohibited for running, succeeded, or passed tasks")
-            if payload.get("supersedes") != snapshot["contract"]["task_id"]:
+            if payload.get("supersedes") != self._read()["contract"]["task_id"]:
                 raise Phase3Error("IDENTITY_MISMATCH", "supersede target does not match current task")
         if event_type == "ACCEPTED" and state["execution_state"] != "SUCCEEDED":
             raise Phase3Error("BLOCKED", "accept requires SUCCEEDED execution")
         if event_type == "ACCEPTED" and state["acceptance_state"] == "ACCEPTED":
             raise Phase3Error("BLOCKED", "task has already been accepted")
-        if current.get("eligible") and snapshot["contract"].get("auto_complete", False):
+        if current.get("eligible") and self._read()["contract"].get("auto_complete", False):
             raise Phase3Error("BLOCKED", "auto-complete task is read-only; create a continuation task")
-        if current.get("eligible") and event_type in {"REOPENED", "CONTINUED"} and snapshot["contract"].get("auto_complete", False):
+        if current.get("eligible") and event_type in {"REOPENED", "CONTINUED"} and self._read()["contract"].get("auto_complete", False):
             raise Phase3Error("BLOCKED", "auto-complete task is read-only; create a continuation task")
         if current.get("eligible") and event_type in {"DISPATCHED", "ACCEPTED"}:
             raise Phase3Error("BLOCKED", "completed task is read-only; reopen or create a continuation")
         before = _snapshot_files(self.root)
         try:
-            value = self.core.transition(
-                event_type, payload, actor=self._identity(actor),
-                expected_epoch=expected_epoch, result_id=result_id,
-                target=target_value,
-                recovery_capability=recovery_capability,
-            )
+            value = self.core.transition(event_type, payload, actor=self._identity(actor), expected_epoch=expected_epoch, result_id=result_id, target=target_value, recovery_capability=recovery_capability)
         except MutationRejected as exc:
             raise Phase3Error(exc.code, str(exc), details=exc.details) from exc
         return self._result(command, before, value, mutation=True)
@@ -653,10 +661,17 @@ class GuardedMutationService:
                 current = self._mutation_read()
             else:
                 try:
-                    index = json.loads((self.root / "INDEX").read_text(encoding="utf-8"))
+                    index_path = self.root / "INDEX"
+                    if index_path.is_symlink() or not index_path.is_file():
+                        raise Phase3Error("PATH_ESCAPE", "INDEX snapshot path is not a regular file")
+                    index = json.loads(index_path.read_text(encoding="utf-8"))
                     indexed = set(index.get("entries", []))
-                    actual = {str(path.relative_to(self.root)) for path in iter_scoped_paths(self.root)
-                              if path.is_file() and path.name != "INDEX" and path.name not in {".mutation-journal.json", "needs_recovery.json"} and not path.name.endswith(".lock")}
+                    actual = set()
+                    for path in iter_scoped_paths(self.root):
+                        if path.is_symlink():
+                            raise Phase3Error("PATH_ESCAPE", f"symlink evidence entry refused: {path}")
+                        if path.is_file() and path.name != "INDEX" and path.name not in {".mutation-journal.json", "needs_recovery.json"} and not path.name.endswith(".lock"):
+                            actual.add(str(path.relative_to(self.root)))
                     missing = actual - indexed
                     evidence_paths = {str(item.get("path")) for item in evidence if isinstance(item, Mapping) and item.get("path")}
                 except (OSError, ValueError, TypeError, json.JSONDecodeError):
@@ -737,7 +752,11 @@ class GuardedMutationService:
             if expected_epoch != snapshot["state"]["epoch"] or step_id not in snapshot["contract"].get("steps", ()):
                 raise Phase3Error("EPOCH_CONFLICT", "REWORK_REQUIRED binding is not current")
             brief = self.root / "runtime" / "steps" / step_id / "BRIEF.yaml"
-            if not brief.is_file() or hashlib.sha256(brief.read_bytes()).hexdigest() != brief_sha:
+            try:
+                _guarded_path(brief, root=self.root, allow_missing=False, require_regular=True)
+            except PathSecurityError as exc:
+                raise Phase3Error("DIGEST_MISMATCH", "REWORK_REQUIRED brief is not a safe regular file") from exc
+            if hashlib.sha256(brief.read_bytes()).hexdigest() != brief_sha:
                 raise Phase3Error("DIGEST_MISMATCH", "REWORK_REQUIRED brief digest does not match source")
             self._digest(source_artifact_digest, "source_artifact_digest")
             attempt = snapshot["state"].get("attempt", {})
@@ -823,6 +842,10 @@ class GuardedMutationService:
         if attempt_id != current["state"].get("attempt_id"):
             raise Phase3Error("IDENTITY_MISMATCH", "revision request attempt is not current")
         brief = self.root / "runtime" / "steps" / step_id / "BRIEF.yaml"
+        try:
+            _guarded_path(brief, root=self.root, allow_missing=False, require_regular=True)
+        except PathSecurityError as exc:
+            raise Phase3Error("DIGEST_MISMATCH", "revision BRIEF.yaml is not a safe regular file") from exc
         actual_brief = hashlib.sha256(brief.read_bytes()).hexdigest()
         if brief_sha != actual_brief:
             raise Phase3Error("DIGEST_MISMATCH", "brief_sha does not match immutable BRIEF.yaml")
@@ -978,6 +1001,31 @@ class GuardedMutationService:
             return _quarantine(exc.code, str(exc), value=value, state=current["state"])
         return _quarantine("BLOCKED", f"unrecognized reconcile result status: {status}", value=value, state=current["state"])
 
+    def repair_apply(self, *, plan: Mapping[str, Any] | None = None,
+                     plan_digest: str | None = None,
+                     approval: Mapping[str, Any] | None = None,
+                     actor: Mapping[str, Any] | None = None,
+                     target: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        actor_value = self._identity(actor or {})
+        _validate_target(self.root, target)
+        return phase2_repair_apply(
+            self.root, plan=plan, plan_digest=plan_digest, approval=approval,
+            actor=actor_value, authorized_root=self.authorized_root,
+        )
+
+    def reindex_apply(self, *, plan: Mapping[str, Any] | None = None,
+                      plan_digest: str | None = None,
+                      approval: Mapping[str, Any] | None = None,
+                      actor: Mapping[str, Any] | None = None,
+                      target: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        actor_value = self._identity(actor or {})
+        _validate_target(self.root, target)
+        return phase2_reindex(
+            self.root, mode="W", apply=True, plan=plan, plan_digest=plan_digest,
+            approval=approval, actor=actor_value,
+            authorized_root=self.authorized_root,
+        )
+
     def repair(self, mode: str, *, plan: Mapping[str, Any] | None = None, plan_digest: str | None = None, approval: Mapping[str, Any] | None = None, actor: Mapping[str, Any] | None = None, target: Mapping[str, Any] | None = None) -> dict[str, Any]:
         def finish(value: Mapping[str, Any], command: str, mode_name: str) -> dict[str, Any]:
             result = dict(value)
@@ -993,37 +1041,28 @@ class GuardedMutationService:
             return result
         if mode == "check":
             report = repair_check(self.root)
-            return finish(report, "repair --check", "Q")
+            return finish(report, "repair-check", "Q")
         if mode == "fill-plan":
-            return finish(repair_fill_plan(self.root), "repair --fill-plan", "Q")
+            return finish(repair_fill_plan(self.root, authorized_root=self.authorized_root), "repair-fill-plan", "Q")
         if mode == "dry-run":
             if plan is None or plan_digest is None:
                 raise Phase3Error("SCHEMA_INVALID", "dry-run requires plan and plan_digest")
-            return finish(repair_dry_run(self.root, plan, plan_digest), "repair --dry-run", "Q")
+            return finish(repair_dry_run(self.root, plan, plan_digest), "repair-dry-run", "Q")
         if mode == "apply":
-            self._identity(actor or {})
-            self._mutation_read()
-            _validate_target(self.root, target)
-            result = repair_apply(self.root, plan=plan, plan_digest=plan_digest, approval=approval)
-            if result.get("mutation_applied"):
-                raise Phase3Error("BLOCKED", "repair mutation is missing a canonical receipt and readback")
-            return finish(result, "repair --apply", "W")
+            return self.repair_apply(
+                plan=plan, plan_digest=plan_digest, approval=approval,
+                actor=actor, target=target,
+            )
         raise Phase3Error("SCHEMA_INVALID", f"unknown repair mode: {mode}")
 
-    def reindex(self, *, mode: str = "Q", plan: Mapping[str, Any] | None = None, approval: Mapping[str, Any] | None = None, actor: Mapping[str, Any] | None = None, target: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    def reindex(self, *, mode: str = "Q", plan: Mapping[str, Any] | None = None, plan_digest: str | None = None, approval: Mapping[str, Any] | None = None, actor: Mapping[str, Any] | None = None, target: Mapping[str, Any] | None = None) -> dict[str, Any]:
         if mode.upper() != "Q":
-            self._identity(actor or {})
-            self._mutation_read()
-            _validate_target(self.root, target)
-            plan_value = dict(plan or {})
-            if approval is not None:
-                plan_value["approval"] = approval
-            result = phase2_reindex(self.root, mode=mode.upper(), apply=True, plan=plan_value)
-            if result.get("ok") is False:
-                return error_result(str(result.get("code", "BLOCKED")), str(result.get("message", "reindex failed")), details={"command": "reindex", "mode": mode.upper()})
-            return {**result, "command": "reindex", "exit_code": int(result.get("exit_code", 0))}
-        result = phase2_reindex(self.root, mode="Q")
-        result.update({"command": "reindex", "exit_code": 0 if result.get("ok") else 1})
+            return self.reindex_apply(
+                plan=plan, plan_digest=plan_digest, approval=approval,
+                actor=actor, target=target,
+            )
+        result = reindex_query(self.root)
+        result.update({"command": "reindex", "mode": "Q", "exit_code": 0 if result.get("ok") else 1})
         return result
 
     def legacy_refusal(self, command: str, message: str | None = None) -> dict[str, Any]:
@@ -1036,9 +1075,9 @@ class GuardedMutationService:
 def invoke(service: GuardedMutationService, command: str, **kwargs: Any) -> dict[str, Any]:
     """Invoke an API method and turn all failures into unified error JSON."""
     try:
-        method_name = {"execution-record": "execution_record", "review-record": "review_record", "completion-check": "completion_check", "repair-check": "repair", "repair-fill-plan": "repair", "repair-dry-run": "repair", "repair-apply": "repair", "reindex-apply": "reindex", "continue": "continue_task"}.get(command, command.replace("-", "_"))
+        method_name = {"execution-record": "execution_record", "review-record": "review_record", "completion-check": "completion_check", "repair-check": "repair", "repair-fill-plan": "repair", "repair-dry-run": "repair", "repair-apply": "repair_apply", "reindex-apply": "reindex_apply", "continue": "continue_task"}.get(command, command.replace("-", "_"))
         method: Callable[..., Any] = getattr(service, method_name)
-        if command.startswith("repair-"):
+        if command in {"repair-check", "repair-fill-plan", "repair-dry-run"}:
             kwargs["mode"] = command.removeprefix("repair-")
         result = method(**kwargs)
         return result

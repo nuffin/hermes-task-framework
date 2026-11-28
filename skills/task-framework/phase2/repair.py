@@ -1,34 +1,47 @@
-"""Read-only repair and reindex boundaries for Phase 2.
+"""Guarded repair and reindex operations for canonical task projections.
 
-Only Q-mode queries and deterministic plans exist here.  Applying a plan is an
-explicit fail-closed contract and never creates a temp file, lease, event, or
-receipt.
+Canonical contract, step briefs, the event stream, and receipts are facts.  The
+repair writer only regenerates projections from those facts.  It never accepts
+caller-supplied file content, discovers a second task root, follows symlinks, or
+writes external checkout trees.
 """
 from __future__ import annotations
 
+import base64
 import copy
+import json
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from scope import iter_scoped_paths
+
+from .receipts import ReceiptStore, build_receipt
 from .runtime import (
     PathSecurityError,
     RuntimeIntegrityError,
     _assert_task_tree,
+    _atomic_write,
+    _index_value,
+    _projection_manifest_value,
+    _recovery_history_readback,
     _readback_runtime_unlocked,
+    _guarded_path,
     assert_safe_path,
+    file_lock,
     file_read_lock,
 )
-from .validator import content_digest
-from scope import iter_scoped_paths
+from .validator import canonicalize, content_digest
 
 NOT_IMPLEMENTED = "NOT_IMPLEMENTED"
-_TRANSIENT_DIRS = frozenset({"cache", "tmp", "__pycache__", ".pytest_cache"})
-_TRANSIENT_NAMES = frozenset({
-    ".task-framework-runtime.lock", ".runtime.lock", ".mutation-journal.json",
-    "needs_recovery.json",
-})
+_JOURNAL = ".mutation-journal.json"
+_RECOVERY = "needs_recovery.json"
+_RECOVERY_HISTORY = ".mutation-recovery-history.jsonl"
+_CHILD_JOURNAL = ".child-create-journal.json"
+_ALLOWED_PROJECTION_PATHS = frozenset({"INDEX", "runtime/state/projection-manifest.json"})
+_EXTERNAL_PARTS = frozenset({"worktrees", "repos", "repositories"})
 
 
 @dataclass(frozen=True)
@@ -43,24 +56,43 @@ class RepairReport:
     mutation_applied: bool = False
 
     def as_dict(self) -> dict[str, Any]:
-        return {"root": self.root, "valid": self.valid, "findings": list(self.findings), "files": list(self.files), "contract_digest": self.contract_digest, "source_digest": self.source_digest, "root_digest": self.root_digest, "mutation_applied": self.mutation_applied}
+        return {
+            "root": self.root,
+            "valid": self.valid,
+            "findings": list(self.findings),
+            "files": list(self.files),
+            "contract_digest": self.contract_digest,
+            "source_digest": self.source_digest,
+            "root_digest": self.root_digest,
+            "mutation_applied": self.mutation_applied,
+        }
 
 
 def _files(root: Path) -> tuple[str, ...]:
-    if root.is_symlink() or not root.exists():
+    try:
+        _guarded_path(root, allow_missing=True)
+    except PathSecurityError:
+        return ()
+    _guarded_path(root, allow_missing=True)
+    if not root.exists():
         return ()
     try:
         assert_safe_path(root, allow_missing=False)
+        _assert_task_tree(root)
     except PathSecurityError:
         return ()
-    result = []
+    result: list[str] = []
     for path in iter_scoped_paths(root):
         if path.is_symlink():
             continue
+        _guarded_path(path, root=root, allow_missing=False)
         relative = path.relative_to(root)
-        if (not path.is_file() or path.name in _TRANSIENT_NAMES
-                or any(part in _TRANSIENT_DIRS for part in relative.parts)
-                or any(part.startswith(".") and part.endswith(".tmp") for part in relative.parts)):
+        _guarded_path(path, root=root, allow_missing=False)
+        if (
+            not path.is_file()
+            or path.name in {_JOURNAL, _CHILD_JOURNAL, _RECOVERY, _RECOVERY_HISTORY}
+            or path.name.endswith(".lock")
+        ):
             continue
         result.append(str(relative))
     return tuple(sorted(result))
@@ -72,124 +104,682 @@ def _validate_root(path: Path) -> None:
         _assert_task_tree(path)
     except PathSecurityError as exc:
         raise RuntimeIntegrityError(str(exc)) from exc
+    _guarded_path(path, allow_missing=False)
     if not path.is_dir():
         raise RuntimeIntegrityError(f"repair root must be a real directory: {path}")
 
 
 def _root_digest(root: Path, files: tuple[str, ...] | None = None) -> str:
     names = files if files is not None else _files(root)
-    return content_digest({name: content_digest((root / name).read_bytes()) for name in names})
+    return content_digest({
+        name: content_digest(_guarded_path(
+            root / name, root=root, allow_missing=False, require_regular=True,
+        ).read_bytes())
+        for name in names
+    })
+
+
+def _digest_path(root: Path, relative: str) -> str | None:
+    target = root / relative
+    try:
+        _guarded_path(target, root=root, allow_missing=True, require_regular=True)
+    except PathSecurityError:
+        raise RuntimeIntegrityError(f"unsafe repair path: {relative}")
+    _guarded_path(target, root=root, allow_missing=True, require_regular=True)
+    if not target.exists():
+        return None
+    _guarded_path(target, root=root, allow_missing=False, require_regular=True)
+    return content_digest(target.read_bytes())
+
+
+def _canonical_snapshot(root: Path) -> dict[str, Any]:
+    """Read canonical facts while allowing only derived projections to drift."""
+    return _readback_runtime_unlocked(
+        root, check_index=False, check_projection_manifest=False
+    )
+
+
+def _canonical_snapshot_digest(snapshot: Mapping[str, Any]) -> str:
+    return content_digest({
+        "contract": snapshot.get("contract"),
+        "state": snapshot.get("state"),
+        "events": snapshot.get("events", []),
+        "steps": snapshot.get("steps", {}),
+        "receipts": snapshot.get("receipts", []),
+        "canonical_source_digests": snapshot.get("canonical_source_digests", {}),
+    })
+
+
+def _index_value_for(root: Path, snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    contract = snapshot["contract"]
+    # Keep the generator identical to the runtime writer.  The projection is
+    # derived from the complete canonical task scope, not from the old INDEX.
+    return _index_value(root, contract)
+
+
+def _projection_manifest_value_for(root: Path, snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    return _projection_manifest_value(root, snapshot["contract"], snapshot["state"])
+
+
+def _projection_bytes(value: Mapping[str, Any]) -> str:
+    return canonicalize(value) + "\n"
+
+
+def _read_json_object(path: Path) -> dict[str, Any] | None:
+    _guarded_path(path, allow_missing=True, require_regular=True)
+    if not path.exists():
+        return None
+    try:
+        _guarded_path(path, allow_missing=False, require_regular=True)
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        # A malformed derived projection is an inspectable drift finding.  It
+        # must not become a source of facts or prevent a plan from rebuilding
+        # that named projection from canonical data.
+        return None
+    if not isinstance(value, dict):
+        return None
+    return value
+
+
+def _finding(code: str, path: str, message: str, *, inspect_only: bool = False) -> dict[str, Any]:
+    return {"code": code, "path": path, "message": message, "inspect_only": inspect_only}
+
+
+def _recovery_value(root: Path, name: str) -> tuple[dict[str, Any] | None, str | None]:
+    path = root / name
+    _guarded_path(path, root=root, allow_missing=True, require_regular=True)
+    if not path.exists():
+        return None, None
+    value = _read_json_object(path)
+    if value is None:
+        return None, f"{name} is not a readable JSON recovery record"
+    if name == _RECOVERY:
+        if value.get("schema") != "recovery" or value.get("version") != "v1" or value.get("needs_recovery") is not True:
+            return None, "recovery marker is not a validated v1 marker"
+        if not isinstance(value.get("error"), str) or not value["error"]:
+            return None, "recovery marker is missing a complete error fact"
+    else:
+        if value.get("schema") != "mutation-journal" or value.get("version") != "v1":
+            return None, "mutation journal is not a validated v1 journal"
+        if value.get("root") not in (None, str(root)):
+            return None, "mutation journal root does not match the authorized task root"
+        phase = value.get("phase")
+        if phase not in {"prepared", "written", "needs_recovery"}:
+            return None, "mutation journal has an incomplete or unsupported phase"
+        if phase == "needs_recovery" and (not isinstance(value.get("error"), str) or not value["error"]):
+            return None, "mutation journal needs_recovery phase is missing an error fact"
+    return value, None
+
+
+def _authorized_path(root: Path, authorized_root: str | Path | None) -> Path:
+    raw = Path(authorized_root).expanduser() if authorized_root is not None else root.parent
+    if raw.is_symlink() or any(parent.is_symlink() for parent in (raw, *raw.parents)):
+        raise RuntimeIntegrityError("authorized root path contains a symlink")
+    _guarded_path(raw, allow_missing=False)
+    if not raw.is_dir():
+        raise RuntimeIntegrityError(f"authorized root must be a real directory: {raw}")
+    authorized = raw.resolve()
+    try:
+        root.resolve().relative_to(authorized)
+    except ValueError as exc:
+        raise RuntimeIntegrityError("task root is outside the authorized root") from exc
+    return authorized
 
 
 def repair_check(root: str | Path) -> dict[str, Any]:
     path = Path(root).expanduser()
-    findings: list[str] = []
-    digest: str | None = None
+    findings: list[dict[str, Any]] = []
+    files = _files(path)
+    _guarded_path(path, allow_missing=True)
+    root_digest: str | None = _root_digest(path, files) if path.exists() and files else None
+    contract_digest: str | None = None
     source_digest: str | None = None
-    files: tuple[str, ...] = ()
-    root_digest: str | None = None
     snapshot_id: str | None = None
+    canonical_digest: str | None = None
+    source_valid = False
     try:
         _validate_root(path)
-        if (path / ".mutation-journal.json").is_file() or (path / "needs_recovery.json").is_file():
-            raise RuntimeIntegrityError("recovery is required; repair check is fail-closed")
+        snapshot = None
         with file_read_lock(path):
-            snapshot = _readback_runtime_unlocked(path)
-            digest = content_digest(snapshot["contract"])
-            source_digest = content_digest((path / "task-contract.yaml").read_bytes())
-            files = _files(path)
-            root_digest = _root_digest(path, files)
-            snapshot_id = snapshot.get("snapshot_id")
-        valid = True
-    except (OSError, RuntimeIntegrityError, ValueError) as exc:
-        findings.append(str(exc))
+            snapshot = _canonical_snapshot(path)
+            contract_digest = content_digest(snapshot["contract"])
+            contract_path = path / "task-contract.yaml"
+            _guarded_path(contract_path, root=path, allow_missing=False, require_regular=True)
+            source_digest = content_digest(contract_path.read_bytes())
+            canonical_digest = _canonical_snapshot_digest(snapshot)
+            snapshot_id = canonical_digest
+            expected_index = _index_value_for(path, snapshot)
+            expected_manifest = _projection_manifest_value_for(path, snapshot)
+            actual_index = _read_json_object(path / "INDEX")
+            if actual_index != expected_index:
+                findings.append(_finding("INDEX_DRIFT", "INDEX", "INDEX entries, contract digest, or file digest projections are stale"))
+            actual_manifest = _read_json_object(path / "runtime" / "state" / "projection-manifest.json")
+            if actual_manifest != expected_manifest:
+                findings.append(_finding("PROJECTION_MANIFEST_DRIFT", "runtime/state/projection-manifest.json", "projection manifest is stale or incomplete"))
+            marker, marker_error = _recovery_value(path, _RECOVERY)
+            journal, journal_error = _recovery_value(path, _JOURNAL)
+            if marker is not None:
+                findings.append(_finding("RECOVERY_PRESENT", _RECOVERY, "validated recovery marker requires explicit cleanup after readback", inspect_only=True))
+            if journal is not None:
+                findings.append(_finding("JOURNAL_PRESENT", _JOURNAL, "validated mutation journal requires explicit cleanup after readback", inspect_only=True))
+            if marker_error:
+                findings.append(_finding("RECOVERY_REQUIRED", _RECOVERY, marker_error, inspect_only=True))
+            if journal_error:
+                findings.append(_finding("RECOVERY_REQUIRED", _JOURNAL, journal_error, inspect_only=True))
+            source_valid = not marker_error and not journal_error
+        valid = not findings
+    except (OSError, RuntimeIntegrityError, ValueError, TypeError, KeyError) as exc:
+        findings.append(_finding("INSPECT_BLOCKED", ".", str(exc), inspect_only=True))
         valid = False
-        files = _files(path)
-        root_digest = _root_digest(path, files) if path.exists() else None
-    report = RepairReport(str(path), valid, tuple(findings), files, digest, source_digest, root_digest).as_dict()
-    report["snapshot_id"] = snapshot_id
+    # Preserve the historical string finding surface while exposing typed
+    # findings for callers that must distinguish inspect-only diagnostics from
+    # authorized writes.
+    messages = [f"{item['code']}: {item['message']}" for item in findings]
+    report = RepairReport(
+        str(path), valid, tuple(messages), files, contract_digest, source_digest,
+        root_digest,
+    ).as_dict()
+    report.update({
+        "findings_detail": findings,
+        "source_valid": source_valid,
+        "canonical_snapshot_digest": canonical_digest,
+        "snapshot_id": snapshot_id,
+        "mode": "Q",
+        "mutation_applied": False,
+        "readback": True,
+    })
     return report
 
 
-def repair_fill_plan(root: str | Path, check_report: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    report = dict(check_report or repair_check(root))
+def _action(*, action: str, path: str, operation: str, owner: str,
+            scope: str, expected_digest: str | None) -> dict[str, Any]:
+    return {
+        "schema": "repair-write", "version": "v1", "action": action,
+        "path": path, "operation": operation, "owner": owner,
+        "scope": scope, "expected_digest": expected_digest,
+    }
+
+
+def repair_fill_plan(
+    root: str | Path,
+    check_report: Mapping[str, Any] | None = None,
+    *,
+    operation: str = "repair-apply",
+    authorized_root: str | Path | None = None,
+) -> dict[str, Any]:
+    raw_path = Path(root).expanduser()
+    raw_authorized = Path(authorized_root).expanduser() if authorized_root is not None else raw_path.parent
+    try:
+        # Validate raw paths before resolve: resolving a supplied alias would
+        # turn an unauthorized task-root symlink into a different identity.
+        _validate_root(raw_path)
+        authorized = _authorized_path(raw_path, authorized_root)
+        path = raw_path.resolve()
+    except (PathSecurityError, RuntimeIntegrityError, ValueError) as exc:
+        return {
+            "ok": False, "code": "TARGET_NOT_AUTHORIZED", "message": str(exc),
+            "mode": "PLAN", "root": str(raw_path), "authorized_root": str(raw_authorized),
+            "write_set": [], "system_set": [], "read_only": True,
+            "mutation_applied": False, "readback": False,
+        }
+    report = dict(check_report or repair_check(path))
     actions: list[dict[str, Any]] = []
-    if not report.get("valid"):
-        actions.append({"operation": "inspect", "reason": "repair requires explicit review of findings", "findings": list(report.get("findings", []))})
-    path = Path(root).expanduser()
-    files = tuple(report.get("files", ()))
-    plan: dict[str, Any] = {"schema": "repair-plan", "version": "v1", "mode": "PLAN", "root": str(path), "source_digest": report.get("source_digest", report.get("contract_digest")), "source_report_digest": content_digest(report), "root_digest": report.get("root_digest", _root_digest(path, files) if path.exists() else None), "source_valid": bool(report.get("valid")), "write_set": actions, "read_only": True, "mutation_applied": False}
+    system: list[dict[str, Any]] = []
+    findings = list(report.get("findings_detail", []))
+    canonical_ready = bool(report.get("source_valid")) and bool(report.get("canonical_snapshot_digest"))
+    snapshot: dict[str, Any] | None = None
+    if canonical_ready:
+        try:
+            with file_read_lock(path):
+                snapshot = _canonical_snapshot(path)
+                expected_index = _index_value_for(path, snapshot)
+                expected_manifest = _projection_manifest_value_for(path, snapshot)
+                current_index_digest = _digest_path(path, "INDEX")
+                current_manifest_digest = _digest_path(path, "runtime/state/projection-manifest.json")
+                index_changed = _read_json_object(path / "INDEX") != expected_index
+                manifest_changed = _read_json_object(path / "runtime/state/projection-manifest.json") != expected_manifest
+                marker, marker_error = _recovery_value(path, _RECOVERY)
+                journal, journal_error = _recovery_value(path, _JOURNAL)
+                recovery_ready = marker_error is None and journal_error is None
+                if operation == "reindex-apply":
+                    if index_changed:
+                        actions.append(_action(action="rebuild-index", path="INDEX", operation="update", owner="runtime-reducer", scope="canonical-index", expected_digest=current_index_digest))
+                elif operation == "repair-apply":
+                    if index_changed:
+                        actions.append(_action(action="rebuild-index", path="INDEX", operation="update", owner="runtime-reducer", scope="task-root", expected_digest=current_index_digest))
+                    if manifest_changed:
+                        actions.append(_action(action="rebuild-projection-manifest", path="runtime/state/projection-manifest.json", operation="update", owner="runtime-reducer", scope="task-root", expected_digest=current_manifest_digest))
+                else:
+                    findings.append(_finding("SCHEMA_INVALID", "operation", f"unsupported plan operation: {operation}", inspect_only=True))
+                if recovery_ready and (marker is not None or journal is not None) and operation == "repair-apply":
+                    if marker is not None:
+                        system.append(_action(action="clear-recovery", path=_RECOVERY, operation="delete-after-readback", owner="mutation-recovery", scope="task-root", expected_digest=_digest_path(path, _RECOVERY)))
+                    if journal is not None:
+                        system.append(_action(action="clear-journal", path=_JOURNAL, operation="delete-after-readback", owner="mutation-recovery", scope="task-root", expected_digest=_digest_path(path, _JOURNAL)))
+                if (actions or system) and canonical_ready:
+                    # Repair owns the task-root projection set; reindex owns
+                    # only INDEX and must not silently widen its scope.
+                    if operation == "repair-apply" and not any(item["path"] == "INDEX" for item in actions):
+                        actions.insert(0, _action(action="rebuild-index", path="INDEX", operation="update", owner="runtime-reducer", scope="canonical-index" if operation == "reindex-apply" else "task-root", expected_digest=current_index_digest))
+                    source_event = snapshot["events"][-1] if snapshot.get("events") else None
+                    if source_event is not None:
+                        receipt_name = f"runtime/receipts/receipt-{operation}-{content_digest(source_event)[:20]}.json"
+                        system.append(_action(action="record-receipt", path=receipt_name, operation="create-or-replay", owner="repair-operation", scope="task-runtime", expected_digest=_digest_path(path, receipt_name)))
+                    system.insert(0, _action(action="journal-transaction", path=_JOURNAL, operation="create-or-update", owner="mutation-recovery", scope="task-root", expected_digest=_digest_path(path, _JOURNAL)))
+                    if not any(item["action"] == "clear-journal" for item in system):
+                        system.append(_action(action="clear-journal", path=_JOURNAL, operation="delete-after-readback", owner="mutation-recovery", scope="task-root", expected_digest=_digest_path(path, _JOURNAL)))
+                if not recovery_ready:
+                    findings.append(_finding("RECOVERY_REQUIRED", ".", "recovery facts are incomplete; no apply write-set is authorized", inspect_only=True))
+                    actions = []
+                    system = []
+        except (OSError, RuntimeIntegrityError, ValueError, TypeError, KeyError) as exc:
+            findings.append(_finding("INSPECT_BLOCKED", ".", str(exc), inspect_only=True))
+            actions = []
+            system = []
+    plan: dict[str, Any] = {
+        "schema": "repair-plan", "version": "v1", "operation": operation,
+        "mode": "PLAN", "root": str(path), "authorized_root": str(authorized),
+        "scope": "canonical-index" if operation == "reindex-apply" else "task-root",
+        "source_digest": report.get("source_digest"),
+        "source_report_digest": content_digest(report),
+        "canonical_snapshot_digest": report.get("canonical_snapshot_digest"),
+        "root_digest": report.get("root_digest"),
+        "source_valid": bool(report.get("source_valid")),
+        "findings": findings,
+        "write_set": actions,
+        "system_set": system,
+        "read_only": True, "mutation_applied": False,
+    }
     plan["plan_digest"] = content_digest(plan)
     return plan
+
+
+def _plan_digest(plan: Mapping[str, Any], supplied: str | None) -> tuple[dict[str, Any] | None, str | None]:
+    if not isinstance(plan, Mapping) or not isinstance(supplied, str):
+        return None, "SCHEMA_INVALID"
+    candidate = dict(plan)
+    embedded = candidate.pop("plan_digest", None)
+    if embedded != supplied or content_digest(candidate) != supplied:
+        return None, "DIGEST_MISMATCH"
+    required = {"schema", "version", "operation", "mode", "root", "authorized_root", "scope", "source_digest", "source_report_digest", "canonical_snapshot_digest", "root_digest", "source_valid", "findings", "write_set", "system_set", "read_only", "mutation_applied"}
+    if set(candidate) != required or candidate.get("schema") != "repair-plan" or candidate.get("version") != "v1" or candidate.get("mode") != "PLAN" or candidate.get("read_only") is not True or candidate.get("mutation_applied") is not False:
+        return None, "SCHEMA_INVALID"
+    if candidate.get("operation") not in {"repair-apply", "reindex-apply"} or candidate.get("scope") not in {"task-root", "canonical-index"}:
+        return None, "SCHEMA_INVALID"
+    if not isinstance(candidate.get("write_set"), list) or not isinstance(candidate.get("system_set"), list):
+        return None, "SCHEMA_INVALID"
+    return candidate, None
+
+
+def _validate_action(action: Mapping[str, Any], *, system: bool, operation: str) -> dict[str, Any]:
+    required = {"schema", "version", "action", "path", "operation", "owner", "scope", "expected_digest"}
+    value = dict(action)
+    if set(value) != required or value.get("schema") != "repair-write" or value.get("version") != "v1":
+        raise RuntimeIntegrityError("repair write-set action schema is not exact")
+    path = value.get("path")
+    if not isinstance(path, str) or not path or Path(path).is_absolute() or "\\" in path or any(part in {"", ".", ".."} for part in Path(path).parts):
+        raise RuntimeIntegrityError("repair write-set path is not a safe relative path")
+    parts = set(Path(path).parts)
+    if parts & _EXTERNAL_PARTS or ".git" in parts or path.startswith("subtasks/"):
+        raise RuntimeIntegrityError("repair write-set crosses an external or nested task boundary")
+    expected = value.get("expected_digest")
+    if expected is not None and (not isinstance(expected, str) or len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected)):
+        raise RuntimeIntegrityError("repair write-set expected_digest is invalid")
+    allowed = {"journal-transaction", "record-receipt", "clear-recovery", "clear-journal"} if system else {"rebuild-index", "rebuild-projection-manifest"}
+    if value.get("action") not in allowed:
+        raise RuntimeIntegrityError("repair write-set action is not authorized for this mode")
+    if operation == "reindex-apply" and not system and path != "INDEX":
+        raise RuntimeIntegrityError("reindex-apply may write only INDEX")
+    if not system and path not in _ALLOWED_PROJECTION_PATHS:
+        raise RuntimeIntegrityError("repair-apply may write only owned projections")
+    expected = {
+        "rebuild-index": ("update", "runtime-reducer", "canonical-index" if operation == "reindex-apply" else "task-root", "INDEX"),
+        "rebuild-projection-manifest": ("update", "runtime-reducer", "task-root", "runtime/state/projection-manifest.json"),
+        "journal-transaction": ("create-or-update", "mutation-recovery", "task-root", _JOURNAL),
+        "record-receipt": ("create-or-replay", "repair-operation", "task-runtime", None),
+        "clear-recovery": ("delete-after-readback", "mutation-recovery", "task-root", _RECOVERY),
+        "clear-journal": ("delete-after-readback", "mutation-recovery", "task-root", _JOURNAL),
+    }[value["action"]]
+    if value.get("operation") != expected[0] or value.get("owner") != expected[1] or value.get("scope") != expected[2]:
+        raise RuntimeIntegrityError("repair write-set action owner, operation, or scope is not authorized")
+    if expected[3] is not None and path != expected[3]:
+        raise RuntimeIntegrityError("repair write-set action path does not match its owner")
+    if value["action"] == "record-receipt" and not (path.startswith("runtime/receipts/") and path.endswith(".json")):
+        raise RuntimeIntegrityError("repair receipt path is outside runtime receipts")
+    return value
+
+
+def _approval_ok(approval: Mapping[str, Any] | None, plan_digest: str, actor: Mapping[str, Any], authorized_root: str, scope: str) -> bool:
+    required = {"approved", "plan_digest", "actor_identity_digest", "authorized_root", "scope"}
+    if not isinstance(approval, Mapping) or set(approval) != required or approval.get("approved") is not True or approval.get("plan_digest") != plan_digest:
+        return False
+    if approval["actor_identity_digest"] != content_digest(dict(actor)):
+        return False
+    if approval["authorized_root"] != authorized_root:
+        return False
+    if approval["scope"] != scope:
+        return False
+    return True
+
+
+def _actor_complete(actor: Mapping[str, Any] | None, *, task_root: Path | None = None) -> bool:
+    if not isinstance(actor, Mapping):
+        return False
+    required = ("session_id", "dispatch_id", "process_id", "process_start_time", "boot_generation", "provider", "model", "resolver", "budget_snapshot")
+    if not all(actor.get(key) not in (None, "") for key in required) or actor.get("session_id") == actor.get("dispatch_id"):
+        return False
+    return task_root is None or actor.get("task_root") == str(task_root)
+
+
+def _safe_action_digest(root: Path, action: Mapping[str, Any]) -> str | None:
+    return _digest_path(root, str(action["path"]))
+
+
+def _remove_recovery_file(root: Path, relative: str, expected: str | None) -> None:
+    current = _safe_action_digest(root, {"path": relative})
+    if current != expected:
+        raise RuntimeIntegrityError(f"recovery CAS changed: {relative}")
+    target = root / relative
+    _guarded_path(target, root=root, allow_missing=True, require_regular=True)
+    _guarded_path(target, root=root, allow_missing=True, require_regular=True)
+    if target.exists():
+        _guarded_path(target, root=root, allow_missing=False, require_regular=True)
+        target.unlink()
+
+
+def _preserve_recovery_record(root: Path, relative: str, *, stage: str) -> None:
+    """Append the exact prior recovery record before replacing or deleting it."""
+    source = root / relative
+    _guarded_path(source, root=root, allow_missing=True, require_regular=True)
+    _guarded_path(source, root=root, allow_missing=True, require_regular=True)
+    if not source.exists():
+        return
+    _guarded_path(source, root=root, allow_missing=False, require_regular=True)
+    raw = source.read_bytes()
+    entry: dict[str, Any] = {
+        "schema": "mutation-recovery-history", "version": "v1",
+        "stage": stage, "path": relative,
+        "raw_base64": base64.b64encode(raw).decode("ascii"),
+        "raw_digest": content_digest(raw),
+    }
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        parsed = None
+    if isinstance(parsed, dict):
+        entry["record"] = copy.deepcopy(parsed)
+        entry["record_digest"] = content_digest(parsed)
+    history = root / _RECOVERY_HISTORY
+    _guarded_path(history, root=root, allow_missing=True, require_regular=True)
+    history_readback = _recovery_history_readback(root)
+    sequence = len(history_readback["entries"]) + 1
+    entry["sequence"] = sequence
+    _guarded_path(history, root=root, allow_missing=True, require_regular=True)
+    with history.open("ab") as handle:
+        handle.write((canonicalize(entry) + "\n").encode("utf-8"))
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _apply_plan(
+    root: Path,
+    *,
+    plan: Mapping[str, Any],
+    plan_digest: str,
+    approval: Mapping[str, Any] | None,
+    actor: Mapping[str, Any],
+    authorized_root: Path,
+    operation: str,
+) -> dict[str, Any]:
+    candidate, error = _plan_digest(plan, plan_digest)
+    if error:
+        return {"ok": False, "code": error, "mutation_applied": False, "readback": False, "write_set": []}
+    assert candidate is not None
+    if candidate["operation"] not in {operation, "repair-apply" if operation == "reindex-apply" else operation}:
+        return {"ok": False, "code": "SCHEMA_INVALID", "mutation_applied": False, "readback": False, "write_set": []}
+    if candidate["root"] != str(root) or candidate["authorized_root"] != str(authorized_root):
+        return {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "mutation_applied": False, "readback": False, "write_set": []}
+    if operation == "reindex-apply" and candidate["scope"] != "canonical-index":
+        return {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "mutation_applied": False, "readback": False, "write_set": []}
+    if operation == "repair-apply" and candidate["scope"] != "task-root":
+        return {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "mutation_applied": False, "readback": False, "write_set": []}
+    if not candidate["source_valid"] or not _approval_ok(approval, plan_digest, actor, candidate["authorized_root"], candidate["scope"]):
+        return {"ok": False, "code": "TARGET_NOT_AUTHORIZED" if candidate["source_valid"] else "RECOVERY_REQUIRED", "mutation_applied": False, "readback": False, "write_set": []}
+    try:
+        write_set = [_validate_action(item, system=False, operation=operation) for item in candidate["write_set"]]
+        system_set = [_validate_action(item, system=True, operation=operation) for item in candidate["system_set"]]
+        if operation == "reindex-apply" and any(item["path"] != "INDEX" for item in write_set):
+            raise RuntimeIntegrityError("reindex-apply write-set is broader than INDEX")
+        _validate_root(root)
+        with file_lock(root):
+            current_files = _files(root)
+            current_root_digest = _root_digest(root, current_files)
+            if current_root_digest != candidate["root_digest"]:
+                return {"ok": False, "code": "CAS_CONFLICT", "mutation_applied": False, "readback": False, "write_set": []}
+            for action in [*write_set, *system_set]:
+                if _safe_action_digest(root, action) != action["expected_digest"]:
+                    return {"ok": False, "code": "CAS_CONFLICT", "mutation_applied": False, "readback": False, "write_set": []}
+            snapshot = _canonical_snapshot(root)
+            if _canonical_snapshot_digest(snapshot) != candidate["canonical_snapshot_digest"]:
+                return {"ok": False, "code": "CAS_CONFLICT", "mutation_applied": False, "readback": False, "write_set": []}
+            contract_path = root / "task-contract.yaml"
+            _guarded_path(contract_path, root=root, allow_missing=False, require_regular=True)
+            if candidate["source_digest"] != content_digest(contract_path.read_bytes()):
+                return {"ok": False, "code": "CAS_CONFLICT", "message": "canonical contract source digest changed", "mutation_applied": False, "readback": False, "write_set": []}
+            fresh_report = repair_check(root)
+            if content_digest(fresh_report) != candidate["source_report_digest"]:
+                return {"ok": False, "code": "CAS_CONFLICT", "message": "repair source report changed", "mutation_applied": False, "readback": False, "write_set": []}
+            expected_index = _index_value_for(root, snapshot)
+            expected_manifest = _projection_manifest_value_for(root, snapshot)
+            current_index = _read_json_object(root / "INDEX")
+            current_manifest = _read_json_object(root / "runtime/state/projection-manifest.json")
+            has_index_action = any(a["action"] == "rebuild-index" for a in write_set)
+            has_manifest_action = any(a["action"] == "rebuild-projection-manifest" for a in write_set)
+            has_receipt_action = any(a["action"] == "record-receipt" for a in system_set)
+            has_journal_action = any(a["action"] == "journal-transaction" for a in system_set)
+            has_clear_journal = any(a["action"] == "clear-journal" for a in system_set)
+            if current_index != expected_index and not has_index_action:
+                return {"ok": False, "code": "SCHEMA_INVALID", "message": "plan omits required INDEX reconciliation", "mutation_applied": False, "readback": False, "write_set": []}
+            if operation == "reindex-apply" and current_manifest != expected_manifest:
+                return {"ok": False, "code": "BLOCKED", "message": "reindex-apply cannot repair a stale projection manifest", "mutation_applied": False, "readback": False, "write_set": []}
+            if current_manifest != expected_manifest and operation == "repair-apply" and not has_manifest_action:
+                return {"ok": False, "code": "SCHEMA_INVALID", "message": "plan omits required projection-manifest reconciliation", "mutation_applied": False, "readback": False, "write_set": []}
+            if has_manifest_action and current_manifest == expected_manifest:
+                return {"ok": False, "code": "CAS_CONFLICT", "mutation_applied": False, "readback": False, "write_set": []}
+            if operation == "repair-apply" and has_receipt_action and not has_index_action:
+                return {"ok": False, "code": "SCHEMA_INVALID", "message": "receipt-bearing plan must authorize final INDEX regeneration", "mutation_applied": False, "readback": False, "write_set": []}
+            if (write_set or system_set) and (not has_journal_action or not has_clear_journal):
+                return {"ok": False, "code": "SCHEMA_INVALID", "message": "guarded plan must declare journal transaction and cleanup", "mutation_applied": False, "readback": False, "write_set": []}
+            if not write_set and not system_set:
+                strict = _readback_runtime_unlocked(root)
+                return {"ok": True, "code": "OK", "mode": "W", "plan_digest": plan_digest, "write_set": [], "receipt": None, "snapshot_id": strict["snapshot_id"], "mutation_applied": False, "readback": True}
+            journal_path = root / _JOURNAL
+            journal_value = {
+                "schema": "mutation-journal", "version": "v1", "phase": "prepared",
+                "root": str(root), "operation": operation, "plan_digest": plan_digest,
+                "before_digest": candidate["root_digest"],
+                "previous_journal_digest": _digest_path(root, _JOURNAL),
+                "previous_recovery_digest": _digest_path(root, _RECOVERY),
+            }
+            try:
+                _preserve_recovery_record(root, _JOURNAL, stage="before-apply")
+                _preserve_recovery_record(root, _RECOVERY, stage="before-apply")
+                _atomic_write(journal_path, canonicalize(journal_value) + "\n")
+                if any(a["path"] == "runtime/state/projection-manifest.json" for a in write_set):
+                    _atomic_write(root / "runtime/state/projection-manifest.json", _projection_bytes(expected_manifest))
+                if has_index_action:
+                    _atomic_write(root / "INDEX", _projection_bytes(_index_value_for(root, snapshot)))
+                checked_before_receipt = _readback_runtime_unlocked(root)
+                # The receipt is evidence of this guarded operation.  It is
+                # bound to the last canonical event for normal readback, while
+                # its result carries the actual repair actor identity.
+                source_event = snapshot["events"][-1]
+                source_digest = content_digest(source_event)
+                target_paths = [a["path"] for a in write_set]
+                evidence = []
+                for relative in target_paths:
+                    target = root / relative
+                    _guarded_path(target, root=root, allow_missing=True, require_regular=True)
+                    if target.exists():
+                        _guarded_path(target, root=root, allow_missing=False, require_regular=True)
+                        digest = content_digest(target.read_bytes())
+                    else:
+                        digest = content_digest(b"")
+                    evidence.append({"path": relative, "digest": digest, "readback_digest": digest, "kind": "readback"})
+                receipt_result = {
+                    "ok": True, "operation": operation, "mode": "W", "plan_digest": plan_digest,
+                    "actor": copy.deepcopy(dict(actor)), "scope": candidate["scope"],
+                    "write_set": copy.deepcopy(write_set), "evidence": evidence,
+                    "canonical_snapshot_digest": candidate["canonical_snapshot_digest"],
+                    "pre_receipt_snapshot_id": checked_before_receipt["snapshot_id"],
+                }
+                receipt_id = f"receipt-{operation}-{source_digest[:20]}"
+                receipt_action = next((item for item in system_set if item["action"] == "record-receipt"), None)
+                expected_receipt_path = f"runtime/receipts/{receipt_id}.json"
+                if receipt_action is None or receipt_action["path"] != expected_receipt_path:
+                    raise RuntimeIntegrityError("receipt path does not match the typed system write-set")
+                receipt = build_receipt(
+                    task_id=snapshot["contract"]["task_id"], epoch=snapshot["state"]["epoch"],
+                    kind="repair", result=receipt_result, source_digest=source_digest,
+                    receipt_id=receipt_id, identity=source_event.get("actor", {}),
+                )
+                ReceiptStore(root).preflight(receipt)
+                receipt = ReceiptStore(root).write(receipt)
+                # Repair receipts are durable evidence and are intentionally
+                # excluded from the task INDEX projection; this avoids making
+                # the receipt digest self-referential while preserving strict
+                # INDEX byte/readback verification.
+                if has_index_action:
+                    _atomic_write(root / "INDEX", _projection_bytes(_index_value_for(root, snapshot)))
+                journal_value["phase"] = "written"
+                _atomic_write(journal_path, canonicalize(journal_value) + "\n")
+                checked = _readback_runtime_unlocked(root)
+                if checked.get("snapshot_id") is None:
+                    raise RuntimeIntegrityError("repair readback did not produce a snapshot")
+                # Recovery facts are cleared only after strict canonical and
+                # projection readback succeeds.  A failed readback leaves both
+                # the journal and marker durable and blocks ordinary writers.
+                for action in system_set:
+                    if action["action"] == "clear-recovery":
+                        _remove_recovery_file(root, action["path"], action["expected_digest"])
+                clear_journal = next(item for item in system_set if item["action"] == "clear-journal")
+                _guarded_path(journal_path, root=root, allow_missing=True, require_regular=True)
+                if clear_journal["path"] != _JOURNAL or not journal_path.exists():
+                    raise RuntimeIntegrityError("journal cleanup path is not the declared transaction path")
+                _guarded_path(journal_path, root=root, allow_missing=False, require_regular=True)
+                journal_path.unlink()
+                final = _readback_runtime_unlocked(root)
+                return {
+                    "ok": True, "code": "OK", "mode": "W", "plan_digest": plan_digest,
+                    "write_set": copy.deepcopy(write_set), "system_set": copy.deepcopy(system_set),
+                    "event": None, "receipt": receipt, "evidence": evidence,
+                    "snapshot_id": final["snapshot_id"], "mutation_applied": True,
+                    "readback": True, "pre_digest": candidate["root_digest"],
+                    "post_digest": _root_digest(root),
+                    "recovery_history": copy.deepcopy(final["recovery_history"]),
+                    "recovery_history_digest": final["recovery_history"]["digest"],
+                    "recovery_cleared": not _guarded_path(root / _RECOVERY, root=root, allow_missing=True, require_regular=True).exists() and not _guarded_path(root / _JOURNAL, root=root, allow_missing=True, require_regular=True).exists(),
+                }
+            except BaseException as exc:
+                # Never roll back canonical facts or delete evidence.  The
+                # marker and journal are the durable fail-closed outcome.
+                failure = {
+                    "schema": "recovery", "version": "v1", "needs_recovery": True,
+                    "error": str(exc), "operation": operation, "plan_digest": plan_digest,
+                }
+                try:
+                    _preserve_recovery_record(root, _RECOVERY, stage="before-failure-marker")
+                    _preserve_recovery_record(root, _JOURNAL, stage="before-failure-journal")
+                    _atomic_write(root / _RECOVERY, canonicalize(failure) + "\n")
+                    journal_value["phase"] = "needs_recovery"
+                    journal_value["error"] = str(exc)
+                    _atomic_write(journal_path, canonicalize(journal_value) + "\n")
+                except BaseException:
+                    pass
+                raise
+    except (OSError, RuntimeIntegrityError, ValueError, TypeError, KeyError) as exc:
+        return {"ok": False, "code": "BLOCKED", "message": str(exc), "mutation_applied": False, "readback": False, "write_set": []}
 
 
 def repair_dry_run(root: str | Path, plan: Mapping[str, Any], plan_digest: str) -> dict[str, Any]:
     value = dict(plan)
     supplied = value.pop("plan_digest", None)
-    path = Path(root).expanduser()
+    raw_path = Path(root).expanduser()
     try:
-        _validate_root(path)
-    except RuntimeIntegrityError as exc:
+        _validate_root(raw_path)
+        path = raw_path.resolve()
+    except (PathSecurityError, RuntimeIntegrityError) as exc:
         return {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "message": str(exc), "mutation_applied": False, "readback": False, "write_set": []}
     current = repair_check(path)
-    if supplied != plan_digest or content_digest(value) != plan_digest or value.get("root") != str(path) or value.get("root_digest") != _root_digest(path, tuple(current.get("files", ()))) or value.get("source_report_digest") != content_digest(current):
+    if supplied != plan_digest or content_digest(value) != plan_digest or value.get("root") != str(path) or value.get("root_digest") != current.get("root_digest") or value.get("source_report_digest") != content_digest(current):
         return {"ok": False, "code": "DIGEST_MISMATCH", "mutation_applied": False, "readback": False, "write_set": []}
     return {"ok": True, "code": "OK", "mode": "DRY_RUN", "plan_digest": plan_digest, "write_set": copy.deepcopy(value.get("write_set", [])), "current": current, "mutation_applied": False, "readback": True}
 
 
-def repair_apply(root: str | Path, *, plan: Mapping[str, Any] | None = None,
-                 plan_digest: str | None = None, approval: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Validate a future repair plan, but never apply it in this release.
-
-    The validation is still performed under the task lease so callers cannot
-    approve a plan against one root snapshot and apply it to another.  A future
-    implementation may add a journaled writer behind this boundary; this stub
-    deliberately has no write-set side effects.
-    """
+def _repair_apply_guarded(
+    root: str | Path,
+    *,
+    plan: Mapping[str, Any] | None = None,
+    plan_digest: str | None = None,
+    approval: Mapping[str, Any] | None = None,
+    actor: Mapping[str, Any] | None = None,
+    authorized_root: str | Path | None = None,
+) -> dict[str, Any]:
     path = Path(root).expanduser()
     try:
         _validate_root(path)
     except RuntimeIntegrityError as exc:
         return {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "message": str(exc), "mutation_applied": False, "readback": False, "write_set": []}
-    if plan is None and plan_digest is None and approval is None:
-        return {"ok": False, "code": NOT_IMPLEMENTED, "message": "repair --apply requires an explicit approved plan", "mutation_applied": False, "readback": False, "write_set": []}
-    if not isinstance(plan, Mapping) or not plan_digest:
-        return {"ok": False, "code": "SCHEMA_INVALID", "message": "apply requires plan and plan_digest", "mutation_applied": False, "readback": False, "write_set": []}
-    candidate = dict(plan)
-    embedded = candidate.pop("plan_digest", None)
-    if embedded != plan_digest or content_digest(candidate) != plan_digest:
-        return {"ok": False, "code": "DIGEST_MISMATCH", "mutation_applied": False, "readback": False, "write_set": []}
-    if not isinstance(approval, Mapping) or approval.get("approved") is not True or approval.get("plan_digest") != plan_digest:
-        return {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "message": "explicit approval bound to plan is required", "mutation_applied": False, "readback": False, "write_set": []}
-    if candidate.get("schema") != "repair-plan" or candidate.get("version") != "v1" or candidate.get("mode") != "PLAN":
-        return {"ok": False, "code": "SCHEMA_INVALID", "write_set": []}
-    if candidate.get("read_only") is not True or candidate.get("mutation_applied") is not False:
-        return {"ok": False, "code": "SCHEMA_INVALID", "write_set": []}
-    write_set = candidate.get("write_set", [])
-    if not isinstance(write_set, list):
-        return {"ok": False, "code": "SCHEMA_INVALID", "write_set": []}
-    if (path / ".mutation-journal.json").is_file() or (path / "needs_recovery.json").is_file():
-        return {"ok": False, "code": "BLOCKED", "mutation_applied": False, "readback": False, "write_set": []}
-    current = repair_check(path)
-    if (candidate.get("root") != str(path)
-            or candidate.get("root_digest") != current.get("root_digest")
-            or candidate.get("source_report_digest") != content_digest(current)):
-        return {"ok": False, "code": "CAS_CONFLICT", "mutation_applied": False, "readback": False, "write_set": []}
-    for action in write_set:
-        if (not isinstance(action, Mapping)
-                or action.get("operation") not in {"write", "delete"}
-                or not isinstance(action.get("path"), str)):
-            return {"ok": False, "code": "SCHEMA_INVALID", "mutation_applied": False, "readback": False, "write_set": []}
-        try:
-            target = path / action["path"]
-            assert_safe_path(target, root=path, allow_missing=True, require_regular=True)
-        except (OSError, PathSecurityError):
-            return {"ok": False, "code": "PATH_ESCAPE", "mutation_applied": False, "readback": False, "write_set": []}
-    return {"ok": False, "code": NOT_IMPLEMENTED,
-            "message": "repair --apply is reserved for a future journaled writer",
-            "mode": "APPLY", "plan_digest": plan_digest,
-            "write_set": copy.deepcopy(write_set), "mutation_applied": False,
-            "readback": True}
+    # Keep the old low-level compatibility refusal.  The guarded Phase 3
+    # service is the only public writer and must supply a complete actor.
+    if not _actor_complete(actor, task_root=path):
+        return {"ok": False, "code": NOT_IMPLEMENTED, "message": "repair-apply requires the guarded service actor identity", "mutation_applied": False, "readback": True, "write_set": []}
+    try:
+        authorized = _authorized_path(path, authorized_root)
+    except (PathSecurityError, RuntimeIntegrityError, ValueError) as exc:
+        return {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "message": str(exc), "mutation_applied": False, "readback": False, "write_set": []}
+    return _apply_plan(
+        path, plan=plan or {}, plan_digest=plan_digest or "", approval=approval,
+        actor=dict(actor), authorized_root=authorized,
+        operation="repair-apply",
+    )
+
+
+def _public_command_result(value: Mapping[str, Any], command: str, mode: str) -> dict[str, Any]:
+    result = dict(value)
+    result.setdefault("command", command)
+    result.setdefault("mode", mode)
+    result.setdefault("exit_code", 0 if result.get("ok") else 1)
+    return result
+
+
+def repair_apply(
+    root: str | Path,
+    *,
+    plan: Mapping[str, Any] | None = None,
+    plan_digest: str | None = None,
+    approval: Mapping[str, Any] | None = None,
+    actor: Mapping[str, Any] | None = None,
+    authorized_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Apply an exact guarded repair plan through the public W entrypoint."""
+    path = Path(root).expanduser()
+    try:
+        _validate_root(path)
+    except RuntimeIntegrityError as exc:
+        return _public_command_result(
+            {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "message": str(exc),
+             "mutation_applied": False, "readback": False, "write_set": []},
+            "repair-apply", "W",
+        )
+    return _public_command_result(
+        _repair_apply_guarded(
+            path, plan=plan, plan_digest=plan_digest, approval=approval,
+            actor=actor, authorized_root=authorized_root,
+        ),
+        "repair-apply", "W",
+    )
 
 
 def reindex_query(root: str | Path) -> dict[str, Any]:
@@ -197,18 +787,71 @@ def reindex_query(root: str | Path) -> dict[str, Any]:
     return {"ok": bool(report["valid"]), "code": "OK" if report["valid"] else "BLOCKED", "mode": "Q", "report": report, "mutation_applied": False, "readback": True, "write_set": []}
 
 
-def reindex(root: str | Path, *, mode: str = "Q", apply: bool = False, plan: Mapping[str, Any] | None = None) -> dict[str, Any]:
+def _reindex_apply_guarded(
+    root: str | Path,
+    *,
+    mode: str = "Q",
+    apply: bool = False,
+    plan: Mapping[str, Any] | None = None,
+    plan_digest: str | None = None,
+    approval: Mapping[str, Any] | None = None,
+    actor: Mapping[str, Any] | None = None,
+    authorized_root: str | Path | None = None,
+) -> dict[str, Any]:
+    path = Path(root).expanduser()
+    normalized_mode = mode.upper()
+    if normalized_mode == "Q" and apply:
+        return {"ok": False, "code": "SCHEMA_INVALID", "mode": "Q",
+                "message": "Q-mode reindex is query-only; use mode='W' for apply",
+                "mutation_applied": False, "readback": True, "write_set": []}
+    try:
+        _validate_root(path)
+    except RuntimeIntegrityError as exc:
+        return {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "message": str(exc), "mode": mode, "mutation_applied": False, "readback": False, "write_set": []}
+    if normalized_mode == "Q" and not apply:
+        return reindex_query(path)
+    if not _actor_complete(actor, task_root=path):
+        return {"ok": False, "code": NOT_IMPLEMENTED, "mode": mode, "message": "reindex-apply requires the guarded service actor identity", "mutation_applied": False, "readback": True, "write_set": []}
+    try:
+        authorized = _authorized_path(path, authorized_root)
+    except (PathSecurityError, RuntimeIntegrityError, ValueError) as exc:
+        return {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "message": str(exc), "mutation_applied": False, "readback": False, "write_set": []}
+    return _apply_plan(
+        path, plan=plan or {}, plan_digest=plan_digest or "", approval=approval,
+        actor=dict(actor), authorized_root=authorized,
+        operation="reindex-apply",
+    )
+
+
+def reindex(root: str | Path, *, mode: str = "Q", apply: bool = False, **kwargs: Any) -> dict[str, Any]:
+    """Preserve Q-mode query behavior and route W-mode through guarded apply."""
     path = Path(root).expanduser()
     try:
         _validate_root(path)
     except RuntimeIntegrityError as exc:
-        return {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "message": str(exc),
-                "mode": mode, "mutation_applied": False, "readback": False, "write_set": []}
-    if mode == "Q" and not apply:
+        return _public_command_result(
+            {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "mode": mode,
+             "message": str(exc), "mutation_applied": False,
+             "readback": False, "write_set": []}, "reindex", mode,
+        )
+    normalized_mode = mode.upper()
+    if normalized_mode == "Q" and apply:
+        return _public_command_result(
+            {"ok": False, "code": "SCHEMA_INVALID",
+             "message": "Q-mode reindex is query-only; use mode='W' for apply",
+             "mode": "Q", "mutation_applied": False, "readback": True,
+             "write_set": []},
+            "reindex", "Q",
+        )
+    if normalized_mode == "Q":
         return reindex_query(path)
-    return {"ok": False, "code": NOT_IMPLEMENTED, "mode": mode,
-            "message": "reindex W-mode/apply is reserved for a future journaled writer",
-            "mutation_applied": False, "readback": False, "write_set": []}
+    result = _reindex_apply_guarded(
+        path, mode=normalized_mode, apply=True, **kwargs,
+    )
+    return _public_command_result(result, "reindex-apply", "W")
 
 
-__all__ = ["NOT_IMPLEMENTED", "RepairReport", "reindex", "reindex_query", "repair_apply", "repair_check", "repair_dry_run", "repair_fill_plan"]
+__all__ = [
+    "NOT_IMPLEMENTED", "RepairReport", "reindex", "reindex_query", "repair_apply",
+    "repair_check", "repair_dry_run", "repair_fill_plan",
+]
