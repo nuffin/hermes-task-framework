@@ -286,9 +286,26 @@ def repair_fill_plan(
     operation: str = "repair-apply",
     authorized_root: str | Path | None = None,
 ) -> dict[str, Any]:
-    path = Path(root).expanduser().resolve()
+    raw_path = Path(root).expanduser()
+    raw_authorized = Path(authorized_root).expanduser() if authorized_root is not None else raw_path.parent
+    try:
+        # Validate raw paths before resolve: resolving a supplied alias would
+        # turn an unauthorized task-root symlink into a different identity.
+        _validate_root(raw_path)
+        _guarded_path(raw_authorized, allow_missing=False)
+        if not raw_authorized.is_dir():
+            raise RuntimeIntegrityError(f"authorized root must be a real directory: {raw_authorized}")
+        path = raw_path.resolve()
+        authorized = raw_authorized.resolve()
+        path.relative_to(authorized)
+    except (PathSecurityError, RuntimeIntegrityError, ValueError) as exc:
+        return {
+            "ok": False, "code": "TARGET_NOT_AUTHORIZED", "message": str(exc),
+            "mode": "PLAN", "root": str(raw_path), "authorized_root": str(raw_authorized),
+            "write_set": [], "system_set": [], "read_only": True,
+            "mutation_applied": False, "readback": False,
+        }
     report = dict(check_report or repair_check(path))
-    authorized = Path(authorized_root).expanduser().resolve() if authorized_root is not None else path.parent
     actions: list[dict[str, Any]] = []
     system: list[dict[str, Any]] = []
     findings = list(report.get("findings_detail", []))
@@ -669,10 +686,11 @@ def _apply_plan(
 def repair_dry_run(root: str | Path, plan: Mapping[str, Any], plan_digest: str) -> dict[str, Any]:
     value = dict(plan)
     supplied = value.pop("plan_digest", None)
-    path = Path(root).expanduser().resolve()
+    raw_path = Path(root).expanduser()
     try:
-        _validate_root(path)
-    except RuntimeIntegrityError as exc:
+        _validate_root(raw_path)
+        path = raw_path.resolve()
+    except (PathSecurityError, RuntimeIntegrityError) as exc:
         return {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "message": str(exc), "mutation_applied": False, "readback": False, "write_set": []}
     current = repair_check(path)
     if supplied != plan_digest or content_digest(value) != plan_digest or value.get("root") != str(path) or value.get("root_digest") != current.get("root_digest") or value.get("source_report_digest") != content_digest(current):

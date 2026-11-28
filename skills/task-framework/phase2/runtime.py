@@ -1320,6 +1320,10 @@ def compare_and_swap(path: str | Path, expected: Any, replacement: Any) -> bool:
     metadata without adding another persistence format.
     """
     target = _path(path)
+    # Classify only after the caller-local guard.  In particular, do not let
+    # is_dir/exists/read_text follow a task-tree symlink before the guard or
+    # rely on file_lock's later, unrelated tree validation.
+    _guarded_path(target, allow_missing=True)
     is_root = target.is_dir() or target.suffix == ""
     if is_root:
         root = target
@@ -1328,11 +1332,12 @@ def compare_and_swap(path: str | Path, expected: Any, replacement: Any) -> bool:
     else:
         runtime_state = target.name == "state.yaml"
         root = target.parent.parent.parent if runtime_state else target.parent
+    _guarded_path(root, allow_missing=False)
+    _guarded_path(target, allow_missing=False, require_regular=True)
     if runtime_state:
         raise ImmutableEventStoreError("canonical runtime state may only change through event append/reducer")
-    if not target.exists():
-        raise RuntimeIntegrityError(f"CAS target does not exist: {target}")
     with file_lock(root):
+        _guarded_path(target, root=root, allow_missing=False, require_regular=True)
         current_text = target.read_text(encoding="utf-8")
         if runtime_state:
             try:
@@ -1356,6 +1361,7 @@ def compare_and_swap(path: str | Path, expected: Any, replacement: Any) -> bool:
                 raise RuntimeIntegrityError(f"CAS target is not JSON: {exc}") from exc
             if canonicalize(current) != canonicalize(expected):
                 raise CASConflictError("compare-and-swap expectation does not match current value")
+            _guarded_path(target, root=root, allow_missing=False, require_regular=True)
             _atomic_write(target, canonicalize(replacement) + "\n")
     return True
 

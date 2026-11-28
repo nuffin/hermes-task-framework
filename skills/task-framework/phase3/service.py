@@ -19,7 +19,7 @@ from phase2.mutation import MutationRejected, MutationService, _refresh_index
 from phase2.repair import repair_apply as phase2_repair_apply, reindex as phase2_reindex
 from phase2.repair import _reindex_apply_guarded, _repair_apply_guarded
 from phase2.repair import repair_check, repair_dry_run, repair_fill_plan, reindex_query
-from phase2.runtime import MetadataIntegrityError, _guarded_path, _validated_step_briefs, readback_runtime
+from phase2.runtime import MetadataIntegrityError, PathSecurityError, _guarded_path, _validated_step_briefs, readback_runtime
 from phase2.repository import RepositoryPolicyError, prepare_repository
 from scope import iter_scoped_paths
 from phase2.validator import content_digest, validate_document, validate_policy
@@ -280,7 +280,16 @@ class GuardedMutationService:
 
     @property
     def canonical(self) -> bool:
-        return (self.root / "task-contract.yaml").is_file() and (self.root / "runtime" / "state" / "events.jsonl").is_file()
+        contract = self.root / "task-contract.yaml"
+        events = self.root / "runtime" / "state" / "events.jsonl"
+        try:
+            _guarded_path(contract, root=self.root, allow_missing=True, require_regular=True)
+            contract_is_file = contract.is_file()
+            _guarded_path(events, root=self.root, allow_missing=True, require_regular=True)
+            events_is_file = events.is_file()
+        except PathSecurityError:
+            return False
+        return contract_is_file and events_is_file
 
     def _require_canonical(self) -> None:
         if not self.canonical:
@@ -731,7 +740,11 @@ class GuardedMutationService:
             if expected_epoch != snapshot["state"]["epoch"] or step_id not in snapshot["contract"].get("steps", ()):
                 raise Phase3Error("EPOCH_CONFLICT", "REWORK_REQUIRED binding is not current")
             brief = self.root / "runtime" / "steps" / step_id / "BRIEF.yaml"
-            if not brief.is_file() or hashlib.sha256(brief.read_bytes()).hexdigest() != brief_sha:
+            try:
+                _guarded_path(brief, root=self.root, allow_missing=False, require_regular=True)
+            except PathSecurityError as exc:
+                raise Phase3Error("DIGEST_MISMATCH", "REWORK_REQUIRED brief is not a safe regular file") from exc
+            if hashlib.sha256(brief.read_bytes()).hexdigest() != brief_sha:
                 raise Phase3Error("DIGEST_MISMATCH", "REWORK_REQUIRED brief digest does not match source")
             self._digest(source_artifact_digest, "source_artifact_digest")
             attempt = snapshot["state"].get("attempt", {})
@@ -817,6 +830,10 @@ class GuardedMutationService:
         if attempt_id != current["state"].get("attempt_id"):
             raise Phase3Error("IDENTITY_MISMATCH", "revision request attempt is not current")
         brief = self.root / "runtime" / "steps" / step_id / "BRIEF.yaml"
+        try:
+            _guarded_path(brief, root=self.root, allow_missing=False, require_regular=True)
+        except PathSecurityError as exc:
+            raise Phase3Error("DIGEST_MISMATCH", "revision BRIEF.yaml is not a safe regular file") from exc
         actual_brief = hashlib.sha256(brief.read_bytes()).hexdigest()
         if brief_sha != actual_brief:
             raise Phase3Error("DIGEST_MISMATCH", "brief_sha does not match immutable BRIEF.yaml")
