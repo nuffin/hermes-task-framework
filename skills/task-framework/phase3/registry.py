@@ -85,6 +85,7 @@ class CommandSpec:
     cli_available: bool = True
     status: str = "IMPLEMENTED"
     idempotency: str = "result_id + canonical payload"
+    projection_only: bool = False
 
     def contract(self) -> dict[str, Any]:
         return {
@@ -97,6 +98,8 @@ class CommandSpec:
             "read_paths": list(self.read_paths), "write_paths": list(self.write_paths),
             "mode": self.mode, "errors": list(self.errors),
             "receipt_kind": self.receipt_kind, "event_type": self.event_type,
+            "projection_only": self.projection_only,
+            "canonical_event": not self.projection_only,
             "idempotency": self.idempotency,
             "legacy": self.legacy, "lock": self.mode == "W",
             "cas": self.mode == "W", "readback": self.implemented,
@@ -111,9 +114,9 @@ class CommandSpec:
                            "invalid_request": EXIT_INVALID_REQUEST,
                            "internal": EXIT_INTERNAL,
                            "not_implemented": EXIT_NOT_IMPLEMENTED},
-            "pipeline": (["parse", "validator", "canonical_digest", "lock/CAS", "event", "reducer", "receipt", "projection", "readback"]
-                         if self.mode == "W" and self.event_type
-                         else (["parse", "validator", "canonical_digest", "lock/CAS", "receipt", "projection", "readback"]
+            "pipeline": (["parse", "validator", "canonical_digest", "lock/CAS", "receipt", "projection", "readback"]
+                         if self.mode == "W" and self.projection_only
+                         else (["parse", "validator", "canonical_digest", "lock/CAS", "event", "reducer", "receipt", "projection", "readback"]
                                if self.mode == "W" else ["parse", "validator", "canonical_digest", "readback"])),
         }
 
@@ -132,10 +135,11 @@ _COMMON_ERRORS = (
 )
 
 
-def _spec(name: str, *, args: tuple[str, ...], mode: str, reads: tuple[str, ...], writes: tuple[str, ...] = (), event: str = "", receipt: str = "", legacy: str = "forward", implemented: bool = True, query_exit_code: int | None = None, aliases: tuple[str, ...] = ()) -> CommandSpec:
+def _spec(name: str, *, args: tuple[str, ...], mode: str, reads: tuple[str, ...], writes: tuple[str, ...] = (), event: str = "", receipt: str = "", legacy: str = "forward", implemented: bool = True, query_exit_code: int | None = None, aliases: tuple[str, ...] = (), projection_only: bool = False) -> CommandSpec:
     return CommandSpec(name, args, "task-root", mode, reads, writes, event, receipt,
                        _COMMON_ERRORS, legacy, implemented, query_exit_code, aliases,
-                       implemented, "IMPLEMENTED" if implemented else "NOT_IMPLEMENTED")
+                       implemented, "IMPLEMENTED" if implemented else "NOT_IMPLEMENTED",
+                       "result_id + canonical payload", projection_only)
 
 
 COMMANDS: dict[str, CommandSpec] = {
@@ -161,9 +165,9 @@ COMMANDS: dict[str, CommandSpec] = {
     "repair-check": _spec("repair-check", args=("task",), mode="Q", reads=("**",), legacy="forward", query_exit_code=0),
     "repair-fill-plan": _spec("repair-fill-plan", args=("task",), mode="Q", reads=("**",), legacy="forward", query_exit_code=0),
     "repair-dry-run": _spec("repair-dry-run", args=("task", "plan", "digest"), mode="Q", reads=("**",), legacy="forward", query_exit_code=0),
-    "repair-apply": _spec("repair-apply", args=("task", "plan", "plan-digest", "approval", "actor"), mode="W", reads=("task-contract.yaml", "runtime/state/events.jsonl", "runtime/receipts/*", "INDEX", "runtime/state/projection-manifest.json", ".mutation-journal.json", "needs_recovery.json", "**"), writes=("INDEX", "runtime/state/projection-manifest.json", "runtime/receipts/*", ".mutation-journal.json", "needs_recovery.json"), legacy="forward", receipt="repair", implemented=True),
+    "repair-apply": _spec("repair-apply", args=("task", "plan", "plan-digest", "approval", "actor"), mode="W", reads=("task-contract.yaml", "runtime/state/events.jsonl", "runtime/receipts/*", "INDEX", "runtime/state/projection-manifest.json", ".mutation-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl", "**"), writes=("INDEX", "runtime/state/projection-manifest.json", "runtime/receipts/*", ".mutation-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl"), legacy="forward", receipt="repair", implemented=True, projection_only=True),
     "reindex": _spec("reindex", args=("task", "Q"), mode="Q", reads=("**",), legacy="forward", query_exit_code=0),
-    "reindex-apply": _spec("reindex-apply", args=("task", "plan", "plan-digest", "approval", "actor"), mode="W", reads=("task-contract.yaml", "runtime/state/events.jsonl", "runtime/receipts/*", "INDEX", ".mutation-journal.json", "needs_recovery.json", "**"), writes=("INDEX", "runtime/receipts/*", ".mutation-journal.json", "needs_recovery.json"), legacy="forward", receipt="repair", implemented=True),
+    "reindex-apply": _spec("reindex-apply", args=("task", "plan", "plan-digest", "approval", "actor"), mode="W", reads=("task-contract.yaml", "runtime/state/events.jsonl", "runtime/receipts/*", "INDEX", ".mutation-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl", "**"), writes=("INDEX", "runtime/receipts/*", ".mutation-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl"), legacy="forward", receipt="repair", implemented=True, projection_only=True),
     "describe": _spec("describe", args=("task",), mode="Q", reads=("**",), legacy="forward", query_exit_code=0),
     "set-extension": _spec("set-extension", args=("task", "namespace", "key", "value"), mode="W", reads=(".hermes-task.json", "task-contract.yaml"), writes=("task-contract.yaml", "runtime/state/events.jsonl", "runtime/receipts/*"), legacy="refuse", implemented=False),
     "reset": _spec("reset", args=("task",), mode="W", reads=("**",), writes=("runtime/state/events.jsonl", "runtime/receipts/*"), legacy="refuse", implemented=False),

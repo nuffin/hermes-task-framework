@@ -617,7 +617,7 @@ def cmd_reindex():
     from scope import iter_scoped_paths
     contracts = sorted(
         path for path in iter_scoped_paths(root)
-        if path.is_file() and path.name == "task-contract.yaml"
+        if not path.is_symlink() and path.is_file() and path.name == "task-contract.yaml"
     ) if root.exists() else []
     if not contracts:
         return _legacy_bypass("reindex")

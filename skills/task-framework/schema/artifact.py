@@ -53,19 +53,22 @@ def _finding(items: list[StructuralFinding], code: str, path: str, message: str)
     items.append(StructuralFinding(code, path, message))
 
 
+def _regular_file(path: Path) -> bool:
+    return not path.is_symlink() and path.is_file()
+
+
+def _regular_dir(path: Path) -> bool:
+    return not path.is_symlink() and path.is_dir()
+
+
 def _relative_files(root: Path) -> list[str]:
-    return sorted(str(p.relative_to(root)) for p in iter_scoped_paths(root) if p.is_file() or p.is_symlink())
+    return sorted(str(p.relative_to(root)) for p in iter_scoped_paths(root) if p.is_symlink() or p.is_file())
 
 
 def _read(root: Path, rel: str) -> str | None:
     path = root / rel
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         return None
-    if path.is_symlink():
-        try:
-            path.resolve().relative_to(root.resolve())
-        except ValueError:
-            return None
     return path.read_text(encoding="utf-8")
 
 
@@ -89,7 +92,7 @@ def _projection_reverse_write(rel: str, text: str) -> bool:
 def inspect_artifact_tree(root: str | Path) -> ArtifactTreeReport:
     """Inspect *root* without changing it and return deterministic findings."""
     root = Path(root)
-    if not root.exists() or not root.is_dir():
+    if root.is_symlink() or not root.exists() or not root.is_dir():
         raise ArtifactTreeError(f"artifact root is not a directory: {root}")
     findings: list[StructuralFinding] = []
     files = _relative_files(root)
@@ -100,6 +103,9 @@ def inspect_artifact_tree(root: str | Path) -> ArtifactTreeReport:
                 candidate.resolve().relative_to(root.resolve())
             except ValueError:
                 _finding(findings, "SYMLINK_ESCAPE", rel, "symlink target escapes artifact root")
+            else:
+                if not rel == "input" and not rel.startswith("input/"):
+                    _finding(findings, "SYMLINK_REFUSED", rel, "control or projection symlink is not accepted")
     canonical = [name for name in files if name in CANONICAL_NAMES]
     if len(canonical) != 1:
         code = "DUPLICATE_AUTHORITY" if len(canonical) > 1 else "MISSING_CONTRACT"
@@ -110,10 +116,10 @@ def inspect_artifact_tree(root: str | Path) -> ArtifactTreeReport:
         _finding(findings, "LEGACY_ARTIFACT", ".", "legacy task artifacts are not accepted by the Phase 1 tree")
 
     for name in REQUIRED_ROOT:
-        if not (root / name).is_file():
+        if not _regular_file(root / name):
             _finding(findings, "MISSING_REQUIRED", name, f"missing required root artifact: {name}")
     for rel in REQUIRED_RUNTIME:
-        if not (root / rel).is_file():
+        if not _regular_file(root / rel):
             _finding(findings, "MISSING_REQUIRED", rel, f"missing required runtime artifact: {rel}")
     for rel in files:
         if rel in PROJECTION_NAMES or rel.endswith(("/TASK.md", "/TODO.md", "/LOG.md", "/MEMORY.md")):
@@ -127,10 +133,10 @@ def inspect_artifact_tree(root: str | Path) -> ArtifactTreeReport:
             continue
         for name in REQUIRED_STEP:
             rel = f"{step}/{name}"
-            if not (root / rel).is_file():
+            if not _regular_file(root / rel):
                 _finding(findings, "MISSING_REQUIRED", rel, f"missing required step artifact: {name}")
         brief = root / f"{step}/BRIEF.yaml"
-        if brief.is_file():
+        if _regular_file(brief):
             try:
                 brief_text = brief.read_text(encoding="utf-8")
                 brief_format = "json" if brief_text.lstrip().startswith("{") else "yaml"
@@ -140,7 +146,7 @@ def inspect_artifact_tree(root: str | Path) -> ArtifactTreeReport:
 
     contract_digest = None
     contract = None
-    contract_path = next((root / n for n in ("task-contract.yaml", "task-contract.yml", "task-contract.json") if (root / n).is_file()), None)
+    contract_path = next((root / n for n in ("task-contract.yaml", "task-contract.yml", "task-contract.json") if _regular_file(root / n)), None)
     if contract_path:
         try:
             contract = parse_document(contract_path.read_text(encoding="utf-8"), "task-contract", source_path=contract_path.name)
@@ -154,7 +160,7 @@ def inspect_artifact_tree(root: str | Path) -> ArtifactTreeReport:
     from phase2.validator import content_digest
     events: list[dict] = []
     events_path = root / "runtime" / "state" / "events.jsonl"
-    if events_path.is_file() and contract is not None:
+    if _regular_file(events_path) and contract is not None:
         try:
             from phase2.runtime import _initial_state, _normalize_event, reduce_events
             for number, line in enumerate(events_path.read_text(encoding="utf-8").splitlines(), 1):
@@ -171,10 +177,17 @@ def inspect_artifact_tree(root: str | Path) -> ArtifactTreeReport:
             _finding(findings, "INVALID_RUNTIME", "runtime/state/events.jsonl", str(exc))
     receipts_dir = root / "runtime" / "receipts"
     event_digests = {content_digest(event): event for event in events}
-    if receipts_dir.is_dir() and contract is not None:
+    if receipts_dir.is_symlink():
+        _finding(findings, "SYMLINK_REFUSED", "runtime/receipts", "receipt directory symlink is not accepted")
+    elif _regular_dir(receipts_dir) and contract is not None:
         try:
             from phase2.receipts import _check as check_receipt
             for path in sorted(receipts_dir.glob("*.json")):
+                if path.is_symlink():
+                    _finding(findings, "SYMLINK_REFUSED", str(path.relative_to(root)), "receipt symlink is not accepted")
+                    continue
+                if not path.is_file():
+                    continue
                 receipt = check_receipt(parse_json(path.read_text(encoding="utf-8")))
                 source = event_digests.get(receipt.get("source_digest"))
                 if source is None or receipt.get("task_id") != contract["task_id"]:
@@ -193,7 +206,7 @@ def inspect_artifact_tree(root: str | Path) -> ArtifactTreeReport:
                 evidence_document.setdefault("version", "v1")
                 checked = parse_document(json.dumps(evidence_document), "evidence", format="json", source_path="event.evidence")
                 candidate = root / checked["path"]
-                if not candidate.is_file() or candidate.is_symlink():
+                if candidate.is_symlink() or not candidate.is_file():
                     raise SchemaError(f"evidence path is not a regular file: {checked['path']}")
                 digest = content_digest(candidate.read_bytes())
                 if checked["digest"] != digest or checked["readback_digest"] != digest:
@@ -202,7 +215,9 @@ def inspect_artifact_tree(root: str | Path) -> ArtifactTreeReport:
                 _finding(findings, "INVALID_EVIDENCE", "runtime/evidence", str(exc))
 
     index_path = root / "INDEX"
-    if index_path.is_file():
+    if index_path.is_symlink():
+        _finding(findings, "SYMLINK_REFUSED", "INDEX", "INDEX symlink is not accepted")
+    elif _regular_file(index_path):
         try:
             index = parse_json(index_path.read_text(encoding="utf-8"))
             if not isinstance(index, dict):

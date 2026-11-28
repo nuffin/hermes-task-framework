@@ -13,12 +13,13 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "task-framework"))
 
-from phase2.mutation import MutationService
+from phase2.mutation import MutationService, _refresh_index, _restore_bytes, _snapshot_bytes
 from phase2.repair import repair_apply, repair_check, repair_fill_plan, reindex
 from phase3.service import GuardedMutationService, invoke
 from phase3.registry import command_contract
-from phase2.runtime import readback_runtime
+from phase2.runtime import RuntimeIntegrityError, readback_runtime
 from phase2.validator import content_digest
+from schema.artifact import inspect_artifact_tree
 
 
 def actor(name: str) -> dict:
@@ -113,6 +114,8 @@ def test_valid_plan_digest_apply_receipt_readback_and_recovery_cleanup(tmp_path)
     assert all(entry["raw_digest"] == content_digest(base64.b64decode(entry["raw_base64"])) for entry in history)
     assert service.describe()["snapshot"]["state"]["execution_state"] == "PENDING"
     assert readback_runtime(root)["snapshot_id"] == result["snapshot_id"]
+    assert result["recovery_history"]["digest"] == result["recovery_history_digest"]
+    assert result["recovery_history"]["entries"]
 
 
 @pytest.mark.parametrize("kind", ["bad-digest", "unknown-action", "external-action", "symlink-action"])
@@ -218,6 +221,111 @@ def test_public_apply_entrypoints_match_literal_command_contracts(tmp_path):
     assert "event" in result and result["event"] is None
     assert "event" not in command_contract("reindex-apply")["pipeline"]
     assert "reducer" not in command_contract("reindex-apply")["pipeline"]
+
+
+def test_q_reindex_with_apply_is_rejected_before_any_write(tmp_path):
+    root = tmp_path / "task"
+    make_service(root)
+    index = json.loads((root / "INDEX").read_text(encoding="utf-8"))
+    index["entries"] = []
+    (root / "INDEX").write_text(json.dumps(index) + "\n", encoding="utf-8")
+    plan = repair_fill_plan(root, operation="reindex-apply", authorized_root=root.parent)
+    q_actor = actor("q-contradiction")
+    q_actor["task_root"] = str(root)
+    approval = {
+        "approved": True,
+        "plan_digest": plan["plan_digest"],
+        "actor_identity_digest": content_digest(q_actor),
+        "authorized_root": str(root.parent),
+        "scope": plan["scope"],
+    }
+    before = snapshot(root)
+    result = reindex(
+        root, mode="Q", apply=True, plan=plan, plan_digest=plan["plan_digest"],
+        approval=approval, actor=q_actor, authorized_root=root.parent,
+    )
+    assert result["ok"] is False
+    assert result["code"] == "SCHEMA_INVALID"
+    assert (result["command"], result["mode"]) == ("reindex", "Q")
+    assert result["mutation_applied"] is False
+    assert result["write_set"] == []
+    assert snapshot(root) == before
+
+
+def test_mutation_scope_consumers_reject_symlinks_before_bytes_or_deletion(tmp_path):
+    root = tmp_path / "task"
+    make_service(root)
+    outside = tmp_path / "outside-secret.txt"
+    outside.write_text("SECRET\n", encoding="utf-8")
+    link = root / "output" / "link.txt"
+    link.symlink_to(outside)
+    with pytest.raises(RuntimeIntegrityError, match="symlink snapshot"):
+        _snapshot_bytes(root)
+    with pytest.raises(RuntimeIntegrityError, match="symlink index"):
+        _refresh_index(root)
+    with pytest.raises(RuntimeIntegrityError, match="symlink restore"):
+        _restore_bytes(root, {})
+    assert outside.read_text(encoding="utf-8") == "SECRET\n"
+
+
+def test_artifact_inspection_rejects_projection_and_receipt_symlink_without_reading_target(tmp_path):
+    root = tmp_path / "task"
+    make_service(root)
+    outside = tmp_path / "outside-secret.json"
+    outside.write_text("SECRET\n", encoding="utf-8")
+    (root / "TASK.md").unlink()
+    (root / "TASK.md").symlink_to(outside)
+    (root / "runtime" / "receipts" / "receipt-secret.json").symlink_to(outside)
+    report = inspect_artifact_tree(root)
+    assert not report.valid
+    assert {finding.code for finding in report.findings} >= {"SYMLINK_REFUSED"}
+    assert all("SECRET" not in finding.message for finding in report.findings)
+
+
+def test_registry_pipeline_and_path_contracts_are_explicit_and_complete():
+    reconcile = command_contract("reconcile")
+    repair = command_contract("repair-apply")
+    reindex_contract = command_contract("reindex-apply")
+    assert reconcile["projection_only"] is False
+    assert reconcile["canonical_event"] is True
+    assert "event" in reconcile["pipeline"] and "reducer" in reconcile["pipeline"]
+    for projection in (repair, reindex_contract):
+        assert projection["projection_only"] is True
+        assert projection["canonical_event"] is False
+        assert "event" not in projection["pipeline"] and "reducer" not in projection["pipeline"]
+        assert ".mutation-recovery-history.jsonl" in projection["read_paths"]
+        assert ".mutation-recovery-history.jsonl" in projection["write_paths"]
+    assert set(repair["write_paths"]) == {
+        "INDEX", "runtime/state/projection-manifest.json", "runtime/receipts/*",
+        ".mutation-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl",
+    }
+    assert set(reindex_contract["write_paths"]) == {
+        "INDEX", "runtime/receipts/*", ".mutation-journal.json",
+        "needs_recovery.json", ".mutation-recovery-history.jsonl",
+    }
+
+
+def test_guarded_readback_rejects_corrupt_recovery_history(tmp_path):
+    root = tmp_path / "task"
+    service = make_service(root)
+    index = json.loads((root / "INDEX").read_text(encoding="utf-8"))
+    index["entries"] = []
+    (root / "INDEX").write_text(json.dumps(index) + "\n", encoding="utf-8")
+    (root / "needs_recovery.json").write_text(
+        json.dumps({"schema": "recovery", "version": "v1", "needs_recovery": True}) + "\n",
+        encoding="utf-8",
+    )
+    (root / ".mutation-journal.json").write_text(
+        json.dumps({"schema": "mutation-journal", "version": "v1", "root": str(root)}) + "\n",
+        encoding="utf-8",
+    )
+    plan = repair_fill_plan(root, authorized_root=root.parent)
+    result = apply(service, plan, name="history")
+    assert result["code"] == "OK"
+    history = root / ".mutation-recovery-history.jsonl"
+    history.write_bytes(history.read_bytes() + b"{}\n")
+    with pytest.raises(RuntimeIntegrityError, match="recovery history"):
+        readback_runtime(root)
 
 
 def test_failed_apply_preserves_seeded_recovery_facts(tmp_path, monkeypatch):
