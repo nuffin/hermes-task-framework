@@ -22,6 +22,7 @@ from .runtime import (
     StaleEpochError,
     _atomic_write,
     assert_safe_path,
+    _guarded_path,
     bootstrap_task,
     content_digest,
     file_lock,
@@ -196,18 +197,21 @@ def _canonical_child_task_id_exists(parent: Mapping[str, Any], root: Path,
         if event.get("event_type") == "CHILD_CREATED" and child.get("task_id") == child_task_id:
             return True
     subtasks = root / "subtasks"
+    _guarded_path(subtasks, root=root, allow_missing=True)
     if not subtasks.exists():
         return False
-    assert_safe_path(subtasks, root=root, allow_missing=False)
+    _guarded_path(subtasks, root=root, allow_missing=False)
     if not subtasks.is_dir():
         return False
     for candidate in subtasks.iterdir():
-        assert_safe_path(candidate, root=root, allow_missing=False)
+        _guarded_path(candidate, root=root, allow_missing=False)
         if not candidate.is_dir():
             continue
         contract_path = candidate / "task-contract.yaml"
+        _guarded_path(contract_path, root=root, allow_missing=True)
         if not contract_path.is_file():
             continue
+        _guarded_path(contract_path, root=root, allow_missing=False, require_regular=True)
         try:
             value = validate_document("task-contract", contract_path.read_text(encoding="utf-8"))
         except (OSError, RuntimeError, ValueError, TypeError):

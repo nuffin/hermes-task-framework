@@ -608,11 +608,22 @@ def _migrate_subtasks():
 def cmd_reindex():
     """Default reindex is a read-only Q-mode traversal; migration is prohibited."""
     root = Path(TASKS_ROOT)
-    if (root / "task-contract.yaml").is_file():
-        return _phase3_emit(_phase3_service(root).reindex(mode="Q"))
     framework_root = Path(__file__).resolve().parents[1]
     if str(framework_root) not in sys.path:
         sys.path.insert(0, str(framework_root))
+    from phase2.runtime import PathSecurityError, _guarded_path
+    try:
+        # Guard the configured root before is_file/exists or scoped traversal.
+        _guarded_path(root, allow_missing=True)
+    except PathSecurityError as exc:
+        return _phase3_emit({
+            "schema": "error-result", "version": "v1", "ok": False,
+            "code": "TARGET_NOT_AUTHORIZED", "error_code": "TARGET_NOT_AUTHORIZED",
+            "message": str(exc), "write_set": [], "mutation_applied": False,
+            "readback": False, "exit_code": 1,
+        })
+    if (root / "task-contract.yaml").is_file():
+        return _phase3_emit(_phase3_service(root).reindex(mode="Q"))
     from schema.artifact import inspect_artifact_tree
     from scope import iter_scoped_paths
     contracts = sorted(
