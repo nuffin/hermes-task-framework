@@ -25,7 +25,7 @@ compatibility metadata only. The canonical CLI/API spelling is the registry's
 single `child-create` operation.
 
 ```bash
-python3 phase3/cli.py --root <parent-root> child-create <request.json>
+python3 skills/task-framework/scripts/cli.py --root <parent-root> child-create <request.json>
 python3 scripts/task_api.py describe <parent-task-id>             # canonical readback
 python3 scripts/manage_task.py list                               # roots only
 python3 scripts/manage_task.py view <parent-hash>                 # compatibility view
