@@ -8,6 +8,7 @@ or guarded-service behavior.
 from __future__ import annotations
 
 import copy
+import base64
 import fcntl
 import json
 import os
@@ -70,7 +71,62 @@ _ACCEPTANCE_STATES = {"PENDING", "IN_REVIEW", "ACCEPTED", "REJECTED", "BLOCKED"}
 _LOCK_STATE = threading.local()
 _SOURCE_MANIFEST = Path("runtime/state/source-manifest.json")
 _PROJECTION_MANIFEST = Path("runtime/state/projection-manifest.json")
+_MUTATION_JOURNAL = ".mutation-journal.json"
+_RECOVERY = "needs_recovery.json"
 _RECOVERY_HISTORY = ".mutation-recovery-history.jsonl"
+
+
+def _recovery_history_readback(root: Path) -> dict[str, Any]:
+    """Read and validate the append-only recovery history as guarded evidence."""
+    path = root / _RECOVERY_HISTORY
+    if path.is_symlink():
+        raise RuntimeIntegrityError(f"symlink recovery history refused: {path}")
+    if not path.exists():
+        return {"path": _RECOVERY_HISTORY, "exists": False, "digest": content_digest(b""), "entries": []}
+    if not path.is_file():
+        raise RuntimeIntegrityError(f"recovery history is not a regular file: {path}")
+    raw = path.read_bytes()
+    entries: list[dict[str, Any]] = []
+    allowed_paths = {_RECOVERY, _MUTATION_JOURNAL}
+    allowed_stages = {"before-apply", "before-failure-marker", "before-failure-journal"}
+    for number, line in enumerate(raw.splitlines(), 1):
+        if not line.strip():
+            raise RuntimeIntegrityError(f"blank recovery history line {number}")
+        try:
+            value = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RuntimeIntegrityError(f"invalid recovery history line {number}: {exc}") from exc
+        if not isinstance(value, dict):
+            raise RuntimeIntegrityError(f"recovery history line {number} is not an object")
+        required = {"schema", "version", "sequence", "stage", "path", "raw_base64", "raw_digest"}
+        optional = {"record", "record_digest"}
+        if set(value) - required - optional or not required.issubset(value):
+            raise RuntimeIntegrityError(f"recovery history line {number} has an invalid schema")
+        if value["schema"] != "mutation-recovery-history" or value["version"] != "v1":
+            raise RuntimeIntegrityError(f"recovery history line {number} has an invalid version")
+        if value["sequence"] != number or not isinstance(value["sequence"], int) or isinstance(value["sequence"], bool):
+            raise RuntimeIntegrityError(f"recovery history sequence is not contiguous at line {number}")
+        if value["stage"] not in allowed_stages or value["path"] not in allowed_paths:
+            raise RuntimeIntegrityError(f"recovery history line {number} has an invalid stage/path")
+        if not isinstance(value["raw_base64"], str) or not isinstance(value["raw_digest"], str):
+            raise RuntimeIntegrityError(f"recovery history line {number} has invalid raw evidence")
+        try:
+            prior = base64.b64decode(value["raw_base64"], validate=True)
+        except (ValueError, TypeError) as exc:
+            raise RuntimeIntegrityError(f"recovery history line {number} has invalid base64 evidence") from exc
+        if content_digest(prior) != value["raw_digest"]:
+            raise RuntimeIntegrityError(f"recovery history raw digest mismatch at line {number}")
+        try:
+            parsed = json.loads(prior.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            parsed = None
+        if isinstance(parsed, dict):
+            if value.get("record") != parsed or value.get("record_digest") != content_digest(parsed):
+                raise RuntimeIntegrityError(f"recovery history record mismatch at line {number}")
+        elif "record" in value or "record_digest" in value:
+            raise RuntimeIntegrityError(f"recovery history line {number} claims a non-JSON record")
+        entries.append(copy.deepcopy(value))
+    return {"path": _RECOVERY_HISTORY, "exists": True, "digest": content_digest(raw), "entries": entries}
 
 
 def _held_locks() -> dict[str, Any]:
@@ -985,7 +1041,7 @@ def _validate_index_projection(root: Path, contract: Mapping[str, Any]) -> None:
     indistinguishable from a valid projection.
     """
     path = root / "INDEX"
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         raise RuntimeIntegrityError("missing INDEX projection")
     try:
         index = json.loads(path.read_text(encoding="utf-8"))
@@ -1015,12 +1071,16 @@ def _validate_state_projections(root: Path, state: Mapping[str, Any], *, check_i
     if check_projection_manifest:
         _read_projection_manifest(root, contract)
     task_path = root / "TASK.md"
+    if task_path.is_symlink():
+        raise RuntimeIntegrityError("TASK.md symlink refused")
     if task_path.is_file():
         text = task_path.read_text(encoding="utf-8")
         import re
         if not re.search(r"^## Status\s*$", text, re.MULTILINE):
             raise RuntimeIntegrityError("TASK.md status projection is malformed")
     metadata_path = root / "metadata"
+    if metadata_path.is_symlink():
+        raise MetadataIntegrityError("metadata projection symlink refused; recovery required")
     if metadata_path.is_file():
         try:
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
@@ -1044,6 +1104,8 @@ def _write_state_projections(root: Path, state: Mapping[str, Any]) -> None:
     _validate_state_projections(root, state, check_index=False, check_projection_manifest=False)
     task_path = root / "TASK.md"
     task_text: str | None = None
+    if task_path.is_symlink():
+        raise RuntimeIntegrityError("TASK.md symlink refused")
     if task_path.is_file():
         text = task_path.read_text(encoding="utf-8")
         status = str(state.get("execution_state", "PENDING")).lower()
@@ -1053,6 +1115,8 @@ def _write_state_projections(root: Path, state: Mapping[str, Any]) -> None:
             task_text = re.sub(r"^## Status\s*$.*?(?=^## |\Z)", replacement + "\n\n", text, count=1, flags=re.MULTILINE | re.DOTALL)
     metadata_path = root / "metadata"
     metadata_text: str | None = None
+    if metadata_path.is_symlink():
+        raise MetadataIntegrityError("metadata projection symlink refused; recovery required")
     if metadata_path.is_file():
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
         metadata["execution_state"] = state.get("execution_state")
@@ -1252,7 +1316,7 @@ def _readback_runtime_unlocked(
     steps: dict[str, dict[str, Any]] = {}
     for step_id in contract.get("steps", []):
         path = root_path / "runtime" / "steps" / step_id / "BRIEF.yaml"
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file():
             raise RuntimeIntegrityError(f"missing step brief: {path}")
         brief = validate_document("step-brief", path.read_text(encoding="utf-8"))
         if brief.get("task_id") != contract["task_id"] or brief.get("step_id") != step_id:
@@ -1267,7 +1331,9 @@ def _readback_runtime_unlocked(
     task_path = root_path / "TASK.md"
     metadata_path = root_path / "metadata"
     index_path = root_path / "INDEX"
-    if not task_path.is_file() or not metadata_path.is_file() or (check_index and not index_path.is_file()):
+    if (task_path.is_symlink() or metadata_path.is_symlink() or index_path.is_symlink()
+            or not task_path.is_file() or not metadata_path.is_file()
+            or (check_index and not index_path.is_file())):
         raise RuntimeIntegrityError("required projection is missing")
     try:
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
@@ -1279,6 +1345,8 @@ def _readback_runtime_unlocked(
         _read_projection_manifest(root_path, contract, state)
         if check_projection_manifest else None
     )
+    if index_path.is_symlink():
+        raise RuntimeIntegrityError("INDEX projection symlink refused")
     if index_path.is_file():
         try:
             index = json.loads(index_path.read_text(encoding="utf-8"))
@@ -1311,6 +1379,8 @@ def _readback_runtime_unlocked(
         raise RuntimeIntegrityError("TASK.md status projection is stale")
     receipts_dir = root_path / "runtime" / "receipts"
     receipt_values: list[dict[str, Any]] = []
+    if receipts_dir.is_symlink():
+        raise RuntimeIntegrityError("receipt directory symlink refused")
     if receipts_dir.is_dir():
         from .receipts import _check as _check_receipt
         events_by_digest = {content_digest(event): event for event in events}
@@ -1368,11 +1438,14 @@ def _readback_runtime_unlocked(
                               "metadata": metadata,
                               "INDEX": index}}
     result["receipts"] = receipt_values
+    recovery_history = _recovery_history_readback(root_path)
+    result["recovery_history"] = recovery_history
     result["projection_manifest"] = copy.deepcopy(projection_manifest)
     result["snapshot_id"] = content_digest({
         "contract": contract, "state": state, "events": events,
         "receipts": receipt_values, "source_manifest": manifest,
         "projection_manifest": projection_manifest, "index": index,
+        "recovery_history": recovery_history,
     })
     result["runtime"] = {"state": copy.deepcopy(state), "events": copy.deepcopy(events)}
     result["needs_recovery"] = (root_path / "needs_recovery.json").is_file()

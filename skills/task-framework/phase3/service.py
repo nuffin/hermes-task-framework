@@ -638,10 +638,17 @@ class GuardedMutationService:
                 current = self._mutation_read()
             else:
                 try:
-                    index = json.loads((self.root / "INDEX").read_text(encoding="utf-8"))
+                    index_path = self.root / "INDEX"
+                    if index_path.is_symlink() or not index_path.is_file():
+                        raise Phase3Error("PATH_ESCAPE", "INDEX snapshot path is not a regular file")
+                    index = json.loads(index_path.read_text(encoding="utf-8"))
                     indexed = set(index.get("entries", []))
-                    actual = {str(path.relative_to(self.root)) for path in iter_scoped_paths(self.root)
-                              if path.is_file() and path.name != "INDEX" and path.name not in {".mutation-journal.json", "needs_recovery.json"} and not path.name.endswith(".lock")}
+                    actual = set()
+                    for path in iter_scoped_paths(self.root):
+                        if path.is_symlink():
+                            raise Phase3Error("PATH_ESCAPE", f"symlink evidence entry refused: {path}")
+                        if path.is_file() and path.name != "INDEX" and path.name not in {".mutation-journal.json", "needs_recovery.json"} and not path.name.endswith(".lock"):
+                            actual.add(str(path.relative_to(self.root)))
                     missing = actual - indexed
                     evidence_paths = {str(item.get("path")) for item in evidence if isinstance(item, Mapping) and item.get("path")}
                 except (OSError, ValueError, TypeError, json.JSONDecodeError):

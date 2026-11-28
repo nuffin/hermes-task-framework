@@ -70,6 +70,13 @@ def _now() -> str:
     return dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def _reject_scoped_symlink(path: Path, *, operation: str) -> bool:
+    """Reject opaque scope entries before any metadata or byte operation."""
+    if path.is_symlink():
+        raise RuntimeIntegrityError(f"symlink {operation} entry refused: {path}")
+    return True
+
+
 def _actor(value: Mapping[str, Any] | None) -> dict[str, Any]:
     actor = dict(value or {})
     if not actor.get("session_id") or not actor.get("dispatch_id"):
@@ -110,15 +117,25 @@ def _replay_identity(event: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _refresh_index(root: Path) -> None:
+    if root.is_symlink():
+        raise RuntimeIntegrityError(f"symlink index root refused: {root}")
     entries = sorted(str(p.relative_to(root)) for p in iter_scoped_paths(root)
-                     if p.is_file() and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json"}
+                     if _reject_scoped_symlink(p, operation="index") and p.is_file()
+                     and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json"}
                      and ".runtime.lock" not in str(p) and "subtasks" not in p.relative_to(root).parts
                      and not (p.relative_to(root).parts[:2] == ("runtime", "receipts")
                                and (p.name.startswith("repair-") or p.name.startswith("receipt-repair-")
                                     or p.name.startswith("receipt-reindex-apply-"))))
-    contract = validate_document("task-contract", (root / "task-contract.yaml").read_text(encoding="utf-8"))
+    contract_path = root / "task-contract.yaml"
+    assert_safe_path(contract_path, root=root, allow_missing=False, require_regular=True)
+    contract = validate_document("task-contract", contract_path.read_text(encoding="utf-8"))
+    digests: dict[str, str] = {}
+    for entry in entries:
+        target = root / entry
+        assert_safe_path(target, root=root, allow_missing=False, require_regular=True)
+        digests[entry] = content_digest(target.read_bytes())
     value = {"contract_digest": content_digest(contract), "entries": entries,
-             "digests": {entry: content_digest((root / entry).read_bytes()) for entry in entries}}
+             "digests": digests}
     from .runtime import _atomic_write
     _atomic_write(root / "INDEX", json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n")
 
@@ -142,8 +159,11 @@ def _child_journal_path(root: Path) -> Path:
 
 def _read_child_journal(root: Path) -> dict[str, Any] | None:
     path = _child_journal_path(root)
-    if not path.is_file():
+    if path.is_symlink():
+        raise MutationRejected("PATH_ESCAPE", "child-create recovery journal symlink refused")
+    if not path.exists():
         return None
+    assert_safe_path(path, root=_scope_root(root), allow_missing=False, require_regular=True)
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -221,36 +241,47 @@ def _verify_child_receipt(receipt: Mapping[str, Any], parent_event: Mapping[str,
 
 
 def _snapshot_bytes(root: Path) -> dict[str, bytes]:
+    if root.is_symlink():
+        raise RuntimeIntegrityError(f"symlink snapshot root refused: {root}")
     if not root.exists():
         return {}
     return {
         str(path.relative_to(root)): path.read_bytes()
         for path in iter_scoped_paths(root)
-        if path.is_file() and path.name not in {_JOURNAL, _CHILD_JOURNAL, _RECOVERY}
+        if _reject_scoped_symlink(path, operation="snapshot") and path.is_file()
+        and path.name not in {_JOURNAL, _CHILD_JOURNAL, _RECOVERY}
     }
 
 
 def _restore_bytes(root: Path, snapshot: Mapping[str, bytes]) -> None:
+    if root.is_symlink():
+        raise RuntimeIntegrityError(f"symlink restore root refused: {root}")
     if root.exists():
         for path in sorted(iter_scoped_paths(root), reverse=True):
+            _reject_scoped_symlink(path, operation="restore")
             if path.is_file() and path.name not in {_JOURNAL, _CHILD_JOURNAL, _RECOVERY}:
                 path.unlink()
             elif path.is_dir() and not any(path.iterdir()):
                 path.rmdir()
     for relative, content in snapshot.items():
         destination = root / relative
+        assert_safe_path(destination, root=root, allow_missing=True, require_regular=True)
         destination.parent.mkdir(parents=True, exist_ok=True)
+        assert_safe_path(destination, root=root, allow_missing=True, require_regular=True)
         destination.write_bytes(content)
 
 
 def _journal(root: Path, state: Mapping[str, Any]) -> None:
+    path = root / _JOURNAL
+    assert_safe_path(path, root=root, allow_missing=True, require_regular=True)
     root.mkdir(parents=True, exist_ok=True)
-    (root / _JOURNAL).write_text(json.dumps(dict(state), sort_keys=True) + "\n", encoding="utf-8")
+    assert_safe_path(path, root=root, allow_missing=True, require_regular=True)
+    path.write_text(json.dumps(dict(state), sort_keys=True) + "\n", encoding="utf-8")
 
 
 def _cleanup_new_empty_root(root: Path, *, existed_before: bool) -> None:
     """Remove only a newly-created, now-empty task root after pre-commit failure."""
-    if existed_before or not root.is_dir() or root.is_symlink():
+    if existed_before or root.is_symlink() or not root.is_dir():
         return
     try:
         if not any(root.iterdir()):
@@ -299,24 +330,34 @@ def _transaction(root: Path, action, *, allow_child_journal: bool = False):
     # index refresh, and readback.  Taking it only around the final append lets
     # two writers prepare against the same snapshot and violates the single
     # task-writer contract.
+    if root.is_symlink():
+        raise MutationRejected("PATH_ESCAPE", "transaction root symlink refused")
     root_existed_before = root.exists()
     with file_lock(root):
         if not allow_child_journal:
             _assert_no_child_recovery(root)
-        if (root / _JOURNAL).is_file() or (root / _RECOVERY).is_file():
+        journal_path = root / _JOURNAL
+        recovery_path = root / _RECOVERY
+        assert_safe_path(journal_path, root=root, allow_missing=True, require_regular=True)
+        assert_safe_path(recovery_path, root=root, allow_missing=True, require_regular=True)
+        if journal_path.exists() or recovery_path.exists():
             raise MutationRejected("BLOCKED", "task has unresolved mutation recovery state")
         before = _snapshot_bytes(root)
         event_path = root / "runtime" / "state" / "events.jsonl"
-        event_before = event_path.read_bytes() if event_path.is_file() else b""
+        assert_safe_path(event_path, root=root, allow_missing=True, require_regular=True)
+        event_before = event_path.read_bytes() if event_path.exists() else b""
         before_digest = content_digest({relative: content_digest(content) for relative, content in before.items()})
         _journal(root, {"schema": "mutation-journal", "version": "v1", "phase": "prepared", "root": str(root), "before_digest": before_digest})
         try:
             result = action()
-            (root / _JOURNAL).unlink(missing_ok=True)
-            (root / _RECOVERY).unlink(missing_ok=True)
+            assert_safe_path(journal_path, root=root, allow_missing=True, require_regular=True)
+            assert_safe_path(recovery_path, root=root, allow_missing=True, require_regular=True)
+            journal_path.unlink(missing_ok=True)
+            recovery_path.unlink(missing_ok=True)
             return result
         except BaseException as exc:
-            event_after = event_path.read_bytes() if event_path.is_file() else b""
+            assert_safe_path(event_path, root=root, allow_missing=True, require_regular=True)
+            event_after = event_path.read_bytes() if event_path.exists() else b""
             # A child-create action can have durably committed a child event
             # while the parent event is still unchanged.  Do not let the
             # ordinary single-tree rollback erase that evidence or the
@@ -343,7 +384,8 @@ def _transaction(root: Path, action, *, allow_child_journal: bool = False):
                 (root / _RECOVERY).write_text(json.dumps({"schema": "recovery", "version": "v1", "needs_recovery": True, "error": str(exc)}, sort_keys=True) + "\n", encoding="utf-8")
             elif event_after == event_before:
                 _restore_bytes(root, before)
-                (root / _JOURNAL).unlink(missing_ok=True)
+                assert_safe_path(journal_path, root=root, allow_missing=True, require_regular=True)
+                journal_path.unlink(missing_ok=True)
                 _cleanup_new_empty_root(root, existed_before=root_existed_before)
             else:
                 _journal(root, {"schema": "mutation-journal", "version": "v1", "phase": "needs_recovery", "root": str(root), "before_digest": before_digest, "error": str(exc)})
@@ -637,7 +679,8 @@ class MutationService:
                 return result
             except BaseException as exc:
                 child_event_path = child_root / "runtime" / "state" / "events.jsonl"
-                child_fact = child_fact or (child_event_path.is_file() and bool(child_event_path.read_bytes()))
+                assert_safe_path(child_event_path, root=child_root, allow_missing=True, require_regular=True)
+                child_fact = child_fact or (child_event_path.exists() and bool(child_event_path.read_bytes()))
                 if journal_written and (child_fact or parent_fact):
                     journal["phase"] = "needs_recovery"
                     journal["error"] = str(exc)
@@ -657,6 +700,7 @@ class MutationService:
                         _child_journal_path(self.root).unlink(missing_ok=True)
                     if child_root.exists():
                         for path in sorted(iter_scoped_paths(child_root), reverse=True):
+                            _reject_scoped_symlink(path, operation="child cleanup")
                             if path.is_file(): path.unlink()
                             elif path.is_dir(): path.rmdir()
                         child_root.rmdir()

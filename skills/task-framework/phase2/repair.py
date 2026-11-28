@@ -26,6 +26,7 @@ from .runtime import (
     _atomic_write,
     _index_value,
     _projection_manifest_value,
+    _recovery_history_readback,
     _readback_runtime_unlocked,
     assert_safe_path,
     file_lock,
@@ -452,6 +453,9 @@ def _preserve_recovery_record(root: Path, relative: str, *, stage: str) -> None:
         entry["record_digest"] = content_digest(parsed)
     history = root / _RECOVERY_HISTORY
     assert_safe_path(history, root=root, allow_missing=True, require_regular=True)
+    history_readback = _recovery_history_readback(root)
+    sequence = len(history_readback["entries"]) + 1
+    entry["sequence"] = sequence
     with history.open("ab") as handle:
         handle.write((canonicalize(entry) + "\n").encode("utf-8"))
         handle.flush()
@@ -605,6 +609,8 @@ def _apply_plan(
                     "snapshot_id": final["snapshot_id"], "mutation_applied": True,
                     "readback": True, "pre_digest": candidate["root_digest"],
                     "post_digest": _root_digest(root),
+                    "recovery_history": copy.deepcopy(final["recovery_history"]),
+                    "recovery_history_digest": final["recovery_history"]["digest"],
                     "recovery_cleared": not (root / _RECOVERY).exists() and not (root / _JOURNAL).exists(),
                 }
             except BaseException as exc:
@@ -720,11 +726,16 @@ def _reindex_apply_guarded(
     authorized_root: str | Path | None = None,
 ) -> dict[str, Any]:
     path = Path(root).expanduser()
+    normalized_mode = mode.upper()
+    if normalized_mode == "Q" and apply:
+        return {"ok": False, "code": "SCHEMA_INVALID", "mode": "Q",
+                "message": "Q-mode reindex is query-only; use mode='W' for apply",
+                "mutation_applied": False, "readback": True, "write_set": []}
     try:
         _validate_root(path)
     except RuntimeIntegrityError as exc:
         return {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "message": str(exc), "mode": mode, "mutation_applied": False, "readback": False, "write_set": []}
-    if mode.upper() == "Q" and not apply:
+    if normalized_mode == "Q" and not apply:
         return reindex_query(path)
     if not _actor_complete(actor):
         return {"ok": False, "code": NOT_IMPLEMENTED, "mode": mode, "message": "reindex-apply requires the guarded service actor identity", "mutation_applied": False, "readback": True, "write_set": []}
@@ -746,10 +757,19 @@ def reindex(root: str | Path, *, mode: str = "Q", apply: bool = False, **kwargs:
              "message": str(exc), "mutation_applied": False,
              "readback": False, "write_set": []}, "reindex", mode,
         )
-    if mode.upper() == "Q" and not apply:
+    normalized_mode = mode.upper()
+    if normalized_mode == "Q" and apply:
+        return _public_command_result(
+            {"ok": False, "code": "SCHEMA_INVALID",
+             "message": "Q-mode reindex is query-only; use mode='W' for apply",
+             "mode": "Q", "mutation_applied": False, "readback": True,
+             "write_set": []},
+            "reindex", "Q",
+        )
+    if normalized_mode == "Q":
         return reindex_query(path)
     result = _reindex_apply_guarded(
-        path, mode=mode.upper(), apply=True, **kwargs,
+        path, mode=normalized_mode, apply=True, **kwargs,
     )
     return _public_command_result(result, "reindex-apply", "W")
 
