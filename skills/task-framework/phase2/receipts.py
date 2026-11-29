@@ -85,6 +85,52 @@ def build_receipt(*, task_id: str, epoch: int, kind: str, result: Mapping[str, A
     return value
 
 
+def legacy_repair_receipt_equivalent(prior: Mapping[str, Any], expected: Mapping[str, Any]) -> bool:
+    """Match the one pre-attempt-id repair receipt shape without rewriting it.
+
+    The compatibility path is intentionally narrower than ordinary receipt
+    replay: only a repair receipt that omitted the newly-required top-level
+    attempt_id may match, and the immutable operation envelope must otherwise
+    be identical.  Digests are excluded because the old digest was computed
+    over the old envelope; created_at is historical metadata rather than an
+    operation binding.  The caller still verifies the canonical dispatch.
+    """
+    if (prior.get("kind") != "repair" or expected.get("kind") != "repair"
+            or "attempt_id" in prior or not expected.get("attempt_id")):
+        return False
+
+    def envelope(value: Mapping[str, Any]) -> dict[str, Any]:
+        normalized = {
+            key: copy.deepcopy(item)
+            for key, item in value.items()
+            if key not in {"attempt_id", "digest", "readback_digest", "created_at"}
+        }
+        # These values describe the historical pre-receipt transaction.  They
+        # necessarily differ when an interrupted operation is replayed with
+        # the already-persisted legacy receipt in the snapshot.  The current
+        # plan/CAS is validated independently; compare the rest of the
+        # immutable operation envelope here.
+        result = normalized.get("result")
+        if isinstance(result, dict):
+            result.pop("pre_receipt_snapshot_id", None)
+            # The repair actor is historical operation metadata.  Recovery
+            # may be retried by a different guarded process; the canonical
+            # binding remains the receipt identity and dispatch source.
+            result.pop("actor", None)
+            result.pop("canonical_snapshot_digest", None)
+            result.pop("plan_digest", None)
+            write_set = result.get("write_set")
+            if isinstance(write_set, list):
+                for action in write_set:
+                    if isinstance(action, dict):
+                        # The expected CAS digest is historical input.  The
+                        # replay validates the current CAS independently.
+                        action.pop("expected_digest", None)
+        return normalized
+
+    return content_digest(envelope(prior)) == content_digest(envelope(expected))
+
+
 def _check(value: Mapping[str, Any]) -> dict[str, Any]:
     required = {"schema", "version", "receipt_id", "task_id", "epoch", "kind", "result", "digest", "source_digest", "created_at"}
     missing = required - set(value)
@@ -206,4 +252,4 @@ def error_result(code: str, message: str, *, mutation_applied: bool = False,
     }
 
 
-__all__ = ["RECEIPT_KINDS", "ReceiptConflictError", "ReceiptError", "ReceiptIntegrityError", "ReceiptStore", "build_receipt", "error_result"]
+__all__ = ["RECEIPT_KINDS", "ReceiptConflictError", "ReceiptError", "ReceiptIntegrityError", "ReceiptStore", "build_receipt", "error_result", "legacy_repair_receipt_equivalent"]

@@ -1482,6 +1482,97 @@ def compare_and_swap(path: str | Path, expected: Any, replacement: Any) -> bool:
     return True
 
 
+def _legacy_repair_receipt_binding(
+    receipt: Mapping[str, Any], *, source_event: Mapping[str, Any],
+    attempt_id: str, task_id: str, state: Mapping[str, Any],
+) -> bool:
+    """Accept only the audited pre-fix repair receipt compatibility shape."""
+    if (receipt.get("kind") != "repair" or "attempt_id" in receipt
+            or source_event.get("event_type") != "DISPATCHED"
+            or not isinstance(attempt_id, str) or not attempt_id):
+        return False
+    if (receipt.get("task_id") != task_id
+            or source_event.get("task_id") != task_id
+            or receipt.get("epoch") != source_event.get("epoch")
+            or receipt.get("identity") != source_event.get("actor", {})
+            or receipt.get("step_id") != source_event.get("step_id")):
+        return False
+    if state.get("attempt_id") != attempt_id:
+        return False
+    result = receipt.get("result")
+    if not isinstance(result, Mapping):
+        return False
+    if receipt.get("receipt_id") != (
+            f"receipt-repair-apply-{content_digest(source_event)[:20]}"
+    ):
+        return False
+    if set(result) != {
+        "actor", "canonical_snapshot_digest", "evidence", "mode",
+        "ok", "operation", "plan_digest", "pre_receipt_snapshot_id",
+        "scope", "write_set",
+    }:
+        return False
+    if (result.get("ok") is not True
+            or result.get("operation") != "repair-apply"
+            or result.get("mode") != "W"
+            or result.get("scope") != "task-root"
+            or not isinstance(result.get("actor"), Mapping)):
+        return False
+    for key in ("canonical_snapshot_digest", "plan_digest", "pre_receipt_snapshot_id"):
+        value = result.get(key)
+        if (not isinstance(value, str) or len(value) != 64
+                or any(char not in "0123456789abcdef" for char in value)):
+            return False
+    if not isinstance(result.get("evidence"), list):
+        return False
+    if not isinstance(result.get("write_set"), list):
+        return False
+    return True
+
+
+def _dispatch_attempt_binding(
+    events: Iterable[Mapping[str, Any]], *, task_id: str, state: Mapping[str, Any],
+) -> tuple[Mapping[str, Any], str]:
+    dispatched = [event for event in events if event.get("event_type") == "DISPATCHED"]
+    if len(dispatched) != 1:
+        raise RuntimeIntegrityError(
+            "legacy repair receipt requires exactly one canonical DISPATCHED event"
+        )
+    event = dispatched[0]
+    payload = event.get("payload") or {}
+    if not isinstance(payload, Mapping):
+        raise RuntimeIntegrityError("canonical DISPATCHED payload is not an object")
+    if event.get("task_id") != task_id:
+        raise RuntimeIntegrityError("canonical DISPATCHED task_id mismatches task")
+    attempt = payload.get("attempt")
+    if attempt is not None and not isinstance(attempt, Mapping):
+        raise RuntimeIntegrityError("canonical DISPATCHED attempt data is not an object")
+    candidates: list[str] = []
+    for value in (event.get("attempt_id"), payload.get("attempt_id"),
+                  (payload.get("attempt") or {}).get("attempt_id")
+                  if isinstance(payload.get("attempt"), Mapping) else None):
+        if value is None:
+            continue
+        if not isinstance(value, str) or not value:
+            raise RuntimeIntegrityError("canonical DISPATCHED attempt_id is invalid")
+        candidates.append(value)
+    if not candidates or len(set(candidates)) != 1:
+        raise RuntimeIntegrityError("canonical DISPATCHED attempt data mismatches")
+    attempt_id = candidates[0]
+    if isinstance(attempt, Mapping):
+        if attempt.get("task_id") not in (None, task_id):
+            raise RuntimeIntegrityError("canonical DISPATCHED attempt task_id mismatches task")
+        if attempt.get("epoch") not in (None, event.get("epoch")):
+            raise RuntimeIntegrityError("canonical DISPATCHED attempt epoch mismatches event")
+        if attempt.get("dispatch_id") not in (None, payload.get("dispatch_id")):
+            raise RuntimeIntegrityError("canonical DISPATCHED attempt dispatch_id mismatches event")
+        if attempt.get("actor") not in (None, event.get("actor", {})):
+            raise RuntimeIntegrityError("canonical DISPATCHED attempt actor mismatches event")
+    if state.get("attempt_id") != attempt_id:
+        raise RuntimeIntegrityError("canonical DISPATCHED attempt_id mismatches current reducer state")
+    return event, attempt_id
+
+
 def _readback_runtime_unlocked(
     root: str | Path,
     *,
@@ -1615,7 +1706,21 @@ def _readback_runtime_unlocked(
                 raise RuntimeIntegrityError(f"receipt step binding mismatch: {receipt_path.name}")
             event_attempt = source_event.get("attempt_id", (source_event.get("payload") or {}).get("attempt_id"))
             if receipt.get("attempt_id") != event_attempt:
-                raise RuntimeIntegrityError(f"receipt attempt binding mismatch: {receipt_path.name}")
+                if receipt.get("attempt_id") is None and receipt.get("kind") == "repair":
+                    dispatch_event, dispatch_attempt = _dispatch_attempt_binding(
+                        events, task_id=contract["task_id"], state=state,
+                    )
+                    if (source_event is not dispatch_event
+                            or not _legacy_repair_receipt_binding(
+                                receipt, source_event=dispatch_event,
+                                attempt_id=dispatch_attempt,
+                                task_id=contract["task_id"], state=state,
+                            )):
+                        raise RuntimeIntegrityError(
+                            f"legacy receipt binding mismatch: {receipt_path.name}"
+                        )
+                else:
+                    raise RuntimeIntegrityError(f"receipt attempt binding mismatch: {receipt_path.name}")
             receipt_values.append(copy.deepcopy(receipt))
     for event in events:
         evidence_values = list(event.get("evidence") or [])

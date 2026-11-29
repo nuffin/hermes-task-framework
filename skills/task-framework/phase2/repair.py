@@ -18,7 +18,7 @@ from typing import Any
 
 from scope import iter_scoped_paths
 
-from .receipts import ReceiptStore, build_receipt
+from .receipts import ReceiptStore, build_receipt, legacy_repair_receipt_equivalent
 from .runtime import (
     PathSecurityError,
     RuntimeIntegrityError,
@@ -446,7 +446,7 @@ def repair_fill_plan(
                     # projection so its post-write readback is explicit, even
                     # when the triggering finding is recovery-only.
                     if not any(item["path"] == "INDEX" for item in actions):
-                        actions.insert(0, _action(action="rebuild-index", path="INDEX", operation="update", owner="runtime-reducer", scope="canonical-index", expected_digest=current_index_digest))
+                        actions.insert(0, _action(action="rebuild-index", path="INDEX", operation="update", owner="runtime-reducer", scope="canonical-index" if operation == "reindex-apply" else "task-root", expected_digest=current_index_digest))
                     source_event, _ = _repair_receipt_source(snapshot)
                     if source_event is not None:
                         receipt_name = f"runtime/receipts/receipt-{operation}-{content_digest(source_event)[:20]}.json"
@@ -738,8 +738,23 @@ def _apply_plan(
                     attempt_id=attempt_id,
                     identity=source_event.get("actor", {}),
                 )
-                ReceiptStore(root).preflight(receipt)
-                receipt = ReceiptStore(root).write(receipt)
+                receipt_store = ReceiptStore(root)
+                receipt_path = root / receipt_action["path"]
+                _guarded_path(receipt_path, root=root, allow_missing=True, require_regular=True)
+                if receipt_path.exists():
+                    # One pre-fix writer produced a valid repair receipt without
+                    # the top-level attempt_id.  Reuse it only when its complete
+                    # operation envelope matches this deterministic apply; do
+                    # do not rewrite its bytes or recompute its historical digest.
+                    prior_receipt = receipt_store.read(receipt_id)
+                    if legacy_repair_receipt_equivalent(prior_receipt, receipt):
+                        receipt = prior_receipt
+                    else:
+                        receipt_store.preflight(receipt)
+                        receipt = prior_receipt
+                else:
+                    receipt_store.preflight(receipt)
+                    receipt = receipt_store.write(receipt)
                 # Repair receipts are durable evidence and are intentionally
                 # excluded from the task INDEX projection; this avoids making
                 # the receipt digest self-referential while preserving strict
