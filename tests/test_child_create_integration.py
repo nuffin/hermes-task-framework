@@ -286,6 +286,90 @@ def test_trusted_integration_rejects_source_marker_mismatch_without_writes(tmp_p
     assert not (child_root / "subtasks").exists()
 
 
+@pytest.mark.parametrize("field,wrong_type", [
+    ("confirmed", 1),
+    ("parent_epoch", True),
+    ("parent_revision", True),
+    ("confirmed_depth", True),
+])
+def test_trusted_integration_rejects_bool_integer_marker_coercion_without_writes(
+    tmp_path, field, wrong_type
+):
+    root = tmp_path / "parent"
+    parent = phase3_nested_service(root, tmp_path)
+    parent_actor = phase3_actor(root, "parent")
+    parent.bootstrap(contract("parent"), actor=parent_actor)
+    first = parent.child_create(request("parent", "child", 1), actor=parent_actor)
+    child_root = Path(first["child"]["root"])
+    before = tree_bytes(child_root)
+
+    def weakly_equal_source(marker):
+        altered = dict(marker)
+        altered[field] = wrong_type
+        return VerifiedAuthorization(
+            source="eir-task-orchestrator",
+            authorized_input_id=marker["authorized_input_id"],
+            marker=altered,
+        )
+
+    integration = TrustedChildCreateIntegration(
+        child_root,
+        authorized_root=tmp_path,
+        authorization_source="eir-task-orchestrator",
+        authorization_verifier=weakly_equal_source,
+    )
+    with pytest.raises(Phase3Error) as failure:
+        integration.child_create(
+            request("child", "grandchild", 1, confirmation=current_marker()),
+            actor=phase3_actor(child_root, "child"),
+        )
+
+    assert failure.value.code == "AUTHORIZATION_REQUIRED"
+    assert tree_bytes(child_root) == before
+    assert not (child_root / "subtasks").exists()
+
+
+@pytest.mark.parametrize("mutation", ["missing", "extra", "unsupported"])
+def test_trusted_integration_rejects_non_exact_marker_shape_without_writes(tmp_path, mutation):
+    root = tmp_path / "parent"
+    parent = phase3_nested_service(root, tmp_path)
+    parent_actor = phase3_actor(root, "parent")
+    parent.bootstrap(contract("parent"), actor=parent_actor)
+    first = parent.child_create(request("parent", "child", 1), actor=parent_actor)
+    child_root = Path(first["child"]["root"])
+    before = tree_bytes(child_root)
+
+    def malformed_source(marker):
+        altered = dict(marker)
+        if mutation == "missing":
+            altered.pop("parent_revision")
+        elif mutation == "extra":
+            altered["unexpected"] = "value"
+        else:
+            altered["confirmation_id"] = object()
+        return VerifiedAuthorization(
+            source="eir-task-orchestrator",
+            authorized_input_id=marker["authorized_input_id"],
+            marker=altered,
+        )
+
+    integration = TrustedChildCreateIntegration(
+        child_root,
+        authorized_root=tmp_path,
+        authorization_source="eir-task-orchestrator",
+        authorization_verifier=malformed_source,
+    )
+    with pytest.raises(Phase3Error) as failure:
+        integration.child_create(
+            request("child", "grandchild", 1, confirmation=current_marker()),
+            actor=phase3_actor(child_root, "child"),
+        )
+
+    assert failure.value.code == "AUTHORIZATION_REQUIRED"
+    assert tree_bytes(child_root) == before
+    assert not (child_root / "subtasks").exists()
+
+
 @pytest.mark.parametrize("field,value", [
     ("parent_task_id", "other-parent"), ("parent_epoch", 1),
     ("parent_revision", 2), ("confirmed_depth", 3),

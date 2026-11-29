@@ -24,8 +24,9 @@ class VerifiedAuthorization:
 
     ``marker`` must be the exact marker read from the caller's authorization
     record, not a marker copied from an untrusted child-create request.  The
-    adapter compares it byte-for-byte as a mapping (including the bound
-    ``authorized_input_id``) before it exposes a boolean verifier to Phase 3.
+    adapter compares it recursively with type-sensitive JSON-shaped mapping
+    semantics (including the bound ``authorized_input_id``) before it exposes
+    a boolean verifier to Phase 3.
     """
 
     source: str
@@ -34,6 +35,38 @@ class VerifiedAuthorization:
 
 
 AuthorizationVerifier = Callable[[Mapping[str, Any]], VerifiedAuthorization | None]
+
+
+def _typed_equal(left: Any, right: Any) -> bool:
+    """Compare JSON-shaped marker values without Python coercion."""
+    if isinstance(left, Mapping) or isinstance(right, Mapping):
+        if not isinstance(left, Mapping) or not isinstance(right, Mapping):
+            return False
+        if len(left) != len(right):
+            return False
+        unmatched = list(right.items())
+        for left_key, left_value in left.items():
+            for index, (right_key, right_value) in enumerate(unmatched):
+                if _typed_equal(left_key, right_key):
+                    if not _typed_equal(left_value, right_value):
+                        return False
+                    unmatched.pop(index)
+                    break
+            else:
+                return False
+        return not unmatched
+    if isinstance(left, list) or isinstance(right, list):
+        return (
+            isinstance(left, list)
+            and isinstance(right, list)
+            and len(left) == len(right)
+            and all(_typed_equal(item_left, item_right) for item_left, item_right in zip(left, right))
+        )
+    if type(left) is not type(right):
+        return False
+    if type(left) not in (type(None), bool, int, float, str):
+        return False
+    return left == right
 
 
 class TrustedChildCreateIntegration:
@@ -82,7 +115,7 @@ class TrustedChildCreateIntegration:
             return False
         if not isinstance(decision.marker, Mapping):
             return False
-        return dict(decision.marker) == dict(marker)
+        return _typed_equal(decision.marker, marker)
 
     def child_create(
         self,
