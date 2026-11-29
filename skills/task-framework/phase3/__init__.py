@@ -18,6 +18,11 @@ from .registry import (
     validate_registry,
 )
 from .service import GuardedMutationService, Phase3Error, error_result, invoke
+from .integration import (
+    AuthorizationVerifier,
+    TrustedChildCreateIntegration,
+    VerifiedAuthorization,
+)
 
 __all__ = [
     "COMMANDS",
@@ -27,6 +32,9 @@ __all__ = [
     "CommandSpec",
     "GuardedMutationService",
     "Phase3Error",
+    "AuthorizationVerifier",
+    "TrustedChildCreateIntegration",
+    "VerifiedAuthorization",
     "command_contract",
     "error_result",
     "get_command",

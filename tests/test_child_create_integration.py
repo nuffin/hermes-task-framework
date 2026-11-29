@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from phase3.cli import build_parser
 from phase3.identity import build_identity
 from phase3.registry import COMMANDS
 from phase3.service import GuardedMutationService, Phase3Error
+from phase3 import TrustedChildCreateIntegration, VerifiedAuthorization
 
 
 ACTOR = {"session_id": "session", "dispatch_id": "dispatch"}
@@ -173,6 +175,117 @@ def test_phase3_injected_verifier_authorizes_exact_depth_two_marker(tmp_path):
     assert result["receipt"]["result"]["depth_confirmation"] == current_marker()
 
 
+def test_trusted_integration_binds_source_and_exact_marker(tmp_path):
+    root = tmp_path / "parent"
+    parent = phase3_nested_service(root, tmp_path)
+    parent_actor = phase3_actor(root, "parent")
+    parent.bootstrap(contract("parent"), actor=parent_actor)
+    first = parent.child_create(request("parent", "child", 1), actor=parent_actor)
+    child_root = Path(first["child"]["root"])
+    seen: list[dict] = []
+
+    def trusted_source(marker):
+        seen.append(dict(marker))
+        return VerifiedAuthorization(
+            source="eir-task-orchestrator",
+            authorized_input_id=marker["authorized_input_id"],
+            marker=dict(marker),
+        )
+
+    integration = TrustedChildCreateIntegration(
+        child_root,
+        authorized_root=tmp_path,
+        authorization_source="eir-task-orchestrator",
+        authorization_verifier=trusted_source,
+    )
+    result = integration.child_create(
+        request("child", "grandchild", 1, confirmation=current_marker()),
+        actor=phase3_actor(child_root, "child"),
+    )
+
+    assert seen == [current_marker()]
+    assert result["mutation_applied"] is True
+    assert result["binding"]["binding_verified"] is True
+    assert result["event"]["payload"]["depth_confirmation"] == seen[0]
+    assert result["receipt"]["result"]["depth_confirmation"] == seen[0]
+
+
+def test_trusted_integration_rejects_missing_or_unbound_authorization(tmp_path):
+    root = tmp_path / "parent"
+    with pytest.raises(ValueError, match="trusted authorization_verifier"):
+        TrustedChildCreateIntegration(
+            root,
+            authorized_root=tmp_path,
+            authorization_source="eir-task-orchestrator",
+            authorization_verifier=None,
+        )
+
+    parent = phase3_nested_service(root, tmp_path)
+    parent_actor = phase3_actor(root, "parent")
+    parent.bootstrap(contract("parent"), actor=parent_actor)
+    first = parent.child_create(request("parent", "child", 1), actor=parent_actor)
+    child_root = Path(first["child"]["root"])
+    before = tree_bytes(child_root)
+
+    def unbound_source(marker):
+        return VerifiedAuthorization(
+            source="different-source",
+            authorized_input_id=marker["authorized_input_id"],
+            marker=dict(marker),
+        )
+
+    integration = TrustedChildCreateIntegration(
+        child_root,
+        authorized_root=tmp_path,
+        authorization_source="eir-task-orchestrator",
+        authorization_verifier=unbound_source,
+    )
+    with pytest.raises(Phase3Error) as failure:
+        integration.child_create(
+            request("child", "grandchild", 1, confirmation=current_marker()),
+            actor=phase3_actor(child_root, "child"),
+        )
+
+    assert failure.value.code == "AUTHORIZATION_REQUIRED"
+    assert tree_bytes(child_root) == before
+    assert not (child_root / "subtasks").exists()
+
+
+def test_trusted_integration_rejects_source_marker_mismatch_without_writes(tmp_path):
+    root = tmp_path / "parent"
+    parent = phase3_nested_service(root, tmp_path)
+    parent_actor = phase3_actor(root, "parent")
+    parent.bootstrap(contract("parent"), actor=parent_actor)
+    first = parent.child_create(request("parent", "child", 1), actor=parent_actor)
+    child_root = Path(first["child"]["root"])
+    before = tree_bytes(child_root)
+
+    def mismatched_source(marker):
+        altered = dict(marker)
+        altered["parent_revision"] += 1
+        return VerifiedAuthorization(
+            source="eir-task-orchestrator",
+            authorized_input_id=marker["authorized_input_id"],
+            marker=altered,
+        )
+
+    integration = TrustedChildCreateIntegration(
+        child_root,
+        authorized_root=tmp_path,
+        authorization_source="eir-task-orchestrator",
+        authorization_verifier=mismatched_source,
+    )
+    with pytest.raises(Phase3Error) as failure:
+        integration.child_create(
+            request("child", "grandchild", 1, confirmation=current_marker()),
+            actor=phase3_actor(child_root, "child"),
+        )
+
+    assert failure.value.code == "AUTHORIZATION_REQUIRED"
+    assert tree_bytes(child_root) == before
+    assert not (child_root / "subtasks").exists()
+
+
 @pytest.mark.parametrize("field,value", [
     ("parent_task_id", "other-parent"), ("parent_epoch", 1),
     ("parent_revision", 2), ("confirmed_depth", 3),
@@ -251,6 +364,44 @@ def test_subtasks_symlink_and_invalid_parent_fail_closed(tmp_path):
     missing = MutationService(tmp_path / "missing", authorized_root=tmp_path)
     with pytest.raises(Exception):
         missing.child_create(request("missing", "child", 0), actor=ACTOR)
+
+
+def test_standalone_cli_remains_fail_closed_without_trusted_verifier(tmp_path):
+    root = tmp_path / "parent"
+    parent = phase3_nested_service(root, tmp_path)
+    parent_actor = phase3_actor(root, "parent")
+    parent.bootstrap(contract("parent"), actor=parent_actor)
+    first = parent.child_create(request("parent", "child", 1), actor=parent_actor)
+    child_root = Path(first["child"]["root"])
+    request_path = tmp_path / "nested-request.json"
+    request_path.write_text(
+        json.dumps(request("child", "grandchild", 1, confirmation=current_marker())),
+        encoding="utf-8",
+    )
+    before = tree_bytes(child_root)
+    framework = ROOT / "skills" / "task-framework"
+    completed = subprocess.run(
+        [
+            sys.executable, "-m", "phase3.cli", "--root", str(child_root),
+            "--authorized-root", str(tmp_path), "--session-id", "cli-session",
+            "--dispatch-id", "cli-dispatch", "--process-id", "cli-process",
+            "--process-start-time", "cli-start", "--boot-generation", "cli-boot",
+            "--provider", "cli-provider", "--model", "cli-model", "--resolver", "cli-resolver",
+            "child-create", str(request_path),
+        ],
+        cwd=framework,
+        env={**os.environ, "PYTHONPATH": str(framework)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    payload = json.loads(completed.stdout)
+    assert completed.returncode != 0
+    assert payload["code"] == "AUTHORIZATION_UNAVAILABLE"
+    assert payload["mutation_applied"] is False
+    assert tree_bytes(child_root) == before
+    assert not (child_root / "subtasks").exists()
 
 
 def test_cli_registry_parity_includes_one_child_create_operation():
