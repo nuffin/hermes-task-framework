@@ -187,6 +187,77 @@ def _canonical_snapshot_digest(snapshot: Mapping[str, Any]) -> str:
     })
 
 
+def _repair_receipt_source(snapshot: Mapping[str, Any]) -> tuple[Mapping[str, Any] | None, str | None]:
+    """Return the canonical repair source event and its dispatch attempt.
+
+    A repair receipt may be created after later canonical events have been
+    appended.  Its attempt binding must therefore come from the canonical
+    DISPATCHED event, not from whichever event happens to be last.  A stream
+    without a DISPATCHED event retains the historical unbound receipt
+    behavior, using its last event only as the source identity.
+    """
+    events = snapshot.get("events", [])
+    if not isinstance(events, list):
+        raise RuntimeIntegrityError("canonical event stream is not a list")
+    dispatched = [
+        event for event in events
+        if isinstance(event, Mapping) and event.get("event_type") == "DISPATCHED"
+    ]
+    if len(dispatched) > 1:
+        raise RuntimeIntegrityError(
+            "repair receipt requires exactly one canonical DISPATCHED event; "
+            f"found {len(dispatched)}"
+        )
+    if not dispatched:
+        return (events[-1] if events else None), None
+
+    event = dispatched[0]
+    payload = event.get("payload") or {}
+    if not isinstance(payload, Mapping):
+        raise RuntimeIntegrityError("canonical DISPATCHED payload is not an object")
+    attempt = payload.get("attempt")
+    if attempt is not None and not isinstance(attempt, Mapping):
+        raise RuntimeIntegrityError("canonical DISPATCHED attempt data is not an object")
+
+    candidates: list[tuple[str, str]] = []
+    for source, value in (
+        ("event.attempt_id", event.get("attempt_id")),
+        ("payload.attempt_id", payload.get("attempt_id")),
+    ):
+        if value is not None:
+            if not isinstance(value, str) or not value:
+                raise RuntimeIntegrityError(f"canonical DISPATCHED {source} is invalid")
+            candidates.append((source, value))
+    if attempt is not None:
+        if "attempt_id" not in attempt:
+            raise RuntimeIntegrityError("canonical DISPATCHED attempt data is missing attempt_id")
+        attempt_value = attempt["attempt_id"]
+        if not isinstance(attempt_value, str) or not attempt_value:
+            raise RuntimeIntegrityError("canonical DISPATCHED attempt.attempt_id is invalid")
+        candidates.append(("payload.attempt.attempt_id", attempt_value))
+        if attempt.get("task_id") not in (None, snapshot["contract"]["task_id"]):
+            raise RuntimeIntegrityError("canonical DISPATCHED attempt task_id mismatches task")
+        if attempt.get("epoch") not in (None, event.get("epoch")):
+            raise RuntimeIntegrityError("canonical DISPATCHED attempt epoch mismatches event")
+        if attempt.get("dispatch_id") not in (None, payload.get("dispatch_id")):
+            raise RuntimeIntegrityError("canonical DISPATCHED attempt dispatch_id mismatches event")
+        if attempt.get("actor") not in (None, event.get("actor", {})):
+            raise RuntimeIntegrityError("canonical DISPATCHED attempt actor mismatches event")
+    values = {value for _, value in candidates}
+    if len(values) > 1:
+        sources = ", ".join(source for source, _ in candidates)
+        raise RuntimeIntegrityError(
+            f"canonical DISPATCHED attempt data mismatches ({sources})"
+        )
+    attempt_id = next(iter(values), None)
+    current_attempt = snapshot.get("state", {}).get("attempt_id")
+    if attempt_id is not None and current_attempt not in (None, attempt_id):
+        raise RuntimeIntegrityError(
+            "canonical DISPATCHED attempt_id mismatches current reducer state"
+        )
+    return event, attempt_id
+
+
 def _index_value_for(root: Path, snapshot: Mapping[str, Any]) -> dict[str, Any]:
     contract = snapshot["contract"]
     # Keep the generator identical to the runtime writer.  The projection is
@@ -376,7 +447,7 @@ def repair_fill_plan(
                     # when the triggering finding is recovery-only.
                     if not any(item["path"] == "INDEX" for item in actions):
                         actions.insert(0, _action(action="rebuild-index", path="INDEX", operation="update", owner="runtime-reducer", scope="canonical-index", expected_digest=current_index_digest))
-                    source_event = snapshot["events"][-1] if snapshot.get("events") else None
+                    source_event, _ = _repair_receipt_source(snapshot)
                     if source_event is not None:
                         receipt_name = f"runtime/receipts/receipt-{operation}-{content_digest(source_event)[:20]}.json"
                         system.append(_action(action="record-receipt", path=receipt_name, operation="create-or-replay", owner="repair-operation", scope="task-runtime", expected_digest=_digest_path(path, receipt_name)))
@@ -630,10 +701,12 @@ def _apply_plan(
                 if has_index_action:
                     _atomic_write(root / "INDEX", _projection_bytes(_index_value_for(root, snapshot)))
                 checked_before_receipt = _readback_runtime_unlocked(root)
-                # The receipt is evidence of this guarded operation.  It is
-                # bound to the last canonical event for normal readback, while
-                # its result carries the actual repair actor identity.
-                source_event = snapshot["events"][-1]
+                # The receipt is evidence of this guarded operation.  When a
+                # dispatch exists, it is bound to that canonical event rather
+                # than a later event that may not carry attempt_id.
+                source_event, attempt_id = _repair_receipt_source(snapshot)
+                if source_event is None:
+                    raise RuntimeIntegrityError("canonical event stream is empty")
                 source_digest = content_digest(source_event)
                 target_paths = [a["path"] for a in write_set]
                 evidence = []
@@ -662,10 +735,7 @@ def _apply_plan(
                     task_id=snapshot["contract"]["task_id"], epoch=snapshot["state"]["epoch"],
                     kind="repair", result=receipt_result, source_digest=source_digest,
                     receipt_id=receipt_id,
-                    attempt_id=(
-                        source_event.get("attempt_id")
-                        or (source_event.get("payload") or {}).get("attempt_id")
-                    ),
+                    attempt_id=attempt_id,
                     identity=source_event.get("actor", {}),
                 )
                 ReceiptStore(root).preflight(receipt)

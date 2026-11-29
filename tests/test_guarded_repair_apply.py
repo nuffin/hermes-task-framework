@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "task-framework"))
 
 from phase2.mutation import MutationService, _event, _refresh_index, _restore_bytes, _snapshot_bytes
-from phase2.repair import _read_json_object, repair_apply, repair_check, repair_dry_run, repair_fill_plan, reindex
+from phase2.repair import _read_json_object, _repair_receipt_source, repair_apply, repair_check, repair_dry_run, repair_fill_plan, reindex
 from phase2.receipts import ReceiptStore, build_receipt
 from phase3.service import GuardedMutationService, invoke
 from phase3.registry import command_contract
@@ -162,6 +162,82 @@ def test_repair_after_dispatch_binds_attempt_and_allows_execution_record(tmp_pat
     )
     assert execution["state"]["execution_state"] == "SUCCEEDED"
     assert execution["receipt"]["attempt_id"] == attempt_id
+
+
+def test_repair_after_later_final_review_binds_original_dispatch_attempt(tmp_path):
+    root = tmp_path / "task"
+    service = make_service(root)
+    dispatch = service.dispatch(actor=actor("dispatch"), result_id="dispatch")
+    attempt_id = dispatch["state"]["attempt_id"]
+    artifact = root / "runtime" / "evidence" / "final.txt"
+    artifact.write_text("final\n", encoding="utf-8")
+    artifact_digest = content_digest(artifact.read_bytes())
+    evidence = [{
+        "evidence_id": "e1", "task_id": "repair-task", "step_id": "step-1",
+        "epoch": 0, "kind": "readback", "path": "runtime/evidence/final.txt",
+        "digest": artifact_digest, "readback_digest": artifact_digest,
+    }]
+    service.execution_record(
+        "SUCCEEDED", actor=actor("execution"), attempt_id=attempt_id,
+        result_id="execution", evidence=evidence,
+    )
+    service.review_record(
+        "ACCEPTED", actor=actor("review"), attempt_id=attempt_id,
+        result_id="review",
+    )
+    review_receipt = next(item for item in service.core.receipts.list() if item["kind"] == "review")
+    final_review = service.final_review(
+        "ACCEPTED", actor=actor("final"), reviewer_identity=actor("final"),
+        final_artifact_path=artifact, final_artifact_digest=artifact_digest,
+        final_artifact_readback_digest=artifact_digest, scope=["step-1"],
+        review_receipt_id=review_receipt["receipt_id"], result_id="final-review",
+    )
+    assert final_review["event"]["event_type"] == "FINAL_REVIEW_RECORDED"
+    assert "attempt_id" not in final_review["event"]
+
+    index = json.loads((root / "INDEX").read_text(encoding="utf-8"))
+    index["digests"]["TASK.md"] = "0" * 64
+    (root / "INDEX").write_text(json.dumps(index, sort_keys=True) + "\n", encoding="utf-8")
+    (root / "needs_recovery.json").write_text(
+        json.dumps({"schema": "recovery", "version": "v1", "needs_recovery": True}) + "\n",
+        encoding="utf-8",
+    )
+    (root / ".mutation-journal.json").write_text(
+        json.dumps({"schema": "mutation-journal", "version": "v1", "phase": "needs_recovery", "root": str(root)}) + "\n",
+        encoding="utf-8",
+    )
+
+    plan = repair_fill_plan(root, authorized_root=root.parent)
+    result = apply(service, plan)
+    assert result["code"] == "OK"
+    assert result["receipt"]["attempt_id"] == attempt_id
+    assert result["receipt"]["source_digest"] == content_digest(dispatch["event"])
+    assert readback_runtime(root)["state"]["attempt_id"] == attempt_id
+
+
+def test_repair_receipt_source_rejects_multiple_dispatch_events():
+    event = {"event_type": "DISPATCHED", "payload": {"attempt_id": "attempt-1"}}
+    snapshot_value = {
+        "contract": {"task_id": "repair-task"}, "state": {"attempt_id": "attempt-1"},
+        "events": [event, {**event, "payload": {"attempt_id": "attempt-2"}}],
+    }
+    with pytest.raises(RuntimeIntegrityError, match="exactly one canonical DISPATCHED"):
+        _repair_receipt_source(snapshot_value)
+
+
+def test_repair_receipt_source_rejects_mismatched_dispatch_attempt_data():
+    snapshot_value = {
+        "contract": {"task_id": "repair-task"}, "state": {"attempt_id": "attempt-1"},
+        "events": [{
+            "event_type": "DISPATCHED", "epoch": 0, "actor": actor("dispatch"),
+            "payload": {
+                "attempt_id": "attempt-1",
+                "attempt": {"attempt_id": "attempt-2", "task_id": "repair-task", "epoch": 0},
+            },
+        }],
+    }
+    with pytest.raises(RuntimeIntegrityError, match="attempt data mismatches"):
+        _repair_receipt_source(snapshot_value)
 
 
 def test_readback_rejects_repair_receipt_with_arbitrary_attempt_binding(tmp_path):
