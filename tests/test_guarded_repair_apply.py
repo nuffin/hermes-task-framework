@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "skills" / "task-framework"))
 
 from phase2.mutation import MutationService, _event, _refresh_index, _restore_bytes, _snapshot_bytes
 from phase2.repair import _read_json_object, repair_apply, repair_check, repair_dry_run, repair_fill_plan, reindex
+from phase2.receipts import ReceiptStore, build_receipt
 from phase3.service import GuardedMutationService, invoke
 from phase3.registry import command_contract
 from phase2.runtime import EventStore, PathSecurityError, RuntimeIntegrityError, _projection_manifest_value, readback_runtime
@@ -105,6 +106,7 @@ def test_valid_plan_digest_apply_receipt_readback_and_recovery_cleanup(tmp_path)
     assert result["mutation_applied"] is True
     assert result["readback"] is True
     assert result["receipt"]["kind"] == "repair"
+    assert "attempt_id" not in result["receipt"]
     assert result["receipt"]["readback_digest"] == result["receipt"]["digest"]
     assert not (root / "needs_recovery.json").exists()
     assert not (root / ".mutation-journal.json").exists()
@@ -116,6 +118,68 @@ def test_valid_plan_digest_apply_receipt_readback_and_recovery_cleanup(tmp_path)
     assert readback_runtime(root)["snapshot_id"] == result["snapshot_id"]
     assert result["recovery_history"]["digest"] == result["recovery_history_digest"]
     assert result["recovery_history"]["entries"]
+
+
+def test_repair_after_dispatch_binds_attempt_and_allows_execution_record(tmp_path):
+    root = tmp_path / "task"
+    service = make_service(root)
+    dispatch = service.dispatch(actor=actor("dispatch"), result_id="dispatch")
+    evidence_path = root / "runtime" / "evidence" / "result.txt"
+    evidence_path.write_text("result\n", encoding="utf-8")
+    evidence_digest = content_digest(evidence_path.read_bytes())
+
+    index = json.loads((root / "INDEX").read_text(encoding="utf-8"))
+    (root / "INDEX").write_text(
+        json.dumps({**index, "entries": [
+            entry for entry in index["entries"] if entry != "runtime/evidence/result.txt"
+        ]}, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    (root / "needs_recovery.json").write_text(
+        json.dumps({"schema": "recovery", "version": "v1", "needs_recovery": True}) + "\n",
+        encoding="utf-8",
+    )
+    (root / ".mutation-journal.json").write_text(
+        json.dumps({"schema": "mutation-journal", "version": "v1", "phase": "needs_recovery", "root": str(root)}) + "\n",
+        encoding="utf-8",
+    )
+
+    plan = repair_fill_plan(root, authorized_root=root.parent)
+    result = apply(service, plan)
+    attempt_id = dispatch["state"]["attempt_id"]
+    assert result["code"] == "OK"
+    assert result["receipt"]["attempt_id"] == attempt_id
+    assert readback_runtime(root)["state"]["attempt_id"] == attempt_id
+
+    evidence = [{
+        "evidence_id": "e1", "task_id": "repair-task", "step_id": "step-1",
+        "epoch": 0, "kind": "readback", "path": "runtime/evidence/result.txt",
+        "digest": evidence_digest, "readback_digest": evidence_digest,
+    }]
+    execution = service.execution_record(
+        "SUCCEEDED", actor=actor("execution"), attempt_id=attempt_id,
+        result_id="execution", evidence=evidence,
+    )
+    assert execution["state"]["execution_state"] == "SUCCEEDED"
+    assert execution["receipt"]["attempt_id"] == attempt_id
+
+
+def test_readback_rejects_repair_receipt_with_arbitrary_attempt_binding(tmp_path):
+    root = tmp_path / "task"
+    service = make_service(root)
+    dispatch = service.dispatch(actor=actor("dispatch"), result_id="dispatch")
+    event = dispatch["event"]
+    bad_receipt = build_receipt(
+        task_id="repair-task", epoch=0, kind="repair",
+        result={"ok": True}, source_digest=content_digest(event),
+        receipt_id="receipt-repair-apply-arbitrary-attempt",
+        step_id=event.get("step_id"), attempt_id="attempt-arbitrary",
+        identity=event["actor"],
+    )
+    ReceiptStore(root).write(bad_receipt)
+
+    with pytest.raises(RuntimeIntegrityError, match="receipt attempt binding mismatch"):
+        readback_runtime(root)
 
 
 @pytest.mark.parametrize("kind", ["bad-digest", "unknown-action", "external-action", "symlink-action"])

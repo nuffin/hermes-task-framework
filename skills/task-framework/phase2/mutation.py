@@ -137,7 +137,7 @@ def _refresh_index(root: Path) -> None:
         raise RuntimeIntegrityError(f"symlink index root refused: {root}")
     entries = sorted(str(p.relative_to(root)) for p in iter_scoped_paths(root)
                      if _reject_scoped_symlink(p, operation="index") and p.is_file()
-                     and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json"}
+                     and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl"}
                      and ".runtime.lock" not in str(p) and "subtasks" not in p.relative_to(root).parts
                      and not (p.relative_to(root).parts[:2] == ("runtime", "receipts")
                                and (p.name.startswith("repair-") or p.name.startswith("receipt-repair-")

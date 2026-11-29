@@ -661,7 +661,12 @@ def _apply_plan(
                 receipt = build_receipt(
                     task_id=snapshot["contract"]["task_id"], epoch=snapshot["state"]["epoch"],
                     kind="repair", result=receipt_result, source_digest=source_digest,
-                    receipt_id=receipt_id, identity=source_event.get("actor", {}),
+                    receipt_id=receipt_id,
+                    attempt_id=(
+                        source_event.get("attempt_id")
+                        or (source_event.get("payload") or {}).get("attempt_id")
+                    ),
+                    identity=source_event.get("actor", {}),
                 )
                 ReceiptStore(root).preflight(receipt)
                 receipt = ReceiptStore(root).write(receipt)
