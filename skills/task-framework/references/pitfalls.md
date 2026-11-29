@@ -8,7 +8,7 @@ Do not edit `TASK.md`, `TASKS.md`, `INDEX`, metadata, README, changelog, inbox, 
 
 ## Do not fill uncertainty with mutation
 
-Missing provider/model/resolver/author/reviewer/process/session/dispatch identity, missing evidence, changed CAS, ambiguous root, path escape, parse failure, or readback conflict is a structured refusal or `PENDING`/`UNKNOWN`. Never invent defaults, broaden scope, retry silently, roll back facts, or claim success.
+Missing required provider/model provenance, author/reviewer/process identity, evidence, changed CAS, ambiguous root, path escape, parse failure, or readback conflict is a structured refusal or `PENDING`/`UNKNOWN`. Dispatch/invocation metadata is optional and advisory only; absence or change never rejects a valid operation. Never invent defaults, broaden scope, retry silently, roll back facts, or claim success.
 
 ## Do not use destructive or raw workarounds
 

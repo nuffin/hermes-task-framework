@@ -77,7 +77,7 @@ For state/event boundaries, TASK/TODO projection rules, completion, continuation
 Every write stops at the first failed precondition:
 
 1. Resolve the configured task root and explicitly authorized target; reject path escapes, ambiguous roots, and unauthorized external targets.
-2. Bind provider, model, resolver, author/reviewer where applicable, and distinct process/session/dispatch identity. Never fill missing identity with a plausible default.
+2. Bind provider/model provenance, author/reviewer where applicable, and available process/session identity. An optional dispatch/invocation ID is metadata only and is never an authorization or continuation gate; local callers use a clearly marked local invocation provenance ID.
 3. Parse the contract, verify source digest and expected state, validate schema/target policy, and capture the pre-write snapshot/CAS.
 4. Append the typed event and derive state through the reducer; do not edit a projection as a shortcut.
 5. Record operation result, task/source digests, identity, scope, artifact/evidence bindings, and any recovery marker in the receipt/evidence.
@@ -88,7 +88,7 @@ Parse, digest, root, identity, evidence, replay, path, scope, and readback confl
 
 ## 5. Identity, repository policy, and scope
 
-Use the actual configuration/registry authority for the task root. The configured task root is the default filesystem boundary for task-local operations; this wording does not infer authorization from the document or grant access outside the resolved root. Keep the conceptual boundary of `input/`, `output/`, runtime, and evidence separate from authorized external targets. Complete provider/model/resolver and process/session/dispatch identity, plus author/reviewer roles where required, is part of the machine contract. Missing identity, changed target/CAS, or unresolved path scope is a structured refusal or `PENDING`/`UNKNOWN` finding, never a fabricated default.
+Use the actual configuration/registry authority for the task root. The configured task root is the default filesystem boundary for task-local operations; this wording does not infer authorization from the document or grant access outside the resolved root. Keep the conceptual boundary of `input/`, `output/`, runtime, and evidence separate from authorized external targets. Provider/model provenance and available process/session identity, plus author/reviewer roles where required, are part of the machine contract. An optional dispatch/invocation ID is recorded only as opaque metadata and cannot authorize, lock, deny continuation, or reject a valid CAS/readback operation. Missing identity, changed target/CAS, or unresolved path scope is a structured refusal or `PENDING`/`UNKNOWN` finding, never a fabricated default.
 
 At top-level task bootstrap, the framework first runs Git ownership detection against the canonical task root. An already-owned task root uses that repository and ensures its owning `.gitignore` contains exactly one of each `**/worktrees/`, `**/repos/`, and `**/repositories/`. If no repository owns the root, creation is allowed only with the explicit `existing-only` or `create-authorized` repository-bootstrap policy input; a missing or invalid policy returns a structured refusal and never infers or runs `git init`. A successful repository disposition is included in bootstrap readback.
 

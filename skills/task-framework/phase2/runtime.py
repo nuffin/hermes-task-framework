@@ -328,6 +328,11 @@ def _validate_raw_paths(value: Any, root: Path) -> None:
     """Validate path-bearing event/receipt/artifact values against *root*."""
     if isinstance(value, Mapping):
         for key, item in value.items():
+            # Runtime/model provenance may name external configuration or a
+            # resolver executable. Those are evidence metadata, not task write
+            # targets, and must not be interpreted as scoped task paths.
+            if key == "provenance":
+                continue
             if isinstance(key, str) and isinstance(item, (str, Path)) and (
                 key in _PATH_KEYS or key.endswith("_path")
             ):

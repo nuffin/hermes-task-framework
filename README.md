@@ -90,6 +90,12 @@ cat $HERMES_TASKS_ROOT/README.md
 | Env Var | Default | Purpose |
 |---------|---------|---------|
 | `HERMES_TASKS_ROOT` | `~/studio/hermes/tasks` | Task directory root; config `tasks.data_dir` is used when unset. The legacy `~/.hermes/tasks` compatibility directory is never populated or symlinked. |
+| `HERMES_SESSION_ID` | local invocation provenance ID | Optional Hermes session binding; local CLI invocations receive a clearly marked opaque local ID. |
+| `HERMES_DISPATCH_ID` | absent | Optional opaque invocation metadata only; it is never required or used as a lock, authorization, CAS, continuation, or replay gate. |
+| `HERMES_MODEL_RESOLVER` | absent | Optional resolver identifier or an explicitly allowlisted executable path; absence selects safe runtime-default provenance. |
+| `HERMES_MODEL_RESOLVER_ALLOWLIST` | absent | Exact executable paths permitted for resolver scripts. Scripts run without a shell, with a bounded timeout, and must return structured JSON. |
+
+Identity/model precedence is explicit input > Hermes runtime binding > config/env > safe runtime-default. Config provenance records only source paths and SHA-256 digests; secrets and config values are never stored. Task-type dynamic resolver (strategy 5) and broader runtime-adaptive resolver (strategy 6) are documented `PENDING`/`TODO` design items, not implemented capabilities or gates.
 
 ## Repositories
 

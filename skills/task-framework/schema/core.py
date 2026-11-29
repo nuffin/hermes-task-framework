@@ -509,7 +509,7 @@ def _definitions() -> tuple[SchemaDefinition, ...]:
         "provider": _TEXT, "model": _TEXT, "budget": _field("object"),
         "review_round": _field("integer"), "source_digest": _DIGEST,
         "handoff_id": _ID,
-    }, ("dispatch_id", "task_id", "epoch", "role", "session_id", "process_id", "provider", "model", "budget")), _dispatch))
+    }, ("task_id", "epoch", "role", "session_id", "process_id", "provider", "model", "budget")), _dispatch))
     defs.append(SchemaDefinition("handoff-budget", "v1", _common({
         "handoff_id": _ID, "task_id": _ID, "epoch": _field("integer"),
         "reason": _field("string", enum=("TIMEOUT", "BUDGET_EXHAUSTED", "BLOCKED", "REVIEW_PENDING")),

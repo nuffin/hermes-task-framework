@@ -31,6 +31,7 @@ from phase2.repository import RepositoryPolicyError, prepare_repository
 from scope import iter_scoped_paths
 from phase2.validator import content_digest, validate_document, validate_policy
 
+from .identity import build_identity, record_active_process
 from .registry import (
     PHASE3_DESTRUCTIVE_OPERATIONS,
     get_command,
@@ -69,22 +70,21 @@ def _snapshot_files(root: Path) -> dict[str, str]:
 
 def _actor(actor: Mapping[str, Any] | None) -> dict[str, Any]:
     value = dict(actor or {})
-    if not value.get("session_id") or not value.get("dispatch_id"):
-        raise Phase3Error("IDENTITY_MISMATCH", "session_id and dispatch_id are required")
-    if value["session_id"] == value["dispatch_id"]:
-        raise Phase3Error("IDENTITY_MISMATCH", "session_id and dispatch_id must be distinct")
-    required = ("process_id", "process_start_time", "boot_generation", "provider", "model", "resolver", "budget_snapshot")
+    if not value.get("session_id"):
+        raise Phase3Error("IDENTITY_MISMATCH", "session_id is required; local callers must use a local invocation provenance ID")
+    required = ("process_id", "process_start_time", "boot_generation", "budget_snapshot")
     if any(not value.get(field) for field in required):
-        raise Phase3Error("IDENTITY_MISMATCH", "complete resolver-backed process/provider identity is required")
-    string_fields = ("session_id", "dispatch_id", "process_id", "process_start_time",
-                     "boot_generation", "provider", "model", "resolver")
+        raise Phase3Error("IDENTITY_MISMATCH", "complete process identity and budget provenance are required")
+    string_fields = ("session_id", "process_id", "process_start_time", "boot_generation")
     if any(not isinstance(value.get(field), str) for field in string_fields):
         raise Phase3Error("IDENTITY_MISMATCH", "identity fields must be strings")
+    if value.get("dispatch_id") is not None and not isinstance(value.get("dispatch_id"), str):
+        raise Phase3Error("IDENTITY_MISMATCH", "optional dispatch_id must be a string")
     if not isinstance(value.get("budget_snapshot"), Mapping):
         raise Phase3Error("IDENTITY_MISMATCH", "budget_snapshot must be an object")
     value.setdefault("identity_source", "explicit")
-    if value.get("identity_source") not in {"explicit", "resolver"}:
-        raise Phase3Error("IDENTITY_MISMATCH", "identity_source must be explicit or resolver")
+    if value.get("identity_source") not in {"explicit", "manual-authorized", "resolver", "resolver-script", "config-env", "runtime-default"}:
+        raise Phase3Error("IDENTITY_MISMATCH", "identity_source is invalid")
     if value.get("process_id") and value.get("reviewer_process_id") == value.get("process_id"):
         raise Phase3Error("IDENTITY_MISMATCH", "author and reviewer process identities must differ")
     for author_key, reviewer_key in (("author_process_id", "reviewer_process_id"),
@@ -99,15 +99,14 @@ def _reviewer_identity(value: Mapping[str, Any] | None, author: Mapping[str, Any
     if not isinstance(value, Mapping):
         raise Phase3Error("IDENTITY_MISMATCH", "reviewer identity is required")
     reviewer = dict(value)
-    required = ("process_id", "process_start_time", "boot_generation", "session_id",
-                "dispatch_id", "provider", "model", "resolver", "budget_snapshot")
+    required = ("process_id", "process_start_time", "boot_generation", "session_id", "budget_snapshot")
     if any(not reviewer.get(field) for field in required):
         raise Phase3Error("IDENTITY_MISMATCH", "reviewer identity is incomplete")
     for field in ("process_id", "session_id", "dispatch_id"):
         if reviewer.get(field) == author.get(field):
             raise Phase3Error("IDENTITY_MISMATCH", "author and reviewer identities must differ")
     reviewer.setdefault("identity_source", "explicit")
-    if reviewer["identity_source"] not in {"explicit", "resolver"}:
+    if reviewer["identity_source"] not in {"explicit", "manual-authorized", "resolver", "resolver-script", "config-env", "runtime-default"}:
         raise Phase3Error("IDENTITY_MISMATCH", "reviewer identity source is invalid")
     return reviewer
 
@@ -116,7 +115,7 @@ def _attempt_id(task_id: str, epoch: int, actor: Mapping[str, Any]) -> str:
     """Derive the immutable attempt identity at dispatch time."""
     return "attempt-" + content_digest({
         "task_id": task_id, "epoch": epoch,
-        "dispatch_id": actor.get("dispatch_id"), "session_id": actor.get("session_id"),
+        "session_id": actor.get("session_id"),
         "process_id": actor.get("process_id"),
     })[:24]
 
@@ -136,18 +135,26 @@ def _replay_matches(existing: Mapping[str, Any], *, task_id: str, epoch: int,
                     event_type: str, actor: Mapping[str, Any],
                     payload: Mapping[str, Any], step_id: str | None = None) -> bool:
     """Compare the complete canonical replay identity, not only result_id."""
-    candidate_payload = dict(payload)
+    def strip_dispatch(value: Any) -> Any:
+        if isinstance(value, Mapping):
+            return {key: strip_dispatch(item) for key, item in value.items() if key != "dispatch_id"}
+        if isinstance(value, list):
+            return [strip_dispatch(item) for item in value]
+        return value
+
+    candidate_payload = strip_dispatch(dict(payload))
     candidate = {"task_id": task_id, "step_id": step_id, "epoch": epoch,
                  "attempt_id": candidate_payload.get("attempt_id"),
-                 "event_type": event_type, "actor": dict(actor),
-                 "identity": dict(actor), "evidence": candidate_payload.get("evidence", []),
+                 "event_type": event_type, "actor": strip_dispatch(dict(actor)),
+                 "identity": strip_dispatch(dict(actor)), "evidence": candidate_payload.get("evidence", []),
                  "payload": candidate_payload}
+    prior_payload = strip_dispatch(existing.get("payload", {}))
     prior = {"task_id": existing.get("task_id"), "step_id": existing.get("step_id"),
-             "epoch": existing.get("epoch"), "attempt_id": existing.get("attempt_id", (existing.get("payload") or {}).get("attempt_id")),
-             "event_type": existing.get("event_type"), "actor": existing.get("actor", {}),
-             "identity": existing.get("identity", existing.get("actor", {})),
-             "evidence": existing.get("evidence", (existing.get("payload") or {}).get("evidence", [])),
-             "payload": existing.get("payload", {})}
+             "epoch": existing.get("epoch"), "attempt_id": existing.get("attempt_id", prior_payload.get("attempt_id")),
+             "event_type": existing.get("event_type"), "actor": strip_dispatch(existing.get("actor", {})),
+             "identity": strip_dispatch(existing.get("identity", existing.get("actor", {}))),
+             "evidence": existing.get("evidence", prior_payload.get("evidence", [])),
+             "payload": prior_payload}
     return content_digest(prior) == content_digest(candidate)
 
 
@@ -265,8 +272,9 @@ class GuardedMutationService:
             authorization_verifier=authorization_verifier,
         )
 
-    def _identity(self, actor: Mapping[str, Any]) -> dict[str, Any]:
-        value = _actor(actor)
+    def _identity(self, actor: Mapping[str, Any] | None) -> dict[str, Any]:
+        value = build_identity(root=self.root) if actor is None else _actor(actor)
+        value = dict(value)
         value.setdefault("task_root", str(self.root))
         if not isinstance(value.get("task_root"), str) or not value["task_root"]:
             raise Phase3Error("TARGET_NOT_AUTHORIZED", "actor task_root must be a non-empty path")
@@ -278,11 +286,8 @@ class GuardedMutationService:
         tuple_fields = ("process_id", "process_start_time", "boot_generation")
         if not all(value.get(field) for field in tuple_fields):
             raise Phase3Error("IDENTITY_MISMATCH", "complete process identity tuple is required")
-        snapshot_fields = ("provider", "model")
-        if not all(value.get(field) for field in snapshot_fields):
-            raise Phase3Error("IDENTITY_MISMATCH", "provider/model snapshot must be complete")
-        if not value.get("resolver") or not isinstance(value.get("budget_snapshot"), Mapping):
-            raise Phase3Error("IDENTITY_MISMATCH", "resolver and budget_snapshot are required")
+        if not isinstance(value.get("budget_snapshot"), Mapping):
+            raise Phase3Error("IDENTITY_MISMATCH", "budget_snapshot provenance must be an object")
         return value
 
     @property
@@ -304,6 +309,8 @@ class GuardedMutationService:
 
     def _read(self, *, recovery_capability: object | None = None) -> dict[str, Any]:
         self._require_canonical()
+        # This marker is under pruned task/tmp and is advisory only.
+        record_active_process(self.root, {})
         allow_stale_index = recovery_capability is _INDEX_RECOVERY_CAPABILITY
         if recovery_capability is not None and not allow_stale_index:
             raise Phase3Error("SCHEMA_INVALID", "invalid stale INDEX recovery capability")
@@ -472,9 +479,11 @@ class GuardedMutationService:
         if author_identity and reviewer_identity:
             _reviewer_identity(reviewer_identity, author_identity)
         step_id = (payload or {}).get("step_id")
-        dispatch_payload = {**dict(payload or {}), "dispatch_id": actor_value["dispatch_id"],
+        dispatch_payload = {**dict(payload or {}),
                             "attempt_id": attempt_id,
                             "attempt": _attempt_binding(current["contract"]["task_id"], epoch, actor_value, step_id, attempt_id)}
+        if actor_value.get("dispatch_id") is not None:
+            dispatch_payload["dispatch_id"] = actor_value["dispatch_id"]
         return self._transition("dispatch", "DISPATCHED", dispatch_payload, actor=actor_value, expected_epoch=expected_epoch, result_id=result_id, target=target)
 
     def accept(self, *, actor: Mapping[str, Any], expected_epoch: int | None = None, result_id: str | None = None, target: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -980,9 +989,8 @@ class GuardedMutationService:
         if (current["state"]["execution_state"] in {"SUCCEEDED", "FAILED", "BLOCKED", "CANCELLED"}
                 or current["state"]["acceptance_state"] == "ACCEPTED"):
             return _quarantine("CLOSED_TASK", "late result arrived after the task was closed", value=value, state=current["state"])
-        required = ("task_id", "step_id", "attempt_id", "dispatch_id", "session_id", "process_id",
-                    "process_start_time", "boot_generation", "provider", "model", "resolver",
-                    "budget_snapshot", "task_root")
+        required = ("task_id", "step_id", "attempt_id", "session_id", "process_id",
+                    "process_start_time", "boot_generation", "budget_snapshot", "task_root")
         missing = [key for key in required if key not in value or value[key] is None or value[key] == ""]
         if missing:
             return _quarantine("IDENTITY_MISMATCH", f"late result is missing identity: {', '.join(missing)}", value=value, state=current["state"])
@@ -994,8 +1002,8 @@ class GuardedMutationService:
             actor_value = self._identity(actor)
         except Phase3Error as exc:
             return _quarantine(exc.code, str(exc), value=value, state=current["state"])
-        for key in ("dispatch_id", "session_id", "process_id", "process_start_time", "boot_generation",
-                    "provider", "model", "resolver", "budget_snapshot", "task_root"):
+        for key in ("session_id", "process_id", "process_start_time", "boot_generation",
+                    "budget_snapshot", "task_root"):
             if value[key] != actor_value.get(key):
                 return _quarantine("IDENTITY_MISMATCH", f"late result {key} does not match actor", value=value, state=current["state"])
         current_attempt = current["state"].get("attempt_id")

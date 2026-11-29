@@ -26,11 +26,11 @@ readback are authoritative; `TASK.md`, metadata, `INDEX`, `MEMORY.md`,
 ## Authority and identity
 
 Resolve the configured task root from the actual configuration/registry
-authority (normally `HERMES_TASKS_ROOT` when explicitly set). Reject an
-ambiguous root, path escape, symlink escape, missing identity, or unauthorized
-target. Bind provider, model, resolver, author/reviewer, and process/session/
-dispatch identity whenever the contract requires them; never fill a missing
-value with a plausible default.
+authorization authority (normally `HERMES_TASKS_ROOT` when explicitly set). Reject an
+ambiguous root, path escape, symlink escape, missing required identity, or unauthorized
+target. Bind provider/model provenance, author/reviewer, and available process/session
+identity whenever the contract requires them. Dispatch/invocation IDs are optional
+opaque metadata and never act as a gate; never fill a missing value with a plausible default.
 
 The v1 `task-contract` schema establishes `task_id` and permits `parent_task_id`. The canonical `child-create` request additionally binds `parent_root_relpath`, `parent_link_id`, `parent_epoch`, `parent_revision`, and derived `depth` in the child contract; its exact request, confirmation marker, event, receipt, and CLI/API contract are owned by the task-framework schema and registry. `continues_from` is not a parent link. The typed-target registry exposes `task-subtasks` only for this guarded operation; use only the exact scope declared by the current operation. Named-output/reference semantics remain separate. Unsupported fields or semantics still remain `PENDING`/`UNKNOWN` unless the current schema/registry/CLI/test contract is cited.
 

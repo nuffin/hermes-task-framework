@@ -58,9 +58,9 @@ The following are transport inputs, not authority grants:
 - The source task, destination/target task, task ID, step ID, epoch, and
   attempt are the task-framework identity and scope. A directory name, Git
   branch, node name, or content hash cannot substitute for them.
-- `provider`, `model`, `resolver`, author/reviewer, process, session, and
-  dispatch identity remain the complete identity required by the applicable
-  task-framework contract. The sync `node_id` identifies a transport peer; it
+- `provider`, `model`, `resolver`, author/reviewer, process, and session
+  provenance remain the identity required by the applicable task-framework
+  contract. An optional dispatch/invocation ID is opaque metadata only. The sync `node_id` identifies a transport peer; it
   is provenance for this transport and is not a runtime actor identity.
 - `remote`, `remote_url`, and `branch` describe a Git transport destination.
   They do not authorize a task-state mutation or remote write. Remote/branch

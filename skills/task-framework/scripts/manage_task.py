@@ -48,26 +48,12 @@ def _phase3_service(task_dir):
 
 
 def _phase3_actor(*, model=None, provider=None):
-    """Build a resolver-backed identity; never synthesize missing identity."""
-    try:
-        process_start = str(os.stat("/proc/self").st_ctime_ns)
-    except OSError as exc:
-        raise ValueError("process start identity is unavailable") from exc
-    try:
-        boot_generation = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
-    except OSError as exc:
-        raise ValueError("boot identity is unavailable") from exc
-    values = {"session_id": os.environ.get("HERMES_SESSION_ID"),
-              "dispatch_id": os.environ.get("HERMES_DISPATCH_ID"),
-              "process_id": os.environ.get("HERMES_PROCESS_ID", str(os.getpid())),
-              "process_start_time": process_start, "boot_generation": boot_generation,
-              "provider": provider or os.environ.get("HERMES_INFERENCE_PROVIDER"),
-              "model": model or os.environ.get("HERMES_INFERENCE_MODEL") or os.environ.get("HERMES_MODEL"),
-              "resolver": os.environ.get("HERMES_MODEL_RESOLVER"),
-              "budget_snapshot": {"source": "resolver"}, "identity_source": "resolver"}
-    if any(not values.get(key) for key in ("session_id", "dispatch_id", "provider", "model", "resolver")):
-        raise ValueError("complete resolver-backed process/provider identity is required")
-    return values
+    """Use the shared runtime identity/provenance adapter for every create path."""
+    framework_root = Path(__file__).resolve().parents[1]
+    if str(framework_root) not in sys.path:
+        sys.path.insert(0, str(framework_root))
+    from phase3.identity import build_identity
+    return build_identity(model=model, provider=provider, explicit_authorized=bool(model or provider))
 
 
 _PHASE3_EXIT = 0

@@ -80,7 +80,7 @@ of the following before reporting a positive finding:
   binding; receipt identity must agree with the event it describes; and
 - when evidence is present, validate its `task_id`, `step_id`, `epoch`,
   `attempt_id`, path, digest/readback digest, and complete operation identity
-  (provider, model, resolver, process/session/dispatch identity and any required
+  (provider, model, resolver, process/session provenance and any required
   author/reviewer identity) against the current canonical operation.
 
 Only make the task/step/epoch/attempt/identity claim when the corresponding

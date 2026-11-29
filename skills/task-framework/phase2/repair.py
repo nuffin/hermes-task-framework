@@ -480,8 +480,8 @@ def _approval_ok(approval: Mapping[str, Any] | None, plan_digest: str, actor: Ma
 def _actor_complete(actor: Mapping[str, Any] | None) -> bool:
     if not isinstance(actor, Mapping):
         return False
-    required = ("session_id", "dispatch_id", "process_id", "process_start_time", "boot_generation", "provider", "model", "resolver", "budget_snapshot")
-    return all(actor.get(key) not in (None, "") for key in required) and actor.get("session_id") != actor.get("dispatch_id")
+    required = ("session_id", "process_id", "process_start_time", "boot_generation", "budget_snapshot")
+    return all(actor.get(key) not in (None, "") for key in required)
 
 
 def _safe_action_digest(root: Path, action: Mapping[str, Any]) -> str | None:

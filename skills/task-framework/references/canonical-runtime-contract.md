@@ -16,7 +16,7 @@ A partial write is not success. Preserve the event/receipt evidence that exists,
 
 ## Identity and unresolved contract claims
 
-Provider, model, resolver, author/reviewer where applicable, and distinct process/session/dispatch identity are required where the schema/CLI contract requires them. Missing values are validation failures. Named outputs, reference resolution, cycle checks, and broader identity policy remain `PENDING`/`UNKNOWN` where the bounded evidence did not establish them; this reference does not promote them.
+Provider/model provenance and author/reviewer identity are required where the schema/CLI contract requires them. Process/session identity is preserved when available; a local invocation receives an explicit local provenance ID. Dispatch/invocation IDs are optional opaque metadata and never authorize, lock, deny continuation, or reject a valid CAS/readback operation. Named outputs, reference resolution, cycle checks, and broader identity policy remain `PENDING`/`UNKNOWN` where the bounded evidence did not establish them; this reference does not promote them.
 
 ## Projection and quality boundary
 

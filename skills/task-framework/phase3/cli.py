@@ -13,38 +13,37 @@ from typing import Any
 from phase2.contracts import result_exit
 
 try:
+    from .identity import build_identity
     from .registry import command_contract, list_commands
     from .service import GuardedMutationService, error_result, invoke
 except ImportError:  # direct script execution compatibility
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from phase3.identity import build_identity
     from phase3.registry import command_contract, list_commands
     from phase3.service import GuardedMutationService, error_result, invoke
 
 
 def _actor(args: argparse.Namespace) -> dict[str, Any]:
-    nonce = uuid.uuid4().hex
-    try:
-        process_start = args.process_start_time or str(os.stat("/proc/self").st_ctime_ns)
-    except OSError as exc:
-        if not args.process_start_time:
-            raise ValueError("process_start_time requires a real resolver or explicit input") from exc
-        process_start = args.process_start_time
-    try:
-        boot = args.boot_generation or Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
-    except OSError as exc:
-        if not args.boot_generation:
-            raise ValueError("boot_generation requires a real resolver or explicit input") from exc
-        boot = args.boot_generation
-    explicit = (args.session_id, args.dispatch_id, args.process_id)
-    if any(value is not None for value in explicit) and not all(value is not None for value in explicit):
-        raise ValueError("mutation CLI identity requires all of session_id, dispatch_id, and process_id when explicit")
-    identity_nonce = f"{os.getpid()}-{nonce}"
-    source = "explicit" if all(value is not None for value in (*explicit, args.process_start_time, args.boot_generation, args.provider, args.model, args.resolver)) else "resolver"
-    session_id = args.session_id or f"session-{identity_nonce}"
-    dispatch_id = args.dispatch_id or f"dispatch-{identity_nonce}"
-    if session_id == dispatch_id:
-        raise ValueError("session_id and dispatch_id must be distinct CLI identities")
-    process_id = args.process_id or f"process-{identity_nonce}"
+    """Build the same identity used by manage_task.py and service callers."""
+    explicit = (args.session_id, args.dispatch_id, args.process_id,
+                args.process_start_time, args.boot_generation,
+                args.provider, args.model, args.resolver)
+    explicit_non_dispatch = (args.session_id, args.process_id,
+                             args.process_start_time, args.boot_generation)
+    if any(item is not None for item in explicit_non_dispatch) and not all(item is not None for item in explicit_non_dispatch):
+        raise ValueError("explicit session/process identity requires all non-dispatch fields")
+    value = build_identity(
+        root=args.root,
+        session_id=args.session_id,
+        dispatch_id=args.dispatch_id,
+        process_id=args.process_id,
+        process_start_time=args.process_start_time,
+        boot_generation=args.boot_generation,
+        provider=args.provider,
+        model=args.model,
+        resolver=args.resolver,
+        explicit_authorized=False,
+    )
     for author_key, reviewer_key in (("author_process_id", "reviewer_process_id"),
                                      ("author_session_id", "reviewer_session_id"),
                                      ("author_dispatch_id", "reviewer_dispatch_id")):
@@ -52,22 +51,6 @@ def _actor(args: argparse.Namespace) -> dict[str, Any]:
         reviewer = getattr(args, reviewer_key, None)
         if author and reviewer and author == reviewer:
             raise ValueError(f"{author_key} and {reviewer_key} must differ")
-    value = {"session_id": session_id,
-            "dispatch_id": dispatch_id,
-            "process_id": process_id,
-            "process_start_time": process_start, "boot_generation": boot,
-            "provider": args.provider or os.environ.get("HERMES_INFERENCE_PROVIDER"),
-            "model": args.model or os.environ.get("HERMES_INFERENCE_MODEL") or os.environ.get("HERMES_MODEL"),
-            "resolver": args.resolver or os.environ.get("HERMES_MODEL_RESOLVER"), "budget_snapshot": {"source": source},
-            "task_root": str(Path(args.root).expanduser().resolve()),
-            "identity_source": source,
-            "process_identity": {"process_id": process_id, "process_start_time": process_start,
-                                  "boot_generation": boot}}
-    if not all(value.get(key) for key in ("provider", "model", "resolver")):
-        raise ValueError("provider, model, and resolver require a real resolver or complete explicit input")
-    value["identity_id"] = "identity-" + hashlib.sha256(
-        json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()[:24]
     return value
 
 
@@ -93,9 +76,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--process-id")
     parser.add_argument("--process-start-time", default=os.environ.get("HERMES_PROCESS_START_TIME"))
     parser.add_argument("--boot-generation", default=os.environ.get("HERMES_BOOT_GENERATION"))
-    parser.add_argument("--provider", default=os.environ.get("HERMES_INFERENCE_PROVIDER"))
-    parser.add_argument("--model", default=os.environ.get("HERMES_INFERENCE_MODEL") or os.environ.get("HERMES_MODEL"))
-    parser.add_argument("--resolver", default=os.environ.get("HERMES_MODEL_RESOLVER"))
+    parser.add_argument("--provider")
+    parser.add_argument("--model")
+    parser.add_argument("--resolver")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("commands")
     contract = sub.add_parser("contract"); contract.add_argument("name")

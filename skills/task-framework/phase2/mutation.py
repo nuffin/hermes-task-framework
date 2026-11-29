@@ -83,10 +83,10 @@ def _reject_scoped_symlink(path: Path, *, operation: str) -> bool:
 
 def _actor(value: Mapping[str, Any] | None) -> dict[str, Any]:
     actor = dict(value or {})
-    if not actor.get("session_id") or not actor.get("dispatch_id"):
-        raise MutationRejected("IDENTITY_MISMATCH", "session_id and dispatch_id are required")
-    if actor["session_id"] == actor["dispatch_id"]:
-        raise MutationRejected("IDENTITY_MISMATCH", "session_id and dispatch_id must be distinct")
+    if not actor.get("session_id"):
+        raise MutationRejected("IDENTITY_MISMATCH", "session_id is required")
+    if actor.get("dispatch_id") is not None and not isinstance(actor.get("dispatch_id"), str):
+        raise MutationRejected("IDENTITY_MISMATCH", "optional dispatch_id must be a string")
     return actor
 
 
@@ -109,7 +109,7 @@ def _event(task_id: str, epoch: int, kind: str, payload: Mapping[str, Any], acto
 
 
 def _replay_identity(event: Mapping[str, Any]) -> dict[str, Any]:
-    """Return the canonical identity/result payload used for replay checks."""
+    """Return the canonical identity/result payload used for event digests."""
     return {
         "task_id": event.get("task_id"), "step_id": event.get("step_id"),
         "epoch": event.get("epoch"), "attempt_id": event.get("attempt_id", (event.get("payload") or {}).get("attempt_id")),
@@ -118,6 +118,18 @@ def _replay_identity(event: Mapping[str, Any]) -> dict[str, Any]:
         "evidence": event.get("evidence", (event.get("payload") or {}).get("evidence", [])),
         "payload": event.get("payload", {}),
     }
+
+
+def _replay_comparison_identity(event: Mapping[str, Any]) -> dict[str, Any]:
+    """Compare retries without treating optional dispatch metadata as identity."""
+    def strip_dispatch(value: Any) -> Any:
+        if isinstance(value, Mapping):
+            return {key: strip_dispatch(item) for key, item in value.items() if key != "dispatch_id"}
+        if isinstance(value, list):
+            return [strip_dispatch(item) for item in value]
+        return value
+    value = _replay_identity(event)
+    return strip_dispatch(value)
 
 
 def _refresh_index(root: Path) -> None:
@@ -855,13 +867,15 @@ class MutationService:
             if kind == "DISPATCHED" and not payload_value.get("attempt_id"):
                 payload_value["attempt_id"] = "attempt-" + content_digest({
                     "task_id": contract["task_id"], "epoch": epoch,
-                    "dispatch_id": actor_value.get("dispatch_id"), "session_id": actor_value.get("session_id"),
+                    "session_id": actor_value.get("session_id"),
                     "process_id": actor_value.get("process_id"),
                 })[:24]
                 payload_value["attempt"] = {"attempt_id": payload_value["attempt_id"], "task_id": contract["task_id"],
-                                             "epoch": epoch, "dispatch_id": actor_value.get("dispatch_id"),
-                                             "session_id": actor_value.get("session_id"), "process_id": actor_value.get("process_id"),
+                                             "epoch": epoch, "session_id": actor_value.get("session_id"),
+                                             "process_id": actor_value.get("process_id"),
                                              "actor": dict(actor_value)}
+                if actor_value.get("dispatch_id") is not None:
+                    payload_value["attempt"]["dispatch_id"] = actor_value["dispatch_id"]
             if kind in {"EXECUTION_RECORDED", "REVIEW_RECORDED"} and not payload_value.get("attempt_id") and current["state"].get("attempt_id"):
                 payload_value["attempt_id"] = current["state"]["attempt_id"]
             if result_id:
@@ -883,7 +897,7 @@ class MutationService:
                 for prior in current["events"]:
                     prior_payload = prior.get("payload", {})
                     if isinstance(prior_payload, Mapping) and prior_payload.get("result_id") == result_id:
-                        if content_digest(_replay_identity(prior)) == content_digest(_replay_identity(event)):
+                        if content_digest(_replay_comparison_identity(prior)) == content_digest(_replay_comparison_identity(event)):
                             return current
                         raise MutationRejected("REPLAY_CONFLICT", f"result_id already committed: {result_id}")
             state = current["state"]
@@ -993,7 +1007,7 @@ class MutationService:
             if result_id:
                 for prior in current["events"]:
                     if (prior.get("payload") or {}).get("result_id") == result_id:
-                        if content_digest(_replay_identity(prior)) == content_digest(_replay_identity(event)):
+                        if content_digest(_replay_comparison_identity(prior)) == content_digest(_replay_comparison_identity(event)):
                             return current
                         raise MutationRejected("REPLAY_CONFLICT", f"result_id already committed: {result_id}")
             receipt = build_receipt(
