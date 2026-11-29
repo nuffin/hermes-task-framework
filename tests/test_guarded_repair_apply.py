@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT / "skills" / "task-framework"))
 from phase2.mutation import MutationService, _event, _refresh_index, _restore_bytes, _snapshot_bytes
 import phase2.repair as repair_module
 from phase2.repair import _read_json_object, _repair_receipt_source, repair_apply, repair_check, repair_dry_run, repair_fill_plan, reindex
-from phase2.receipts import ReceiptStore, build_receipt
+from phase2.receipts import ReceiptStore, build_receipt, legacy_repair_receipt_equivalent
 from phase3.service import GuardedMutationService, invoke
 from phase3.registry import command_contract
 from phase2.runtime import EventStore, PathSecurityError, RuntimeIntegrityError, _dispatch_attempt_binding, _projection_manifest_value, readback_runtime
@@ -343,6 +343,80 @@ def test_repair_receipt_source_rejects_mismatched_dispatch_attempt_data():
     }
     with pytest.raises(RuntimeIntegrityError, match="attempt data mismatches"):
         _repair_receipt_source(snapshot_value)
+
+
+@pytest.mark.parametrize(
+    "nested_attempt",
+    [None, {}, {"attempt_id": ""}, {"attempt_id": 7}],
+)
+def test_nested_dispatch_attempt_is_strict_and_zero_write(
+    tmp_path, nested_attempt,
+):
+    root = tmp_path / "task"
+    service = make_service(root)
+    dispatch = service.dispatch(actor=actor("dispatch"), result_id="dispatch")
+    event = copy.deepcopy(dispatch["event"])
+    event["payload"]["attempt"] = nested_attempt
+    events = [event]
+    state = {"attempt_id": dispatch["state"]["attempt_id"]}
+    before = snapshot(root)
+
+    with pytest.raises(RuntimeIntegrityError):
+        _dispatch_attempt_binding(events, task_id="repair-task", state=state)
+    with pytest.raises(RuntimeIntegrityError):
+        _repair_receipt_source({
+            "contract": {"task_id": "repair-task"},
+            "state": state,
+            "events": events,
+        })
+    assert snapshot(root) == before
+    assert readback_runtime(root)["state"]["attempt_id"] == state["attempt_id"]
+
+
+@pytest.mark.parametrize("field", ["actor", "plan_digest", "canonical_snapshot_digest", "write_expected_digest"])
+def test_legacy_receipt_equivalence_rejects_forged_operation_fields(field):
+    source_digest = "a" * 64
+    result = {
+        "ok": True, "operation": "repair-apply", "mode": "W", "scope": "task-root",
+        "actor": actor("dispatch"), "plan_digest": "b" * 64,
+        "canonical_snapshot_digest": "c" * 64,
+        "pre_receipt_snapshot_id": "d" * 64,
+        "evidence": [],
+        "write_set": [{
+            "schema": "repair-write", "version": "v1", "action": "rebuild-index",
+            "path": "INDEX", "operation": "update", "owner": "runtime-reducer",
+            "scope": "task-root", "expected_digest": "e" * 64,
+        }],
+    }
+    expected = build_receipt(
+        task_id="repair-task", epoch=0, kind="repair", result=result,
+        source_digest=source_digest, receipt_id="receipt-repair-apply-test",
+        attempt_id="attempt-1", created_at="2026-01-01T00:00:00Z",
+        identity=result["actor"],
+    )
+    forged_result = copy.deepcopy(result)
+    if field == "actor":
+        forged_result["actor"] = actor("forged")
+    elif field == "plan_digest":
+        forged_result["plan_digest"] = "f" * 64
+    elif field == "canonical_snapshot_digest":
+        forged_result["canonical_snapshot_digest"] = "f" * 64
+    else:
+        forged_result["write_set"][0]["expected_digest"] = "f" * 64
+    prior = build_receipt(
+        task_id="repair-task", epoch=0, kind="repair", result=forged_result,
+        source_digest=source_digest, receipt_id="receipt-repair-apply-test",
+        created_at="2026-01-01T00:00:00Z", identity=result["actor"],
+    )
+    context = {
+        "plan_digests": {result["plan_digest"]},
+        "canonical_snapshot_digests": {result["canonical_snapshot_digest"]},
+        "pre_receipt_snapshot_ids": {result["pre_receipt_snapshot_id"]},
+        "expected_digests": {"INDEX": {result["write_set"][0]["expected_digest"]}},
+    }
+    assert not legacy_repair_receipt_equivalent(
+        prior, expected, replay_context=context,
+    )
 
 
 def test_readback_rejects_repair_receipt_with_arbitrary_attempt_binding(tmp_path):
