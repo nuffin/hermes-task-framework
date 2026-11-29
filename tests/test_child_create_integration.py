@@ -14,7 +14,9 @@ from phase2.mutation import MutationRejected, MutationService
 from phase2.runtime import readback_child_binding
 from phase2.validator import content_digest
 from phase3.cli import build_parser
+from phase3.identity import build_identity
 from phase3.registry import COMMANDS
+from phase3.service import GuardedMutationService, Phase3Error
 
 
 ACTOR = {"session_id": "session", "dispatch_id": "dispatch"}
@@ -107,6 +109,118 @@ def test_depth_guard_is_zero_write_then_authorized_nested_create_succeeds(tmp_pa
     assert grandchild["parent_task_id"] == "child"
     assert grandchild["parent_root_relpath"].endswith("/subtasks/" + child_root.name)
     assert next((child_root / "subtasks").iterdir()).is_dir()
+
+
+def phase3_actor(root: Path, suffix: str) -> dict:
+    return build_identity(
+        root=root, session_id=f"session-{suffix}", dispatch_id=f"dispatch-{suffix}",
+        provider="test-provider", model="test-model", explicit_authorized=True,
+    )
+
+
+def current_marker(parent_task_id: str = "child", *, parent_epoch: int = 0,
+                   parent_revision: int = 1, confirmed_depth: int = 2) -> dict:
+    return {
+        "schema": "child-depth-confirmation", "version": "v1",
+        "kind": "explicit-current-confirmation", "confirmed": True,
+        "confirmation_id": "confirmation-1", "authorized_input_id": "authorization-1",
+        "parent_task_id": parent_task_id, "parent_epoch": parent_epoch,
+        "parent_revision": parent_revision, "confirmed_depth": confirmed_depth,
+    }
+
+
+def tree_bytes(root: Path) -> dict[str, bytes]:
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in root.rglob("*") if path.is_file()
+    }
+
+
+def phase3_nested_service(root: Path, tmp_path: Path, verifier=None) -> GuardedMutationService:
+    return GuardedMutationService(
+        root, authorized_root=tmp_path, authorization_verifier=verifier,
+    )
+
+
+def test_phase3_injected_verifier_authorizes_exact_depth_two_marker(tmp_path):
+    root = tmp_path / "parent"
+    parent = phase3_nested_service(root, tmp_path)
+    parent_actor = phase3_actor(root, "parent")
+    parent.bootstrap(contract("parent"), actor=parent_actor)
+    first = parent.child_create(request("parent", "child", 1), actor=parent_actor)
+    child_root = Path(first["child"]["root"])
+    seen: list[dict] = []
+
+    def verifier(value):
+        seen.append(dict(value))
+        return value == current_marker()
+
+    nested = phase3_nested_service(child_root, tmp_path, verifier)
+    child_actor = phase3_actor(child_root, "child")
+    result = nested.child_create(
+        request("child", "grandchild", 1, confirmation=current_marker()),
+        actor=child_actor,
+    )
+
+    assert result["mutation_applied"] is True
+    assert seen == [current_marker()]
+    grandchild = result["child"]["contract"]
+    assert grandchild["parent_task_id"] == current_marker()["parent_task_id"]
+    assert grandchild["parent_epoch"] == current_marker()["parent_epoch"]
+    assert grandchild["parent_revision"] == current_marker()["parent_revision"]
+    assert grandchild["depth"] == current_marker()["confirmed_depth"]
+    assert result["event"]["payload"]["depth_confirmation"] == current_marker()
+    assert result["receipt"]["result"]["depth_confirmation"] == current_marker()
+
+
+@pytest.mark.parametrize("field,value", [
+    ("parent_task_id", "other-parent"), ("parent_epoch", 1),
+    ("parent_revision", 2), ("confirmed_depth", 3),
+])
+def test_phase3_marker_binding_mismatch_is_zero_write(tmp_path, field, value):
+    root = tmp_path / "parent"
+    parent = phase3_nested_service(root, tmp_path)
+    parent_actor = phase3_actor(root, "parent")
+    parent.bootstrap(contract("parent"), actor=parent_actor)
+    first = parent.child_create(request("parent", "child", 1), actor=parent_actor)
+    child_root = Path(first["child"]["root"])
+    nested = phase3_nested_service(child_root, tmp_path, lambda value: True)
+    before = tree_bytes(child_root)
+    marker = current_marker()
+    marker[field] = value
+
+    with pytest.raises(Phase3Error) as failure:
+        nested.child_create(
+            request("child", "grandchild", 1, confirmation=marker),
+            actor=phase3_actor(child_root, "child"),
+        )
+
+    assert failure.value.code == "CONFIRMATION_STALE"
+    assert tree_bytes(child_root) == before
+    assert not (child_root / "subtasks").exists()
+
+
+@pytest.mark.parametrize("verifier,code", [(None, "AUTHORIZATION_UNAVAILABLE"),
+                                             (lambda value: False, "AUTHORIZATION_REQUIRED")])
+def test_phase3_verifier_failure_is_zero_write(tmp_path, verifier, code):
+    root = tmp_path / "parent"
+    parent = phase3_nested_service(root, tmp_path)
+    parent_actor = phase3_actor(root, "parent")
+    parent.bootstrap(contract("parent"), actor=parent_actor)
+    first = parent.child_create(request("parent", "child", 1), actor=parent_actor)
+    child_root = Path(first["child"]["root"])
+    nested = phase3_nested_service(child_root, tmp_path, verifier)
+    before = tree_bytes(child_root)
+
+    with pytest.raises(Phase3Error) as failure:
+        nested.child_create(
+            request("child", "grandchild", 1, confirmation=current_marker()),
+            actor=phase3_actor(child_root, "child"),
+        )
+
+    assert failure.value.code == code
+    assert tree_bytes(child_root) == before
+    assert not (child_root / "subtasks").exists()
 
 
 def test_replay_changed_child_content_is_conflict(tmp_path):
