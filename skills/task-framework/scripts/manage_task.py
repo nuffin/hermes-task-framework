@@ -47,13 +47,20 @@ def _phase3_service(task_dir):
     return GuardedMutationService(task_dir)
 
 
-def _phase3_actor(*, model=None, provider=None):
+def _phase3_actor(*, model=None, provider=None, model_source=None,
+                  provider_source=None, explicit_authorized=False):
     """Use the shared runtime identity/provenance adapter for every create path."""
     framework_root = Path(__file__).resolve().parents[1]
     if str(framework_root) not in sys.path:
         sys.path.insert(0, str(framework_root))
     from phase3.identity import build_identity
-    return build_identity(model=model, provider=provider, explicit_authorized=bool(model or provider))
+    return build_identity(
+        model=model,
+        provider=provider,
+        model_source=model_source,
+        provider_source=provider_source,
+        explicit_authorized=explicit_authorized,
+    )
 
 
 _PHASE3_EXIT = 0
@@ -795,7 +802,13 @@ def cmd_create(name, from_inbox=None, description=None, allow_duplicate=False, p
         "CHANGELOG.md": f"# CHANGELOG.md -- {h}\n",
     }
     try:
-        creation_actor = _phase3_actor(model=creation_model, provider=creation_provider)
+        creation_actor = _phase3_actor(
+            model=creation_model,
+            provider=creation_provider,
+            model_source=model_source,
+            provider_source=provider_source,
+            explicit_authorized=bool(model or provider),
+        )
     except (OSError, TypeError, ValueError) as exc:
         return _phase3_emit({"schema": "error-result", "version": "v1", "ok": False,
                              "code": "IDENTITY_MISMATCH", "error_code": "IDENTITY_MISMATCH",

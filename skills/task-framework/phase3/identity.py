@@ -128,7 +128,9 @@ def build_identity(*, root: str | Path | None = None, session_id: str | None = N
                    dispatch_id: str | None = None, process_id: str | None = None,
                    process_start_time: str | None = None, boot_generation: str | None = None,
                    provider: str | None = None, model: str | None = None,
-                   resolver: str | None = None, explicit_authorized: bool = False) -> dict[str, Any]:
+                   resolver: str | None = None, model_source: str | None = None,
+                   provider_source: str | None = None,
+                   explicit_authorized: bool = False) -> dict[str, Any]:
     """Build one actor identity with explicit > runtime > config/env precedence."""
     try:
         process_start = process_start_time or str(os.stat("/proc/self").st_ctime_ns)
@@ -161,37 +163,51 @@ def build_identity(*, root: str | Path | None = None, session_id: str | None = N
 
     runtime_model = (_nonblank(os.environ.get("HERMES_RUNTIME_MODEL"))
                      or _nonblank(os.environ.get("HERMES_CURRENT_MODEL"))
+                     or _nonblank(os.environ.get("HERMES_MODEL"))
                      or _nonblank(os.environ.get("HERMES_INFERENCE_MODEL")))
     runtime_provider = (_nonblank(os.environ.get("HERMES_RUNTIME_PROVIDER"))
                         or _nonblank(os.environ.get("HERMES_CURRENT_PROVIDER"))
                         or _nonblank(os.environ.get("HERMES_INFERENCE_PROVIDER")))
     config_model = next((item[0] for item in config_values if item[0]), None)
     config_provider = next((item[1] for item in config_values if item[1]), None)
-    explicit_pair = bool(provider or model)
     resolved_model = _nonblank(model) or (script_result or {}).get("model") or runtime_model or config_model
     resolved_provider = _nonblank(provider) or (script_result or {}).get("provider") or runtime_provider or config_provider
-    if not resolved_model and not resolved_provider:
-        provenance_kind = "runtime-default"
-    elif explicit_pair:
-        provenance_kind = "manual-authorized" if explicit_authorized else "explicit"
-    elif runtime_model or runtime_provider:
-        provenance_kind = "runtime-default"
-    else:
-        provenance_kind = "config-env"
     if script_result:
         provenance_kind = "resolver-script"
+    elif explicit_authorized:
+        # This flag is supplied by the caller only for actual explicit CLI
+        # authorization.  Resolved model/provider strings are not enough.
+        provenance_kind = "manual-authorized"
+    elif model_source == "explicit" or provider_source == "explicit":
+        provenance_kind = "explicit"
+    elif {model_source, provider_source} & {"launch_env", "runtime"}:
+        provenance_kind = "runtime-default"
+    elif {model_source, provider_source} & {"profile_config", "global_config", "config", "env"}:
+        provenance_kind = "config-env"
+    elif (model is not None and _nonblank(model)) or (provider is not None and _nonblank(provider)):
+        provenance_kind = "explicit"
+    elif runtime_model or runtime_provider:
+        provenance_kind = "runtime-default"
+    elif config_model or config_provider:
+        provenance_kind = "config-env"
+    elif not resolved_model and not resolved_provider:
+        provenance_kind = "runtime-default"
+    else:
+        # Preserve the existing explicit-input classification for service
+        # callers that provide values without an authorization marker.
+        provenance_kind = "explicit"
 
     provenance: dict[str, Any] = {
         "kind": provenance_kind,
         "config_sources": config_provenance,
-        "resolver": script_result and {
-            "path": script_result["script_path"],
+        "resolver": {"kind": provenance_kind},
+    }
+    if script_result:
+        provenance["resolver"] = {
+            "kind": "resolver-script",
             "digest": script_result["script_digest"],
             "result_digest": script_result["result_digest"],
-        },
-    }
-    if script_value and not script_result:
-        provenance["resolver_id"] = script_value
+        }
 
     value: dict[str, Any] = {
         "session_id": invocation,
@@ -200,7 +216,7 @@ def build_identity(*, root: str | Path | None = None, session_id: str | None = N
         "boot_generation": str(boot),
         "provider": resolved_provider,
         "model": resolved_model,
-        "resolver": script_value,
+        "resolver": provenance_kind if script_result or not script_value else script_value,
         "budget_snapshot": {"source": provenance_kind},
         "identity_source": provenance_kind,
         "provenance": provenance,
