@@ -20,7 +20,7 @@ from phase2.receipts import ReceiptStore, build_receipt, legacy_repair_receipt_e
 from phase3.service import GuardedMutationService, invoke
 from phase3.registry import command_contract
 from phase2.runtime import EventStore, PathSecurityError, RuntimeIntegrityError, _dispatch_attempt_binding, _projection_manifest_value, readback_runtime
-from phase2.validator import content_digest
+from phase2.validator import canonicalize, content_digest
 from schema.artifact import inspect_artifact_tree
 
 
@@ -417,6 +417,79 @@ def test_legacy_receipt_equivalence_rejects_forged_operation_fields(field):
     assert not legacy_repair_receipt_equivalent(
         prior, expected, replay_context=context,
     )
+
+
+def test_mixed_legacy_recovery_contexts_reject_before_any_write(tmp_path):
+    root = tmp_path / "task"
+    service = make_service(root)
+    dispatch = service.dispatch(actor=actor("dispatch"), result_id="dispatch")
+    event = dispatch["event"]
+    source_digest = content_digest(event)
+    attempt_id = dispatch["state"]["attempt_id"]
+    write_set = [{
+        "schema": "repair-write", "version": "v1", "action": "rebuild-index",
+        "path": "INDEX", "operation": "update", "owner": "runtime-reducer",
+        "scope": "task-root",
+    }]
+
+    def context(suffix: str) -> dict:
+        return {
+            "source_digest": source_digest, "attempt_id": attempt_id,
+            "actor": copy.deepcopy(event["actor"]),
+            "plan_digest": suffix * 64,
+            "canonical_snapshot_digest": (chr(ord(suffix) + 1) * 64),
+            "pre_receipt_snapshot_id": (chr(ord(suffix) + 2) * 64),
+            "write_set": [{**write_set[0], "expected_digest": (chr(ord(suffix) + 3) * 64)}],
+            "evidence": [{"path": f"evidence-{suffix}", "digest": suffix * 64}],
+        }
+
+    first = context("a")
+    second = context("d")
+    mixed_result = {
+        "ok": True, "operation": "repair-apply", "mode": "W", "scope": "task-root",
+        "actor": copy.deepcopy(event["actor"]),
+        "plan_digest": first["plan_digest"],
+        "canonical_snapshot_digest": second["canonical_snapshot_digest"],
+        "pre_receipt_snapshot_id": first["pre_receipt_snapshot_id"],
+        "evidence": second["evidence"],
+        "write_set": copy.deepcopy(second["write_set"]),
+    }
+    receipt = build_receipt(
+        task_id="repair-task", epoch=event["epoch"], kind="repair",
+        result=mixed_result, source_digest=source_digest,
+        receipt_id=f"receipt-repair-apply-{source_digest[:20]}",
+        step_id=event.get("step_id"), identity=event["actor"],
+        created_at="2026-01-01T00:00:00Z",
+    )
+    ReceiptStore(root).write(receipt)
+
+    journal = {
+        "schema": "mutation-journal", "version": "v1", "phase": "prepared",
+        "root": str(root), "receipt_context": first,
+    }
+    (root / ".mutation-journal.json").write_text(
+        canonicalize(journal) + "\n", encoding="utf-8",
+    )
+    raw_second = (canonicalize({
+        **journal, "receipt_context": second,
+    }) + "\n").encode("utf-8")
+    history_entry = {
+        "schema": "mutation-recovery-history", "version": "v1",
+        "stage": "before-apply", "path": ".mutation-journal.json",
+        "raw_base64": base64.b64encode(raw_second).decode("ascii"),
+        "raw_digest": content_digest(raw_second),
+        "record": {**journal, "receipt_context": second},
+        "record_digest": content_digest({**journal, "receipt_context": second}),
+        "sequence": 1,
+    }
+    (root / ".mutation-recovery-history.jsonl").write_text(
+        canonicalize(history_entry) + "\n", encoding="utf-8",
+    )
+
+    before = snapshot(root)
+    with pytest.raises(RuntimeIntegrityError, match="legacy receipt binding mismatch"):
+        readback_runtime(root)
+    assert snapshot(root) == before
 
 
 def test_readback_rejects_repair_receipt_with_arbitrary_attempt_binding(tmp_path):

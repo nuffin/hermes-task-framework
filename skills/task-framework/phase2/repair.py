@@ -192,45 +192,43 @@ def _legacy_repair_replay_context(
     root: Path, snapshot: Mapping[str, Any], checked_before_receipt: Mapping[str, Any],
     expected: Mapping[str, Any], prior: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Return independently recorded values allowed to vary on legacy replay."""
+    """Preserve complete source-bound tuples for legacy receipt replay."""
+    context: dict[str, Any] = {"contexts": []}
+    source_event, attempt_id = _repair_receipt_source(snapshot)
+    if source_event is None or not isinstance(attempt_id, str) or not attempt_id:
+        return context
+    source_digest = content_digest(source_event)
+    actor = source_event.get("actor", {})
     result = expected.get("result")
-    context: dict[str, Any] = {
-        "plan_digests": set(),
-        "canonical_snapshot_digests": set(),
-        "pre_receipt_snapshot_ids": set(),
-        "expected_digests": {},
-    }
-    if isinstance(result, Mapping):
-        context["plan_digests"].add(result.get("plan_digest"))
-        context["canonical_snapshot_digests"].add(result.get("canonical_snapshot_digest"))
-        context["pre_receipt_snapshot_ids"].add(result.get("pre_receipt_snapshot_id"))
-        for action in result.get("write_set", []):
-            if isinstance(action, Mapping):
-                context["expected_digests"].setdefault(action.get("path"), set()).add(action.get("expected_digest"))
+
+    def add_context(value: Any) -> None:
+        if not isinstance(value, Mapping):
+            return
+        required = {
+            "source_digest", "attempt_id", "actor", "plan_digest",
+            "canonical_snapshot_digest", "pre_receipt_snapshot_id",
+            "write_set", "evidence",
+        }
+        if set(value) != required:
+            return
+        if (value.get("source_digest") != source_digest
+                or value.get("attempt_id") != attempt_id
+                or value.get("actor") != actor
+                or not isinstance(value.get("plan_digest"), str)
+                or not isinstance(value.get("canonical_snapshot_digest"), str)
+                or not isinstance(value.get("pre_receipt_snapshot_id"), str)
+                or not isinstance(value.get("write_set"), list)
+                or not isinstance(value.get("evidence"), list)
+                or any(not isinstance(action, Mapping) for action in value["write_set"])):
+            return
+        context["contexts"].append(copy.deepcopy(dict(value)))
 
     def add_record(value: Any) -> None:
         if not isinstance(value, Mapping):
             return
         record = value.get("record") if "record" in value else value
-        if not isinstance(record, Mapping):
-            return
-        receipt_context = record.get("receipt_context")
-        if not isinstance(receipt_context, Mapping):
-            return
-        for field, target in (
-            ("plan_digest", context["plan_digests"]),
-            ("canonical_snapshot_digest", context["canonical_snapshot_digests"]),
-            ("pre_receipt_snapshot_id", context["pre_receipt_snapshot_ids"]),
-        ):
-            candidate = receipt_context.get(field)
-            if isinstance(candidate, str):
-                target.add(candidate)
-        for action in receipt_context.get("write_set", []):
-            if isinstance(action, Mapping):
-                path = action.get("path")
-                digest = action.get("expected_digest")
-                if isinstance(path, str) and (isinstance(digest, str) or digest is None):
-                    context["expected_digests"].setdefault(path, set()).add(digest)
+        if isinstance(record, Mapping):
+            add_context(record.get("receipt_context"))
 
     for name in (_JOURNAL, _RECOVERY):
         add_record(_read_json_object(root / name))
@@ -238,18 +236,32 @@ def _legacy_repair_replay_context(
     for entry in history.get("entries", []):
         add_record(entry)
 
-    # A legacy receipt was absent from the canonical snapshot used to create
-    # it.  Reconstruct that canonical digest without trusting any receipt field.
-    without_prior = copy.deepcopy(dict(snapshot))
-    receipts = without_prior.get("receipts")
-    if isinstance(receipts, list):
-        without_prior["receipts"] = [
-            value for value in receipts
-            if not isinstance(value, Mapping)
-            or value.get("receipt_id") != prior.get("receipt_id")
-        ]
-    context["canonical_snapshot_digests"].add(_canonical_snapshot_digest(without_prior))
+    if isinstance(result, Mapping):
+        current = {
+            "source_digest": source_digest,
+            "attempt_id": attempt_id,
+            "actor": copy.deepcopy(dict(actor)) if isinstance(actor, Mapping) else actor,
+            "plan_digest": result.get("plan_digest"),
+            "canonical_snapshot_digest": result.get("canonical_snapshot_digest"),
+            "pre_receipt_snapshot_id": result.get("pre_receipt_snapshot_id"),
+            "write_set": result.get("write_set"),
+            "evidence": result.get("evidence"),
+        }
+        add_context(current)
 
+        # A legacy receipt was absent from the canonical snapshot used to
+        # create it. Reconstruct that digest while retaining the same tuple.
+        without_prior = copy.deepcopy(dict(snapshot))
+        receipts = without_prior.get("receipts")
+        if isinstance(receipts, list):
+            without_prior["receipts"] = [
+                value for value in receipts
+                if not isinstance(value, Mapping)
+                or value.get("receipt_id") != prior.get("receipt_id")
+            ]
+        prior_context = copy.deepcopy(current)
+        prior_context["canonical_snapshot_digest"] = _canonical_snapshot_digest(without_prior)
+        add_context(prior_context)
     return context
 
 

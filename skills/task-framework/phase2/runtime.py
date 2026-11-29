@@ -141,11 +141,8 @@ def _recovery_history_readback(root: Path) -> dict[str, Any]:
 def _legacy_repair_receipt_context(
     root: Path, history: Mapping[str, Any],
 ) -> dict[str, Any]:
-    context: dict[str, Any] = {
-        "plan_digests": set(), "canonical_snapshot_digests": set(),
-        "pre_receipt_snapshot_ids": set(), "expected_digests": {},
-        "write_sets": [], "evidences": set(),
-    }
+    """Preserve complete source-bound recovery tuples for legacy replay."""
+    context: dict[str, Any] = {"contexts": []}
 
     def add_record(record: Any) -> None:
         if not isinstance(record, Mapping):
@@ -153,22 +150,30 @@ def _legacy_repair_receipt_context(
         receipt_context = record.get("receipt_context")
         if not isinstance(receipt_context, Mapping):
             return
-        for field in ("plan_digest", "canonical_snapshot_digest", "pre_receipt_snapshot_id"):
-            value = receipt_context.get(field)
-            if isinstance(value, str):
-                context[field + "s"].add(value)
-        for action in receipt_context.get("write_set", []):
-            if isinstance(action, Mapping):
-                path = action.get("path")
-                digest = action.get("expected_digest")
-                if isinstance(path, str) and (isinstance(digest, str) or digest is None):
-                    context["expected_digests"].setdefault(path, set()).add(digest)
-        write_set = receipt_context.get("write_set")
-        if isinstance(write_set, list):
-            context["write_sets"].append(copy.deepcopy(write_set))
-        evidence = receipt_context.get("evidence")
-        if isinstance(evidence, list):
-            context["evidences"].add(content_digest(evidence))
+        required = {
+            "source_digest", "attempt_id", "actor", "plan_digest",
+            "canonical_snapshot_digest", "pre_receipt_snapshot_id",
+            "write_set", "evidence",
+        }
+        if set(receipt_context) != required:
+            return
+        if (not isinstance(receipt_context["source_digest"], str)
+                or not isinstance(receipt_context["attempt_id"], str)
+                or not receipt_context["attempt_id"]
+                or not isinstance(receipt_context["actor"], dict)
+                or any(
+                    not isinstance(receipt_context[field], str)
+                    for field in (
+                        "plan_digest", "canonical_snapshot_digest",
+                        "pre_receipt_snapshot_id",
+                    )
+                )
+                or not isinstance(receipt_context["write_set"], list)
+                or not isinstance(receipt_context["evidence"], list)
+                or any(not isinstance(action, Mapping)
+                       for action in receipt_context["write_set"])):
+            return
+        context["contexts"].append(copy.deepcopy(dict(receipt_context)))
 
     for name in (_MUTATION_JOURNAL, _RECOVERY):
         path = root / name
@@ -1533,12 +1538,14 @@ def _legacy_repair_receipt_binding(
     attempt_id: str, task_id: str, state: Mapping[str, Any],
     replay_context: Mapping[str, Any],
 ) -> bool:
-    """Accept only the audited pre-fix repair receipt compatibility shape."""
+    """Accept only a legacy receipt bound to one complete recovery tuple."""
     if (receipt.get("kind") != "repair" or "attempt_id" in receipt
             or source_event.get("event_type") != "DISPATCHED"
             or not isinstance(attempt_id, str) or not attempt_id):
         return False
+    source_digest = content_digest(source_event)
     if (receipt.get("task_id") != task_id
+            or receipt.get("source_digest") != source_digest
             or source_event.get("task_id") != task_id
             or receipt.get("epoch") != source_event.get("epoch")
             or receipt.get("identity") != source_event.get("actor", {})
@@ -1552,7 +1559,7 @@ def _legacy_repair_receipt_binding(
     if result.get("actor") != source_event.get("actor", {}):
         return False
     if receipt.get("receipt_id") != (
-            f"receipt-repair-apply-{content_digest(source_event)[:20]}"
+            f"receipt-repair-apply-{source_digest[:20]}"
     ):
         return False
     if set(result) != {
@@ -1567,48 +1574,60 @@ def _legacy_repair_receipt_binding(
             or result.get("scope") != "task-root"
             or not isinstance(result.get("actor"), Mapping)):
         return False
-    for key, context_key in (
-        ("canonical_snapshot_digest", "canonical_snapshot_digests"),
-        ("plan_digest", "plan_digests"),
-        ("pre_receipt_snapshot_id", "pre_receipt_snapshot_ids"),
-    ):
-        value = result.get(key)
-        if (not isinstance(value, str) or len(value) != 64
-                or any(char not in "0123456789abcdef" for char in value)
-                or value not in set(replay_context.get(context_key, ()) or ())):
-            return False
-    if not isinstance(result.get("evidence"), list):
+    contexts = replay_context.get("contexts") if isinstance(replay_context, Mapping) else None
+    if not isinstance(contexts, (list, tuple)):
         return False
-    if content_digest(result["evidence"]) not in set(replay_context.get("evidences", ()) or ()):
+
+    def write_shape(value: Any) -> list[dict[str, Any]] | None:
+        if not isinstance(value, list):
+            return None
+        shape: list[dict[str, Any]] = []
+        for action in value:
+            if not isinstance(action, Mapping):
+                return None
+            normalized = copy.deepcopy(dict(action))
+            normalized.pop("expected_digest", None)
+            shape.append(normalized)
+        return shape
+
+    receipt_write_set = result.get("write_set")
+    receipt_shape = write_shape(receipt_write_set)
+    if (receipt_shape is None or not isinstance(receipt_write_set, list)
+            or not isinstance(result.get("evidence"), list)):
         return False
-    if not isinstance(result.get("write_set"), list):
-        return False
-    expected_digests = replay_context.get("expected_digests", {})
-    canonical_write_sets = replay_context.get("write_sets", [])
-    if not any(
-        isinstance(write_set, list)
-        and len(write_set) == len(result["write_set"])
-        and all(
-            isinstance(actual, Mapping) and isinstance(canonical, Mapping)
-            and {
-                key: value for key, value in actual.items() if key != "expected_digest"
-            } == {
-                key: value for key, value in canonical.items() if key != "expected_digest"
-            }
-            for actual, canonical in zip(result["write_set"], write_set)
-        )
-        for write_set in canonical_write_sets
-    ):
-        return False
-    for action in result["write_set"]:
-        if not isinstance(action, Mapping):
-            return False
-        path = action.get("path")
-        digest = action.get("expected_digest")
-        allowed = expected_digests.get(path, ()) if isinstance(expected_digests, Mapping) else ()
-        if digest not in set(allowed):
-            return False
-    return True
+    for context in contexts:
+        if not isinstance(context, Mapping):
+            continue
+        required = {
+            "source_digest", "attempt_id", "actor", "plan_digest",
+            "canonical_snapshot_digest", "pre_receipt_snapshot_id",
+            "write_set", "evidence",
+        }
+        if set(context) != required:
+            continue
+        if (context.get("source_digest") != source_digest
+                or context.get("attempt_id") != attempt_id
+                or context.get("actor") != source_event.get("actor", {})):
+            continue
+        if (context.get("plan_digest") != result.get("plan_digest")
+                or context.get("canonical_snapshot_digest") != result.get("canonical_snapshot_digest")
+                or context.get("pre_receipt_snapshot_id") != result.get("pre_receipt_snapshot_id")
+                or content_digest(context.get("evidence")) != content_digest(result["evidence"])):
+            continue
+        context_shape = write_shape(context.get("write_set"))
+        if context_shape != receipt_shape:
+            continue
+        context_actions = context.get("write_set")
+        if not isinstance(context_actions, list) or len(context_actions) != len(receipt_write_set):
+            continue
+        if all(
+            isinstance(receipt_action, Mapping)
+            and isinstance(context_action, Mapping)
+            and receipt_action.get("expected_digest") == context_action.get("expected_digest")
+            for receipt_action, context_action in zip(receipt_write_set, context_actions)
+        ):
+            return True
+    return False
 
 
 def _dispatch_attempt_binding(
