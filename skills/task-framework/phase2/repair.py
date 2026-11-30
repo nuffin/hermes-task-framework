@@ -27,6 +27,8 @@ from .runtime import (
     _index_value,
     _projection_manifest_value,
     _recovery_history_readback,
+    _legacy_repair_receipt_binding,
+    _legacy_repair_receipt_context,
     _readback_runtime_unlocked,
     _dispatch_attempt_binding,
     _guarded_path,
@@ -262,6 +264,10 @@ def _legacy_repair_replay_context(
         prior_context = copy.deepcopy(current)
         prior_context["canonical_snapshot_digest"] = _canonical_snapshot_digest(without_prior)
         add_context(prior_context)
+    historical = _legacy_repair_receipt_context(
+        root, _recovery_history_readback(root),
+    )
+    context["legacy_plan_contexts"] = historical.get("legacy_plan_contexts", [])
     return context
 
 
@@ -791,6 +797,7 @@ def _apply_plan(
                 )
                 receipt_store = ReceiptStore(root)
                 receipt_path = root / receipt_action["path"]
+                legacy_receipt_reused = False
                 _guarded_path(receipt_path, root=root, allow_missing=True, require_regular=True)
                 if receipt_path.exists():
                     # One pre-fix writer produced a valid repair receipt without
@@ -803,14 +810,47 @@ def _apply_plan(
                     )
                     if legacy_repair_receipt_equivalent(
                         prior_receipt, receipt, replay_context=replay_context,
+                    ) or (
+                        "attempt_id" not in prior_receipt
+                        and attempt_id is not None
+                        and _legacy_repair_receipt_binding(
+                            prior_receipt,
+                            source_event=source_event,
+                            attempt_id=attempt_id,
+                            task_id=snapshot["contract"]["task_id"],
+                            state=snapshot["state"],
+                            replay_context={
+                                **_legacy_repair_receipt_context(
+                                    root, _recovery_history_readback(root),
+                                ),
+                                "contexts": [],
+                            },
+                            root=root,
+                        )
                     ):
+                        legacy_receipt_reused = "attempt_id" not in prior_receipt
                         receipt = prior_receipt
                     else:
-                        receipt_store.preflight(receipt)
-                        receipt = prior_receipt
+                        raise RuntimeIntegrityError(
+                            f"legacy receipt binding mismatch: {receipt_id}"
+                        )
                 else:
                     receipt_store.preflight(receipt)
                     receipt = receipt_store.write(receipt)
+                if legacy_receipt_reused:
+                    legacy_result = receipt.get("result")
+                    if not isinstance(legacy_result, Mapping):
+                        raise RuntimeIntegrityError("legacy repair receipt result is not an object")
+                    journal_value["receipt_context"] = {
+                        "source_digest": source_digest,
+                        "attempt_id": attempt_id,
+                        "actor": copy.deepcopy(dict(source_event.get("actor", {}))),
+                        "plan_digest": legacy_result["plan_digest"],
+                        "canonical_snapshot_digest": legacy_result["canonical_snapshot_digest"],
+                        "pre_receipt_snapshot_id": legacy_result["pre_receipt_snapshot_id"],
+                        "write_set": copy.deepcopy(legacy_result["write_set"]),
+                        "evidence": copy.deepcopy(legacy_result["evidence"]),
+                    }
                 # Repair receipts are durable evidence and are intentionally
                 # excluded from the task INDEX projection; this avoids making
                 # the receipt digest self-referential while preserving strict
@@ -825,6 +865,12 @@ def _apply_plan(
                 # Recovery facts are cleared only after strict canonical and
                 # projection readback succeeds.  A failed readback leaves both
                 # the journal and marker durable and blocks ordinary writers.
+                # Preserve the newly written journal with the exact legacy
+                # receipt tuple before cleanup.  This is the durable adapter
+                # attestation used after the old receipt's bytes outlive the
+                # recovery transaction and later execution records change INDEX.
+                if legacy_receipt_reused:
+                    _preserve_recovery_record(root, _JOURNAL, stage="before-clear")
                 for action in system_set:
                     if action["action"] == "clear-recovery":
                         _remove_recovery_file(root, action["path"], action["expected_digest"])

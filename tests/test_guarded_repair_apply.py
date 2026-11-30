@@ -510,6 +510,150 @@ def test_readback_rejects_repair_receipt_with_arbitrary_attempt_binding(tmp_path
         readback_runtime(root)
 
 
+def _copy_eir_legacy_fixture(tmp_path: Path) -> Path:
+    """Copy the isolated EIR artifact and bind only movable root paths."""
+    source = ROOT / "tests" / "fixtures" / "eir-legacy-receipt"
+    root = tmp_path / "eir-legacy-receipt"
+    shutil.copytree(source, root)
+    for path in root.rglob("*"):
+        path.chmod(0o755 if path.is_dir() else 0o644)
+
+    journal_path = root / ".mutation-journal.json"
+    journal = json.loads(journal_path.read_text(encoding="utf-8"))
+    journal["root"] = str(root)
+    journal_path.write_text(canonicalize(journal) + "\n", encoding="utf-8")
+
+    history_path = root / ".mutation-recovery-history.jsonl"
+    entries = [
+        json.loads(line)
+        for line in history_path.read_text(encoding="utf-8").splitlines()
+    ]
+    for entry in entries:
+        record = entry.get("record")
+        if isinstance(record, dict) and "root" in record:
+            record["root"] = str(root)
+            raw = (canonicalize(record) + "\n").encode("utf-8")
+            entry["raw_base64"] = base64.b64encode(raw).decode("ascii")
+            entry["raw_digest"] = content_digest(raw)
+            entry["record_digest"] = content_digest(record)
+    journal_record = next(
+        entry.get("record") for entry in entries
+        if entry.get("sequence") == 4 and isinstance(entry.get("record"), dict)
+    )
+    # Re-serialize every recorded raw value after rebinding the copied root;
+    # the phase=written record's predecessor digests must bind those final
+    # bytes, not the source fixture's path-bound bytes.
+    for entry in entries:
+        record = entry.get("record")
+        if isinstance(record, dict):
+            raw = (canonicalize(record) + "\n").encode("utf-8")
+            entry["raw_base64"] = base64.b64encode(raw).decode("ascii")
+            entry["raw_digest"] = content_digest(raw)
+            entry["record_digest"] = content_digest(record)
+    journal_record["previous_journal_digest"] = next(
+        entry["raw_digest"] for entry in entries if entry.get("sequence") == 1
+    )
+    journal_record["previous_recovery_digest"] = next(
+        entry["raw_digest"] for entry in entries if entry.get("sequence") == 2
+    )
+    raw = (canonicalize(journal_record) + "\n").encode("utf-8")
+    written_entry = next(entry for entry in entries if entry.get("sequence") == 4)
+    written_entry["raw_base64"] = base64.b64encode(raw).decode("ascii")
+    written_entry["raw_digest"] = content_digest(raw)
+    written_entry["record_digest"] = content_digest(journal_record)
+    history = [canonicalize(entry) for entry in entries]
+    history_path.write_text("\n".join(history) + "\n", encoding="utf-8")
+    return root
+
+
+def test_exact_eir_legacy_receipt_recovery_preserves_bytes_and_continues_execution(tmp_path):
+    root = _copy_eir_legacy_fixture(tmp_path)
+    receipt_path = root / "runtime" / "receipts" / "receipt-repair-apply-5f2179a85d9f23916907.json"
+    legacy_bytes = receipt_path.read_bytes()
+    legacy = json.loads(legacy_bytes)
+    assert "attempt_id" not in legacy
+    assert legacy["receipt_id"] == "receipt-repair-apply-5f2179a85d9f23916907"
+    assert legacy["source_digest"] == "5f2179a85d9f23916907f674631cf07b49c136845e8637bef90be5ba67253a02"
+    assert legacy["result"]["plan_digest"] == "ce37aa1abaa7854010cebb2e2af5ed041a958bfff975a643f8ca5362482ff19b"
+
+    report = repair_check(root)
+    assert report["source_valid"] is True
+    plan = repair_fill_plan(root, report, authorized_root=root.parent)
+    assert [item["action"] for item in plan["write_set"]] == ["rebuild-index"]
+    dry_run = repair_dry_run(root, plan, plan["plan_digest"])
+    assert dry_run["code"] == "OK"
+    assert dry_run["write_set"] == plan["write_set"]
+
+    # The copied fixture is already a canonical, dispatched recovery state;
+    # do not bootstrap over its unresolved journal and marker.
+    result = apply(GuardedMutationService(root), plan, name="eir-legacy-repair")
+    assert result["code"] == "OK"
+    assert result["mutation_applied"] is True
+    assert result["readback"] is True
+    assert receipt_path.read_bytes() == legacy_bytes
+    assert "attempt_id" not in result["receipt"]
+    assert not (root / "needs_recovery.json").exists()
+    assert not (root / ".mutation-journal.json").exists()
+    assert hashlib.sha256((root / "output" / "analysis.md").read_bytes()).hexdigest() == (
+        "91a024fc6f8d1ff55b3f44a9542bd54cd46e00bd23de76fcb7889e6790d6d000"
+    )
+
+    runtime = readback_runtime(root)
+    attempt_id = runtime["state"]["attempt_id"]
+    execution_actor = actor("eir-execution")
+    report_digest = content_digest((root / "output" / "analysis.md").read_bytes())
+    evidence = [{
+        "evidence_id": "eir-legacy-report",
+        "task_id": runtime["contract"]["task_id"],
+        "step_id": "L2-1-source-contract-analysis",
+        "epoch": 0,
+        "kind": "readback",
+        "path": "output/analysis.md",
+        "digest": report_digest,
+        "readback_digest": report_digest,
+    }]
+    execution = GuardedMutationService(root).execution_record(
+        "SUCCEEDED", actor=execution_actor, attempt_id=attempt_id,
+        result_id="eir-legacy-execution", evidence=evidence,
+    )
+    assert execution["state"]["execution_state"] == "SUCCEEDED"
+    assert execution["receipt"]["attempt_id"] == "attempt-7d3b70c0e2d32efd600a1b5c"
+    assert readback_runtime(root)["state"]["execution_state"] == "SUCCEEDED"
+
+
+@pytest.mark.parametrize("variant", ["receipt", "attempt", "context"])
+def test_exact_eir_legacy_changed_binding_is_zero_write(tmp_path, variant):
+    root = _copy_eir_legacy_fixture(tmp_path)
+    receipt_path = root / "runtime" / "receipts" / "receipt-repair-apply-5f2179a85d9f23916907.json"
+    if variant == "receipt":
+        value = json.loads(receipt_path.read_text(encoding="utf-8"))
+        value["result"]["plan_digest"] = "0" * 64
+        unsigned = {key: item for key, item in value.items() if key not in {"digest", "readback_digest"}}
+        value["digest"] = content_digest(unsigned)
+        value["readback_digest"] = value["digest"]
+        receipt_path.write_text(canonicalize(value) + "\n", encoding="utf-8")
+    elif variant == "attempt":
+        events_path = root / "runtime" / "state" / "events.jsonl"
+        event = json.loads(events_path.read_text(encoding="utf-8").splitlines()[1])
+        event["payload"]["attempt"]["attempt_id"] = "attempt-forged"
+        event["payload"]["attempt_id"] = "attempt-forged"
+        events_path.write_text(
+            events_path.read_text(encoding="utf-8").splitlines()[0] + "\n"
+            + canonicalize(event) + "\n", encoding="utf-8",
+        )
+    else:
+        journal_path = root / ".mutation-journal.json"
+        journal = json.loads(journal_path.read_text(encoding="utf-8"))
+        journal["root"] = str(root.parent / "forged-root")
+        journal_path.write_text(canonicalize(journal) + "\n", encoding="utf-8")
+
+    before = snapshot(root)
+    plan = repair_fill_plan(root, authorized_root=root.parent)
+    assert plan["write_set"] == []
+    assert plan["system_set"] == []
+    assert snapshot(root) == before
+
+
 @pytest.mark.parametrize("kind", ["bad-digest", "unknown-action", "external-action", "symlink-action"])
 def test_invalid_plan_is_zero_ordinary_writes(tmp_path, kind):
     root = tmp_path / "task"

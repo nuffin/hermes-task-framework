@@ -1,0 +1,112 @@
+schema: "task-contract"
+version: "v1"
+task_id: "20261129-204104.binding-l2-1-source-contract-analysis"
+title: "L2-1-source-contract-analysis"
+description: "固化 binding self-heal、SalesProfile/ExternalStaffIdentity/手机号解析、report preflight 及 Web 消费端的当前契约和最小修复边界。"
+execution_state: "PENDING"
+acceptance_state: "PENDING"
+epoch: 0
+auto_complete: false
+execution_profile: "fast"
+review_rounds: 0
+final_review: true
+steps: []
+metadata:
+  proposal_id: "L2-1-source-contract-analysis"
+  proposal_type: "read-only-analysis"
+  goal: "固化 binding self-heal、SalesProfile/ExternalStaffIdentity/手机号解析、report preflight 及 Web 消费端的当前契约和最小修复边界。"
+  in_scope: ["Agents src/app/api/v1/sales_health_platform.py:143-175,390-492,647-773","Agents src/app/services/crm_aggregate.py:516-583,967-1069","Agents src/app/services/sales_profile_auto_provision.py:198-260","Agents src/app/services/binding_reconciliation.py:53-169","Agents tests/test_sales_health_platform_binding_autoprovision.py","Agents tests/test_sales_health_platform_auto_provision_api.py","Agents tests/test_crm_report_wiring.py","Web src/api/healthPlatform.ts:37-107,262-321","Web src/pages/sales/hooks/useHealthBindingHint.ts:1-48","Web src/pages/sales/hooks/useReportPrefetch.ts:20-128","Web src/pages/sales/components/CustomerWellnessReportList.tsx:136-165","Web src/pages/sales/components/HealthBindingNotice.test.tsx:1-295"]
+  out_of_scope: ["任何代码修改","任何测试执行","binding-status/ensure 调用","DP provider、SSH、DB、browser、部署、任务状态写入"]
+  allowed_paths_repos: ["只读 /home/hauzer/studio/hermes/works/eir/repos/active-health-agents","只读 /home/hauzer/studio/hermes/works/eir/repos/active-health-web","报告仅可写入当前子任务 output/L2-1-source-contract-analysis/"]
+  done_when: "输出一份带 repository-relative path 与行号/函数名的 contract matrix，明确 status=missing/error、prefetch reason、provider-before-local-persist、身份/手机号 fail-closed 语义，并列出实现叶不得扩大范围的决策。"
+  acceptance_command: "输出一份带 repository-relative path 与行号/函数名的 contract matrix，明确 status=missing/error、prefetch reason、provider-before-local-persist、身份/手机号 fail-closed 语义，并列出实现叶不得扩大范围的决策。"
+  evidence_required: ["源文件路径与行范围","Agents/Web HEAD、origin/develop、status 读回","output/L2-1-source-contract-analysis/analysis.md 非空"]
+  max_duration_leaf_bound: "≤5分钟"
+  max_L2_duration: 300
+  max_iterations_calls:
+    max_calls: 18
+    max_rounds: 1
+  direct_leaf_list_count: "1 个 direct L2 leaf；本 proposal 是 4 个 direct leaves 之一，禁止递归委托。"
+  handoff_path: "完成后将 analysis.md、源 revision/status 和未决契约项交回当前 L1，再由 L1 交给 L0；不创建后续 child。"
+  authority: "仅可记录观察事实、解释边界和建议；不能决定跨仓 API 契约，不能修改代码或任务状态。"
+  side_effects: "只读源码/git；允许写当前子任务 output 下的分析文件；禁止远程写入、业务数据写入和 provider 请求。"
+  identity:
+    actor: "当前 L1 子任务会话"
+    repository_scope: ["active-health-agents","active-health-web"]
+    task_id: "20261129-204104.binding-self-heal-and-report-refresh"
+  owner: "当前 L1；canonical task-framework 仍拥有任务状态、receipt、projection、readback。"
+  scope:
+    target: "binding-status/ensure_customer_binding/report preflight/identity resolution/Web consumer contract"
+    cas: "Agents a1d29d4f7fdb8d758766728c511caf122798116d; Web 3719154cf4315fc43b5da79f0ba8bdaa4fe4be91"
+    source_state: "read-only current develop-equivalent checkouts"
+  exact_target: "output/L2-1-source-contract-analysis/analysis.md"
+  cas: "源仓 HEAD 必须仍分别等于上述两个 SHA；写入前后不得修改源码仓状态。"
+  proposal: "先完成源码契约矩阵，再作为 L2-2/L2-3 的预消化输入；若发现需要新增 API 语义或跨仓架构决策，停止并上报 L0。"
+  confirmation: "PENDING_L0_CONFIRMATION；proposal digest/actor/time 尚未绑定。"
+  invalidation: "任一 source SHA、路径、契约、输出路径、预算、权限或副作用边界变化都使本 proposal 失效，需重新确认。"
+  runtime_binding:
+    process: "2081222（当前 canonical child runtime readback）"
+    session: "20261129_202052_6352f1"
+    dispatch: "PENDING_L0_CONFIRMATION_AND_CANONICAL_L2_CREATE"
+    provider: "openai-codex"
+    model: "gpt-6-sol-900k"
+    resolver: "task-framework-v1"
+    attempt: "PENDING_CANONICAL_L2_CREATE"
+    epoch: 0
+    receipt: "PENDING_CANONICAL_L2_CREATE；现有 receipt-a61cf8ebd900c8fe2497 仅为 L1 child-create"
+    readback: "PENDING_CANONICAL_L2_CREATE"
+  source_session: null
+  source_message_id: null
+  source_proposal:
+    id: "L2-1-source-contract-analysis"
+    type: "read-only-analysis"
+    Goal: "固化 binding self-heal、SalesProfile/ExternalStaffIdentity/手机号解析、report preflight 及 Web 消费端的当前契约和最小修复边界。"
+    IN_SCOPE: ["Agents src/app/api/v1/sales_health_platform.py:143-175,390-492,647-773","Agents src/app/services/crm_aggregate.py:516-583,967-1069","Agents src/app/services/sales_profile_auto_provision.py:198-260","Agents src/app/services/binding_reconciliation.py:53-169","Agents tests/test_sales_health_platform_binding_autoprovision.py","Agents tests/test_sales_health_platform_auto_provision_api.py","Agents tests/test_crm_report_wiring.py","Web src/api/healthPlatform.ts:37-107,262-321","Web src/pages/sales/hooks/useHealthBindingHint.ts:1-48","Web src/pages/sales/hooks/useReportPrefetch.ts:20-128","Web src/pages/sales/components/CustomerWellnessReportList.tsx:136-165","Web src/pages/sales/components/HealthBindingNotice.test.tsx:1-295"]
+    OUT_OF_SCOPE: ["任何代码修改","任何测试执行","binding-status/ensure 调用","DP provider、SSH、DB、browser、部署、任务状态写入"]
+    allowed_paths_repos: ["只读 /home/hauzer/studio/hermes/works/eir/repos/active-health-agents","只读 /home/hauzer/studio/hermes/works/eir/repos/active-health-web","报告仅可写入当前子任务 output/L2-1-source-contract-analysis/"]
+    DONE_WHEN: "输出一份带 repository-relative path 与行号/函数名的 contract matrix，明确 status=missing/error、prefetch reason、provider-before-local-persist、身份/手机号 fail-closed 语义，并列出实现叶不得扩大范围的决策。"
+    evidence_required: ["源文件路径与行范围","Agents/Web HEAD、origin/develop、status 读回","output/L2-1-source-contract-analysis/analysis.md 非空"]
+    max_duration_leaf_bound: "≤5分钟"
+    max_L2_duration: 300
+    max_iterations_calls:
+      max_calls: 18
+      max_rounds: 1
+    direct_leaf_list_count: "1 个 direct L2 leaf；本 proposal 是 4 个 direct leaves 之一，禁止递归委托。"
+    handoff_path: "完成后将 analysis.md、源 revision/status 和未决契约项交回当前 L1，再由 L1 交给 L0；不创建后续 child。"
+    authority: "仅可记录观察事实、解释边界和建议；不能决定跨仓 API 契约，不能修改代码或任务状态。"
+    side_effects: "只读源码/git；允许写当前子任务 output 下的分析文件；禁止远程写入、业务数据写入和 provider 请求。"
+    identity:
+      actor: "当前 L1 子任务会话"
+      repository_scope: ["active-health-agents","active-health-web"]
+      task_id: "20261129-204104.binding-self-heal-and-report-refresh"
+    owner: "当前 L1；canonical task-framework 仍拥有任务状态、receipt、projection、readback。"
+    scope:
+      target: "binding-status/ensure_customer_binding/report preflight/identity resolution/Web consumer contract"
+      cas: "Agents a1d29d4f7fdb8d758766728c511caf122798116d; Web 3719154cf4315fc43b5da79f0ba8bdaa4fe4be91"
+      source_state: "read-only current develop-equivalent checkouts"
+    confirmation: "PENDING_L0_CONFIRMATION；proposal digest/actor/time 尚未绑定。"
+    invalidation: "任一 source SHA、路径、契约、输出路径、预算、权限或副作用边界变化都使本 proposal 失效，需重新确认。"
+    exact_target: "output/L2-1-source-contract-analysis/analysis.md"
+    cas: "源仓 HEAD 必须仍分别等于上述两个 SHA；写入前后不得修改源码仓状态。"
+    proposal: "先完成源码契约矩阵，再作为 L2-2/L2-3 的预消化输入；若发现需要新增 API 语义或跨仓架构决策，停止并上报 L0。"
+    runtime_binding:
+      process: "2081222（当前 canonical child runtime readback）"
+      session: "20261129_202052_6352f1"
+      dispatch: "PENDING_L0_CONFIRMATION_AND_CANONICAL_L2_CREATE"
+      provider: "openai-codex"
+      model: "gpt-6-sol-900k"
+      resolver: "task-framework-v1"
+      attempt: "PENDING_CANONICAL_L2_CREATE"
+      epoch: 0
+      receipt: "PENDING_CANONICAL_L2_CREATE；现有 receipt-a61cf8ebd900c8fe2497 仅为 L1 child-create"
+      readback: "PENDING_CANONICAL_L2_CREATE"
+budget:
+  seconds: 300
+  rounds: 1
+  max_calls: 18
+parent_task_id: "20261129-204104.binding-self-heal-and-report-refresh"
+parent_root_relpath: "20261129-204104.eir-dp-binding-audit-hardening/subtasks/child-20261129-204104.binding-self-heal-and-report-refresh-7fa076"
+parent_link_id: "child-link-c2b98367c019e471a18357ab"
+parent_epoch: 0
+parent_revision: 1
+depth: 2
