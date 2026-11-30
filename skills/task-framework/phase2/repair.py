@@ -819,12 +819,7 @@ def _apply_plan(
                             attempt_id=attempt_id,
                             task_id=snapshot["contract"]["task_id"],
                             state=snapshot["state"],
-                            replay_context={
-                                **_legacy_repair_receipt_context(
-                                    root, _recovery_history_readback(root),
-                                ),
-                                "contexts": [],
-                            },
+                            replay_context=replay_context,
                             root=root,
                         )
                     ):

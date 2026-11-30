@@ -528,28 +528,33 @@ def _copy_eir_legacy_fixture(tmp_path: Path) -> Path:
         json.loads(line)
         for line in history_path.read_text(encoding="utf-8").splitlines()
     ]
+    original_raw = {}
+    for entry in entries:
+        raw = base64.b64decode(entry["raw_base64"], validate=True)
+        assert entry["raw_digest"] == content_digest(raw)
+        assert json.loads(raw.decode("utf-8")) == entry["record"]
+        assert entry["record_digest"] == content_digest(entry["record"])
+        original_raw[entry["sequence"]] = {
+            "raw_base64": entry["raw_base64"],
+            "raw_digest": entry["raw_digest"],
+            "record_digest": entry["record_digest"],
+        }
+
+    path_bound_sequences = set()
     for entry in entries:
         record = entry.get("record")
         if isinstance(record, dict) and "root" in record:
+            path_bound_sequences.add(entry["sequence"])
             record["root"] = str(root)
             raw = (canonicalize(record) + "\n").encode("utf-8")
             entry["raw_base64"] = base64.b64encode(raw).decode("ascii")
             entry["raw_digest"] = content_digest(raw)
             entry["record_digest"] = content_digest(record)
+    assert path_bound_sequences == {1, 4}
     journal_record = next(
-        entry.get("record") for entry in entries
-        if entry.get("sequence") == 4 and isinstance(entry.get("record"), dict)
+        entry["record"] for entry in entries
+        if entry["sequence"] == 4 and isinstance(entry.get("record"), dict)
     )
-    # Re-serialize every recorded raw value after rebinding the copied root;
-    # the phase=written record's predecessor digests must bind those final
-    # bytes, not the source fixture's path-bound bytes.
-    for entry in entries:
-        record = entry.get("record")
-        if isinstance(record, dict):
-            raw = (canonicalize(record) + "\n").encode("utf-8")
-            entry["raw_base64"] = base64.b64encode(raw).decode("ascii")
-            entry["raw_digest"] = content_digest(raw)
-            entry["record_digest"] = content_digest(record)
     journal_record["previous_journal_digest"] = next(
         entry["raw_digest"] for entry in entries if entry.get("sequence") == 1
     )
@@ -561,6 +566,16 @@ def _copy_eir_legacy_fixture(tmp_path: Path) -> Path:
     written_entry["raw_base64"] = base64.b64encode(raw).decode("ascii")
     written_entry["raw_digest"] = content_digest(raw)
     written_entry["record_digest"] = content_digest(journal_record)
+    for entry in entries:
+        if entry["sequence"] not in path_bound_sequences:
+            assert {
+                key: entry[key]
+                for key in ("raw_base64", "raw_digest", "record_digest")
+            } == original_raw[entry["sequence"]]
+        decoded = base64.b64decode(entry["raw_base64"], validate=True)
+        assert entry["raw_digest"] == content_digest(decoded)
+        assert json.loads(decoded.decode("utf-8")) == entry["record"]
+        assert entry["record_digest"] == content_digest(entry["record"])
     history = [canonicalize(entry) for entry in entries]
     history_path.write_text("\n".join(history) + "\n", encoding="utf-8")
     return root
