@@ -1,7 +1,7 @@
 """Leaf tests for the legacy upgrade source-capture function split.
 
 Each leaf of the source-capture design owns one section of this file.
-This commit carries the Leaf 01 and Leaf 02 sections.
+This commit carries the Leaf 01, Leaf 02, and Leaf 03 sections.
 """
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ def load_legacy_upgrade():
 legacy_upgrade = load_legacy_upgrade()
 normalize_relative_path = legacy_upgrade.normalize_relative_path
 resolve_authorized_task_root = legacy_upgrade.resolve_authorized_task_root
+validate_source_spec = legacy_upgrade.validate_source_spec
 
 
 # Leaf 01 — normalize_relative_path
@@ -430,3 +431,393 @@ def test_leaf02_root_code_family_is_closed():
     )
     assert legacy_upgrade.ROOT_OUTSIDE_AUTHORIZED == "ROOT_OUTSIDE_AUTHORIZED"
     assert legacy_upgrade._ROOT_FAILURE_CODES == _ROOT_CODES
+
+
+# Leaf 03 — validate_source_spec
+
+
+_SOURCE_CATEGORIES = (
+    "task-document",
+    "step-brief",
+    "completion-claim",
+    "output-manifest",
+)
+
+_INVALID_CODE = "INVALID_SOURCE_SPEC"
+
+
+def _assert_spec_failure(failure) -> None:
+    assert isinstance(failure, dict)
+    assert set(failure) == {"code", "message", "context"}
+    assert failure["code"] == _INVALID_CODE
+    assert isinstance(failure["message"], str) and failure["message"]
+    assert failure["context"] is None or isinstance(failure["context"], dict)
+
+
+def _assert_path_escape_failure(failure) -> None:
+    assert isinstance(failure, dict)
+    assert set(failure) == {"code", "message", "context"}
+    assert failure["code"] == "PATH_ESCAPE"
+    assert isinstance(failure["message"], str) and failure["message"]
+    assert failure["context"] is None or isinstance(failure["context"], dict)
+
+
+def test_leaf03_string_entry_defaults_to_task_document():
+    specs, failure = validate_source_spec(["TASK.md"])
+    assert failure is None
+    assert specs == [
+        {"path": "TASK.md", "category": "task-document", "reason": None, "secret_like": None}
+    ]
+
+
+def test_leaf03_mapping_preserves_explicit_category_and_reason():
+    specs, failure = validate_source_spec(
+        [{"path": "briefs/leaf.md", "category": "step-brief", "reason": "why"}]
+    )
+    assert failure is None
+    assert specs == [
+        {
+            "path": "briefs/leaf.md",
+            "category": "step-brief",
+            "reason": "why",
+            "secret_like": None,
+        }
+    ]
+
+
+def test_leaf03_mapping_without_category_defaults_to_task_document():
+    specs, failure = validate_source_spec([{"path": "docs/TASK.md"}])
+    assert failure is None
+    assert specs[0]["category"] == "task-document"
+
+
+@pytest.mark.parametrize("secret_like", [True, False])
+def test_leaf03_explicit_secret_like_bools_accepted(secret_like):
+    # The path intentionally does not exist: acceptance must not touch it.
+    specs, failure = validate_source_spec(
+        [{"path": "never/lstat/ed.md", "secret_like": secret_like}]
+    )
+    assert failure is None
+    assert specs[0]["secret_like"] is secret_like
+
+
+def test_leaf03_path_normalization_removes_dot_components():
+    specs, failure = validate_source_spec(["./a/./b.md", "c//d.md"])
+    assert failure is None
+    assert [spec["path"] for spec in specs] == ["a/b.md", "c/d.md"]
+
+
+def test_leaf03_path_normalization_deduplicates_after_normalization():
+    # Same normalized path supplied twice is a duplicate refusal, not two specs.
+    specs, failure = validate_source_spec(["a/b.md", "./a/./b.md"])
+    assert specs is None
+    assert failure is not None
+    _assert_spec_failure(failure)
+
+
+@pytest.mark.parametrize("category", _SOURCE_CATEGORIES)
+def test_leaf03_all_allowlisted_categories_accepted(category):
+    specs, failure = validate_source_spec(
+        [{"path": "x.md", "category": category}]
+    )
+    assert failure is None
+    assert specs[0]["category"] == category
+
+
+@pytest.mark.parametrize(
+    "category", ["TASK-DOCUMENT", "", "secret", "manifest", "task_document", 5, None]
+)
+def test_leaf03_unknown_category_refuses(category):
+    specs, failure = validate_source_spec([{"path": "x.md", "category": category}])
+    assert specs is None
+    assert failure is not None
+    _assert_spec_failure(failure)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"category": "step-brief"},
+        {"reason": "why"},
+        {"secret_like": True},
+        {},
+    ],
+)
+def test_leaf03_missing_path_refuses(entry):
+    specs, failure = validate_source_spec([entry])
+    assert specs is None
+    assert failure is not None
+    _assert_spec_failure(failure)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        12,
+        3.5,
+        None,
+        b"TASK.md",
+        ["TASK.md"],
+        ("TASK.md",),
+        object(),
+        True,
+        False,
+    ],
+)
+def test_leaf03_non_string_non_mapping_entry_refuses(entry):
+    specs, failure = validate_source_spec([entry])
+    assert specs is None
+    assert failure is not None
+    _assert_spec_failure(failure)
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        ["a.md", "a.md"],
+        ["a/b.md", "./a/./b.md"],
+        ["a/b.md", "a//b.md"],
+        [{"path": "a.md"}, "a.md"],
+        ["x.md", "y.md", "x.md"],
+    ],
+)
+def test_leaf03_duplicate_normalized_paths_refuse(entries):
+    specs, failure = validate_source_spec(entries)
+    assert specs is None
+    assert failure is not None
+    _assert_spec_failure(failure)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "input",
+        "input/",
+        "input/x.md",
+        "./input/x.md",
+        "input/sub/deeper/y.md",
+        "upgrade-source",
+        "upgrade-source/",
+        "upgrade-source/g1/file.md",
+        "./upgrade-source/g1",
+    ],
+)
+def test_leaf03_input_and_upgrade_source_paths_refuse(path):
+    specs, failure = validate_source_spec([path])
+    assert specs is None
+    assert failure is not None
+    _assert_spec_failure(failure)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/abs/path.md",
+        "//abs/path.md",
+        "../esc.md",
+        "..",
+        "a/../../b.md",
+        "\x00",
+        "a/\x00b.md",
+        "   ",
+        "",
+        ".",
+        "./",
+    ],
+)
+def test_leaf03_path_escape_refusals_propagate_path_escape(path):
+    specs, failure = validate_source_spec([path])
+    assert specs is None
+    assert failure is not None
+    _assert_path_escape_failure(failure)
+
+
+def test_leaf03_mapping_path_escape_refuses_with_path_escape():
+    specs, failure = validate_source_spec([{"path": "/abs/path.md"}])
+    assert specs is None
+    assert failure is not None
+    _assert_path_escape_failure(failure)
+
+
+@pytest.mark.parametrize(
+    "secret_like", ["true", "yes", 1, 0, None, [True], {"x": True}]
+)
+def test_leaf03_non_bool_secret_like_refuses(secret_like):
+    specs, failure = validate_source_spec(
+        [{"path": "x.md", "secret_like": secret_like}]
+    )
+    assert specs is None
+    assert failure is not None
+    _assert_spec_failure(failure)
+
+
+@pytest.mark.parametrize("reason", [5, None, 1.5, ["why"], {"why": "x"}, b"why"])
+def test_leaf03_non_string_reason_refuses(reason):
+    specs, failure = validate_source_spec([{"path": "x.md", "reason": reason}])
+    assert specs is None
+    assert failure is not None
+    _assert_spec_failure(failure)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"path": "x.md", "extra": 1},
+        {"path": "x.md", "sha256": "…"},
+        {"path": "x.md", "category": "step-brief", "note": "n"},
+        {"secret_like": True, "path": "x.md", "tags": []},
+        {"path": "x.md", "reason": "r", "size": 3},
+    ],
+)
+def test_leaf03_unknown_mapping_key_refuses(entry):
+    specs, failure = validate_source_spec([entry])
+    assert specs is None
+    assert failure is not None
+    _assert_spec_failure(failure)
+
+
+def test_leaf03_accepted_result_has_exactly_four_keys_and_preserves_order():
+    entries = [
+        "z.md",
+        {"path": "a/f.md", "category": "completion-claim"},
+        {"path": "m.md", "reason": "manifest"},
+        {"path": "q.md", "secret_like": False},
+        "b/c.md",
+    ]
+    specs, failure = validate_source_spec(entries)
+    assert failure is None
+    assert specs is not None
+    assert len(specs) == 5
+    assert [spec["path"] for spec in specs] == [
+        "z.md",
+        "a/f.md",
+        "m.md",
+        "q.md",
+        "b/c.md",
+    ]
+    for spec in specs:
+        assert set(spec) == {"path", "category", "reason", "secret_like"}
+        assert isinstance(spec["path"], str)
+        assert spec["category"] in _SOURCE_CATEGORIES
+        assert spec["reason"] is None or isinstance(spec["reason"], str)
+        assert spec["secret_like"] is None or isinstance(spec["secret_like"], bool)
+    assert specs[1]["category"] == "completion-claim"
+    assert specs[2]["reason"] == "manifest"
+    assert specs[3]["secret_like"] is False
+    # Distinct paths stay distinct; nothing is de-duplicated away.
+    assert len({spec["path"] for spec in specs}) == 5
+
+
+def test_leaf03_empty_source_list_succeeds_with_empty_ordered_specs():
+    specs, failure = validate_source_spec([])
+    assert failure is None
+    assert specs == []
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        ["a.md", {"path": "b.md", "category": "nope"}],
+        ["a.md", "input/b.md"],
+        ["a.md", "a.md"],
+        ["a.md", {"path": "b.md", "secret_like": "yes"}],
+        ["a.md", {"path": "b.md", "reason": 5}],
+        ["a.md", 12],
+        ["a.md", {"path": "/abs"}],
+    ],
+)
+def test_leaf03_refusal_returns_no_partial_list(entries):
+    specs, failure = validate_source_spec(entries)
+    assert specs is None
+    assert failure is not None
+    assert failure["code"] in (_INVALID_CODE, "PATH_ESCAPE")
+    if failure["code"] == _INVALID_CODE:
+        _assert_spec_failure(failure)
+    else:
+        _assert_path_escape_failure(failure)
+
+
+def test_leaf03_accepts_non_list_sequences_and_mapping_types():
+    specs, failure = validate_source_spec(("a.md", {"path": "b.md"}))
+    assert failure is None
+    assert [spec["path"] for spec in specs] == ["a.md", "b.md"]
+
+
+def test_leaf03_does_not_mutate_caller_input_mapping():
+    entry = {"path": "./a/./b.md", "category": "step-brief", "reason": "r"}
+    before = dict(entry)
+    specs, failure = validate_source_spec([entry])
+    assert failure is None
+    assert entry == before
+    assert set(entry) == {"path", "category", "reason"}
+    assert entry["path"] == "./a/./b.md"
+
+
+def test_leaf03_rejects_scalar_source_files_container():
+    for container in ("a.md", b"a.md", {"path": "a.md"}, None):
+        specs, failure = validate_source_spec(container)
+        assert specs is None
+        assert failure is not None
+        _assert_spec_failure(failure)
+
+
+def test_leaf03_reason_code_family_is_closed():
+    assert legacy_upgrade.INVALID_SOURCE_SPEC == "INVALID_SOURCE_SPEC"
+    assert legacy_upgrade._SOURCE_CATEGORIES == frozenset(_SOURCE_CATEGORIES)
+    assert legacy_upgrade._DEFAULT_SOURCE_CATEGORY == "task-document"
+
+
+def test_leaf03_performs_no_filesystem_access(monkeypatch):
+    """Leaf 03 must never touch the filesystem on accept or refusal paths."""
+    forbidden = (
+        "os.stat",
+        "os.lstat",
+        "os.readlink",
+        "os.mkdir",
+        "os.makedirs",
+        "os.open",
+        "os.scandir",
+        "os.walk",
+        "pathlib.Path.exists",
+        "pathlib.Path.is_file",
+        "pathlib.Path.is_dir",
+        "pathlib.Path.is_symlink",
+        "pathlib.Path.resolve",
+        "pathlib.Path.stat",
+        "pathlib.Path.lstat",
+        "pathlib.Path.read_bytes",
+        "pathlib.Path.open",
+        "builtins.open",
+    )
+    calls: list[str] = []
+    for target in forbidden:
+        monkeypatch.setattr(
+            target,
+            lambda *args, _target=target, **kwargs: calls.append(_target),
+            raising=False,
+        )
+    cases = (
+        # Acceptance cases.
+        ["TASK.md"],
+        ["./a/./b.md", "a//b.md"],
+        [{"path": "x.md", "category": "step-brief", "reason": "r"}],
+        [{"path": "y.md", "secret_like": True}],
+        ["z.md", {"path": "w.md", "reason": "why"}],
+        [],
+        # Refusal cases covering every INVALID_SOURCE_SPEC branch and the
+        # propagated PATH_ESCAPE branch.
+        [12],
+        [{"category": "step-brief"}],
+        [{"path": "x.md", "category": "bogus"}],
+        [{"path": "x.md", "reason": 5}],
+        [{"path": "x.md", "secret_like": "yes"}],
+        [{"path": "x.md", "extra": 1}],
+        ["a.md", "a.md"],
+        ["input", "input/x.md", "upgrade-source/g/f.md"],
+        ["/abs/x.md"],
+        ["../esc.md"],
+    )
+    for case in cases:
+        specs, failure = validate_source_spec(case)
+        assert (specs is None) == (failure is not None)
+    assert calls == []

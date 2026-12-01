@@ -2,7 +2,7 @@
 
 This module implements the function-level split of the legacy upgrade
 source-capture pipeline.  Each leaf of the design adds exactly one function
-to this module; this commit carries Leaf 01 and Leaf 02.
+to this module; this commit carries Leaf 01, Leaf 02, and Leaf 03.
 
 Leaf 01 — ``normalize_relative_path``
     Pure normalization of exactly one caller-supplied path value into a
@@ -17,12 +17,19 @@ Leaf 02 — ``resolve_authorized_task_root``
     reason-code family shared by all later leaves.  No source-file
     inspection, no input scan, no generation creation, no writes of any
     kind.
+
+Leaf 03 — ``validate_source_spec``
+    Pure validation of the caller-supplied source list into ordered closed
+    ``SourceSpec`` records: category allowlist, path normalization via
+    Leaf 01, duplicate refusal, and ``input/``/``upgrade-source/``
+    exclusion.  No filesystem access, no source bytes, no secret
+    classification, no writes of any kind.
 """
 from __future__ import annotations
 
 import os
 import stat
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -55,6 +62,47 @@ _ROOT_FAILURE_CODES: frozenset[str] = frozenset(
         ROOT_OUTSIDE_AUTHORIZED,
     )
 )
+
+# Closed ``SourceSpec`` dict shape (design §2): {"path": str,
+# "category": str, "reason": str | None, "secret_like": bool | None}.
+SourceSpec = dict[str, Any]
+
+# Leaf 03 owns the single-member ``INVALID_SOURCE_SPEC`` reason code
+# (design §2, reason-code ownership rule).  No other code is defined or
+# emitted by this leaf; Leaf 01's ``PATH_ESCAPE`` is propagated unchanged.
+INVALID_SOURCE_SPEC = "INVALID_SOURCE_SPEC"
+
+# Leaf 01's documented refusal code for a ``None`` normalization return.
+# Leaf 03 does not own this code; it only propagates it verbatim.
+_PATH_ESCAPE = "PATH_ESCAPE"
+
+# The only categories a source spec may carry (design Leaf 03).
+_SOURCE_CATEGORIES: frozenset[str] = frozenset(
+    (
+        "task-document",
+        "step-brief",
+        "completion-claim",
+        "output-manifest",
+    )
+)
+
+# Default category for string entries and mappings without ``category``.
+_DEFAULT_SOURCE_CATEGORY = "task-document"
+
+# Closed set of keys a source-spec mapping may carry.
+_SOURCE_SPEC_KEYS: frozenset[str] = frozenset(
+    ("path", "category", "reason", "secret_like")
+)
+
+# Task-root-relative prefixes that are never valid capture sources: the
+# live input area (lstat-only) and the historical capture area.
+_EXCLUDED_PREFIXES: tuple[str, ...] = ("input", "upgrade-source")
+
+
+def _under_excluded_prefix(normalized: str) -> bool:
+    """True when ``normalized`` is an excluded top-level path or under it."""
+    parts = normalized.split("/")
+    return any(parts and parts[0] == prefix for prefix in _EXCLUDED_PREFIXES)
 
 
 def _failure(
@@ -261,3 +309,165 @@ def resolve_authorized_task_root(
             "authorized_roots": [str(path) for path in usable],
         },
     )
+
+
+def validate_source_spec(
+    source_files: Sequence[str | Mapping[str, Any]],
+) -> tuple[list[SourceSpec] | None, Failure | None]:
+    """Validate the caller-supplied source list into closed ``SourceSpec`` records.
+
+    Each entry is either:
+
+    * a plain ``str`` path (category defaults to ``task-document``); or
+    * a mapping with ``path`` (required), ``category`` (optional),
+      ``reason`` (optional ``str``), and ``secret_like`` (optional
+      ``bool``).  Unknown keys are refused: the input contract is closed
+      and nothing is silently copied or ignored.
+
+    For every accepted entry the path is normalized through Leaf 01's
+    ``normalize_relative_path`` (never by hand), the category is checked
+    against the closed allowlist, and a brand-new ``SourceSpec`` dict is
+    built with exactly the four closed keys.  Input order is preserved and
+    the caller's mappings are never mutated.
+
+    Refusals all return ``(None, Failure)`` — never a partial list — with
+    ``INVALID_SOURCE_SPEC`` for:
+
+    * a non-string, non-mapping entry;
+    * a mapping without (or with a non-string) ``path``;
+    * an unknown ``category``;
+    * a non-string ``reason``;
+    * a non-bool ``secret_like``;
+    * an unknown mapping key;
+    * a duplicate normalized path;
+    * a path equal to ``input`` or under ``input/``;
+    * a path equal to ``upgrade-source`` or under ``upgrade-source/``.
+
+    When ``normalize_relative_path`` itself refuses (absolute path, ``..``
+    component, NUL, empty, non-string), Leaf 01's documented
+    ``PATH_ESCAPE`` refusal is propagated unchanged — never renamed to
+    ``INVALID_SOURCE_SPEC``.
+
+    The function is pure: no stat, lstat, resolve, open, read, digest, or
+    any other filesystem access, and no secret classification (an explicit
+    ``secret_like`` override is copied verbatim and that is all).
+    """
+    if source_files is None or isinstance(source_files, (str, bytes, Mapping)):
+        return None, _failure(
+            INVALID_SOURCE_SPEC,
+            "source_files must be a sequence of str or mapping entries",
+        )
+    try:
+        entries = list(source_files)
+    except TypeError:
+        return None, _failure(
+            INVALID_SOURCE_SPEC,
+            "source_files must be an iterable of str or mapping entries",
+        )
+
+    specs: list[SourceSpec] = []
+    seen_paths: set[str] = set()
+    for index, entry in enumerate(entries):
+        if isinstance(entry, str):
+            raw_path: Any = entry
+            category: str = _DEFAULT_SOURCE_CATEGORY
+            reason: Any = None
+            secret_like: Any = None
+        elif isinstance(entry, Mapping):
+            keys = set(entry.keys())
+            unknown = keys - _SOURCE_SPEC_KEYS
+            if unknown:
+                return None, _failure(
+                    INVALID_SOURCE_SPEC,
+                    "source spec contains unknown keys",
+                    {
+                        "index": index,
+                        "unknown_keys": sorted(unknown),
+                        "allowed_keys": sorted(_SOURCE_SPEC_KEYS),
+                    },
+                )
+            if "path" not in keys:
+                return None, _failure(
+                    INVALID_SOURCE_SPEC,
+                    "source spec mapping requires a path",
+                    {"index": index},
+                )
+            raw_path = entry["path"]
+            if "category" in keys:
+                category = entry["category"]
+                if not isinstance(category, str) or not category:
+                    return None, _failure(
+                        INVALID_SOURCE_SPEC,
+                        "source spec category must be a non-empty string",
+                        {"index": index, "category": category},
+                    )
+                if category not in _SOURCE_CATEGORIES:
+                    return None, _failure(
+                        INVALID_SOURCE_SPEC,
+                        "source spec category is not in the allowlist",
+                        {
+                            "index": index,
+                            "category": category,
+                            "allowed_categories": sorted(_SOURCE_CATEGORIES),
+                        },
+                    )
+            else:
+                category = _DEFAULT_SOURCE_CATEGORY
+            reason = entry.get("reason")
+            if "reason" in keys and not isinstance(reason, str):
+                return None, _failure(
+                    INVALID_SOURCE_SPEC,
+                    "source spec reason must be a string",
+                    {"index": index, "reason": reason},
+                )
+            secret_like = entry.get("secret_like")
+            if "secret_like" in keys and not isinstance(secret_like, bool):
+                return None, _failure(
+                    INVALID_SOURCE_SPEC,
+                    "source spec secret_like must be a bool",
+                    {"index": index, "secret_like": secret_like},
+                )
+        else:
+            return None, _failure(
+                INVALID_SOURCE_SPEC,
+                "source entry must be a str or a mapping",
+                {"index": index, "entry_type": type(entry).__name__},
+            )
+
+        # Path normalization is owned by Leaf 01 and used exactly as-is.
+        normalized = normalize_relative_path(raw_path)
+        if normalized is None:
+            # Leaf 01 refusal: propagate PATH_ESCAPE unchanged (design
+            # Leaf 03, reason-code ownership rule).
+            return None, _failure(
+                _PATH_ESCAPE,
+                "source path is not a safe task-root-relative path",
+                {"index": index, "path": raw_path},
+            )
+        if normalized in seen_paths:
+            return None, _failure(
+                INVALID_SOURCE_SPEC,
+                "duplicate normalized source path",
+                {"index": index, "path": normalized},
+            )
+        if _under_excluded_prefix(normalized):
+            return None, _failure(
+                INVALID_SOURCE_SPEC,
+                "source path is inside a reserved capture-excluded area",
+                {
+                    "index": index,
+                    "path": normalized,
+                    "excluded": list(_EXCLUDED_PREFIXES),
+                },
+            )
+
+        seen_paths.add(normalized)
+        specs.append(
+            {
+                "path": normalized,
+                "category": category,
+                "reason": reason,
+                "secret_like": secret_like,
+            }
+        )
+    return specs, None
