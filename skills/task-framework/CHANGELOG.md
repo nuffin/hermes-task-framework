@@ -1,5 +1,11 @@
 # Changelog — task-framework
 
+## 2026-12-02 01:01:12 — v1.5.1
+
+### feat: enforce admission in code and document operations
+- Added pre-write brief validation to `code-write` and `document-write` operations.
+- Required `INVALID_BRIEF` for malformed or incompatible operation briefs and `BLOCKED` only for valid external gates.
+
 ## 2026-12-02 00:57:31 — v1.5.0
 
 ### feat: execution-mode and brief admission

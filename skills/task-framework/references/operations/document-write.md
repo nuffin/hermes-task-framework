@@ -8,6 +8,17 @@
 - 技术需求文档 (TRD) — 技术约束、架构模式
 - 技术设计文档 — 代码怎么实现
 
+## Admission contract
+
+A document task must carry independent `execution_mode`, `brief_role`,
+`work_type`, and `assigned_level` fields. Validate the six legal combinations
+before creating a task, document artifact, receipt, event, or review record.
+Return `INVALID_BRIEF` with a stable reason code and exact field paths for
+malformed or incompatible values. Return `BLOCKED` only for a structurally
+valid brief waiting for confirmation, dependency, authority, budget, or
+external environment. Do not infer or silently repair missing or conflicting
+values.
+
 ## Four-Document Pattern
 
 For feature-level work, the user prefers a **four-document split** (an evolution of the original PRD+TRD pair):

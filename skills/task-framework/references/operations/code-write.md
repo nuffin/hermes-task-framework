@@ -2,6 +2,17 @@
 
 Implement a feature or fix in code, with tests.
 
+## Admission contract
+
+Before changing code, validate the incoming brief independently as
+`execution_mode`, `brief_role`, `work_type`, and `assigned_level`. Reject a
+malformed field, invalid mode/role/level combination, or unsupported
+work-type/role pair as `INVALID_BRIEF` with a stable reason code and exact field
+paths before creating a task, branch, receipt, event, or test artifact. Return
+`BLOCKED` only when the brief is structurally valid but waits for confirmation,
+dependency, authority, budget, or environment. Do not infer, normalize, or
+silently repair conflicting brief fields.
+
 ## Workflow
 
 1. **Understand the requirement** — read TASK.md, PRD/TRD, existing code patterns
