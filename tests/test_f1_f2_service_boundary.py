@@ -24,6 +24,9 @@ def contract():
 def step_entries():
     return [{"step_id": "s1", "title": "Execute boundary step",
              "objective": "execute the boundary step",
+             "execution_mode": "FLAT",
+             "brief_role": {"unit_kind": "deliverable", "terminal": True},
+             "work_type": "code", "assigned_level": "L1",
              "inputs": ["boundary contract"],
              "outputs": ["boundary result"],
              "acceptance": ["boundary result is readable"]}]

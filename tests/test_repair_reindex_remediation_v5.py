@@ -31,6 +31,9 @@ def contract(task_id: str = "v5-task") -> dict:
 def step_entries() -> list[dict]:
     return [{
         "step_id": "step-1", "title": "Step", "objective": "execute",
+        "execution_mode": "FLAT",
+        "brief_role": {"unit_kind": "deliverable", "terminal": True},
+        "work_type": "code", "assigned_level": "L1",
         "inputs": ["input"], "outputs": ["output"],
         "acceptance": ["output is readable"],
     }]

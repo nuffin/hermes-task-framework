@@ -29,7 +29,10 @@ class TaskIntegrityTests(unittest.TestCase):
         self.steps_file = self.tasks_root / "structured-steps.json"
         self.steps_file.write_text(json.dumps([{
             "step_id": "step-1", "title": "Integrity step",
-            "objective": "exercise task artifact integrity", "inputs": ["integrity fixture"],
+            "objective": "exercise task artifact integrity", "execution_mode": "FLAT",
+            "brief_role": {"unit_kind": "deliverable", "terminal": True},
+            "work_type": "code", "assigned_level": "L1",
+            "inputs": ["integrity fixture"],
             "outputs": ["integrity result"], "acceptance": ["integrity result is readable"],
         }]))
         subprocess.run(

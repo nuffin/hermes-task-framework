@@ -29,6 +29,9 @@ def contract():
 def step_entries():
     return [{"step_id": "step-1", "title": "Execute remediation step",
              "objective": "execute the remediation step",
+             "execution_mode": "FLAT",
+             "brief_role": {"unit_kind": "deliverable", "terminal": True},
+             "work_type": "code", "assigned_level": "L1",
              "inputs": ["remediation contract"],
              "outputs": ["remediation result"],
              "acceptance": ["remediation result is readable"]}]

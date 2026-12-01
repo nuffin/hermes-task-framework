@@ -29,6 +29,9 @@ def contract():
 def step_entries():
     return [{"step_id": "s1", "title": "Execute mutation step",
              "objective": "execute the mutation step",
+             "execution_mode": "FLAT",
+             "brief_role": {"unit_kind": "deliverable", "terminal": True},
+             "work_type": "code", "assigned_level": "L1",
              "inputs": ["mutation contract"],
              "outputs": ["mutation result"],
              "acceptance": ["mutation result is readable"]}]

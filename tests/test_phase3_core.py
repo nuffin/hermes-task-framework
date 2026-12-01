@@ -32,6 +32,9 @@ def contract():
 def step_entries():
     return [{"step_id": "s1", "title": "Execute P3 step",
              "objective": "execute the P3 step",
+             "execution_mode": "FLAT",
+             "brief_role": {"unit_kind": "deliverable", "terminal": True},
+             "work_type": "code", "assigned_level": "L1",
              "inputs": ["P3 task contract"],
              "outputs": ["P3 execution result"],
              "acceptance": ["P3 execution result is readable"]}]

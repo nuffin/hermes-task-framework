@@ -31,6 +31,9 @@ def contract(**extra):
 def step_entries():
     return [{"step_id": "step-1", "title": "Execute requirement step",
              "objective": "execute the requirement step",
+             "execution_mode": "FLAT",
+             "brief_role": {"unit_kind": "deliverable", "terminal": True},
+             "work_type": "code", "assigned_level": "L1",
              "inputs": ["requirement contract"],
              "outputs": ["requirement result"],
              "acceptance": ["requirement result is readable"]}]

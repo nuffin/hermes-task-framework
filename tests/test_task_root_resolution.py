@@ -81,7 +81,10 @@ class TaskRootResolutionTests(unittest.TestCase):
             steps_file = Path(temp_dir).parent / "root-steps.json"
             steps_file.write_text(json.dumps([{"step_id": "step-1", "title": "Root step",
                                                "objective": "exercise root resolution",
-                                               "inputs": ["root input"], "outputs": ["root output"],
+             "execution_mode": "FLAT",
+             "brief_role": {"unit_kind": "deliverable", "terminal": True},
+             "work_type": "code", "assigned_level": "L1",
+             "inputs": ["root input"], "outputs": ["root output"],
                                                "acceptance": ["root output is readable"]}]))
             result = subprocess.run(
                 [sys.executable, str(SCRIPT), "create", "root-only-test", "--steps-file", str(steps_file),
@@ -109,7 +112,10 @@ class TaskRootResolutionTests(unittest.TestCase):
             steps_file = Path(temp_dir).parent / "duplicate-steps.json"
             steps_file.write_text(json.dumps([{"step_id": "step-1", "title": "Duplicate step",
                                                "objective": "exercise duplicate resolution",
-                                               "inputs": ["duplicate input"], "outputs": ["duplicate output"],
+             "execution_mode": "FLAT",
+             "brief_role": {"unit_kind": "deliverable", "terminal": True},
+             "work_type": "code", "assigned_level": "L1",
+             "inputs": ["duplicate input"], "outputs": ["duplicate output"],
                                                "acceptance": ["duplicate output is readable"]}]))
             first = subprocess.run(
                 [sys.executable, str(SCRIPT), "create", "duplicate-test", "--steps-file", str(steps_file),

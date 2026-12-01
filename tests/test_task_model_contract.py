@@ -26,7 +26,10 @@ class TaskModelContractTests(unittest.TestCase):
         steps_file = Path(env["HERMES_TASKS_ROOT"]).parent / "structured-steps.json"
         steps_file.write_text(json.dumps([{
             "step_id": "step-1", "title": "Model step",
-            "objective": "exercise model metadata capture", "inputs": ["model configuration"],
+            "objective": "exercise model metadata capture", "execution_mode": "FLAT",
+            "brief_role": {"unit_kind": "deliverable", "terminal": True},
+            "work_type": "code", "assigned_level": "L1",
+            "inputs": ["model configuration"],
             "outputs": ["captured metadata"], "acceptance": ["captured metadata is readable"],
         }]))
         subprocess.run(

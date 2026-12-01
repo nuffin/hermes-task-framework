@@ -39,6 +39,9 @@ def contract() -> dict:
 def step_entries() -> list[dict]:
     return [{"step_id": "step-1", "title": "Execute CLI contract step",
              "objective": "execute the CLI contract step",
+             "execution_mode": "FLAT",
+             "brief_role": {"unit_kind": "deliverable", "terminal": True},
+             "work_type": "code", "assigned_level": "L1",
              "inputs": ["CLI contract"],
              "outputs": ["CLI contract result"],
              "acceptance": ["CLI contract result is readable"]}]

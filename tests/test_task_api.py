@@ -29,7 +29,10 @@ class TaskApiTests(unittest.TestCase):
         self.steps_file = self.tasks_root / "structured-steps.json"
         self.steps_file.write_text(json.dumps([{
             "step_id": "step-1", "title": "API step",
-            "objective": "exercise the adapter API task", "inputs": ["API contract"],
+            "objective": "exercise the adapter API task", "execution_mode": "FLAT",
+            "brief_role": {"unit_kind": "deliverable", "terminal": True},
+            "work_type": "code", "assigned_level": "L1",
+            "inputs": ["API contract"],
             "outputs": ["API result"], "acceptance": ["API result is readable"],
         }]))
         subprocess.run(

@@ -25,6 +25,9 @@ def make_contract():
 def step_entries():
     return [{"step_id": "s1", "title": "Execute repair step",
              "objective": "execute the repair step",
+             "execution_mode": "FLAT",
+             "brief_role": {"unit_kind": "deliverable", "terminal": True},
+             "work_type": "code", "assigned_level": "L1",
              "inputs": ["repair contract"],
              "outputs": ["repair result"],
              "acceptance": ["repair result is readable"]}]

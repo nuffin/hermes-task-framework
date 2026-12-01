@@ -28,6 +28,9 @@ class TaskScopeBoundaryTests(unittest.TestCase):
         steps_file = root.parent / "scope-steps.json"
         steps_file.write_text(json.dumps([{"step_id": "step-1", "title": "Scope step",
                                            "objective": "exercise scope boundary reset",
+                                           "execution_mode": "FLAT",
+                                           "brief_role": {"unit_kind": "deliverable", "terminal": True},
+                                           "work_type": "code", "assigned_level": "L1",
                                            "inputs": ["scope input"], "outputs": ["scope output"],
                                            "acceptance": ["scope output is readable"]}]))
         subprocess.run(
