@@ -45,7 +45,7 @@ tags:
 - operations
 - logging
 - pdf
-version: 1.4.0
+version: 1.5.0
 ---
 
 # Task Framework
@@ -63,6 +63,38 @@ The entry point owns the compact contract below. Detailed, non-conflicting mater
 `task-contract.yaml` is the task contract source; `runtime/steps/STEP-ID/BRIEF.yaml` is the immutable brief for the concrete step identified by `STEP-ID`; and `runtime/state/events.jsonl` is the append-only canonical fact log. The guarded service owns accepted event appends and the reducer owns replay into projections. `runtime/state.yaml`, `TASK.md`, metadata, and `INDEX` are derived projections and are never fact sources. `TASK.md`, `TASKS.md`, README files, changelogs, and inbox views are projections or navigation surfaces unless a cited runtime contract explicitly says otherwise.
 
 For the authority table, receipt/readback binding, and fail-closed conflict behavior, load [canonical-runtime-contract.md](references/canonical-runtime-contract.md).
+
+## 2.1 Execution mode and brief admission
+
+Every task request must select exactly one `execution_mode` before task creation,
+child creation, dispatch, or runtime writes:
+
+- `DIRECT`: L0 completes a simple or one-shot bounded objective directly; no
+  child conversation or delegation task is created.
+- `FLAT`: L0 may create a durable parent task when needed and dispatch one
+  terminal L1 brief; L1 does not create L2.
+- `HIERARCHICAL`: L0 dispatches bounded L1 tracks. L1 may submit complete L2
+  proposals, but L0 confirms each proposal before child creation or dispatch.
+  L2 is terminal and cannot create L3 or deeper conversations.
+
+The public brief contract must carry independent fields:
+
+```yaml
+execution_mode: DIRECT | FLAT | HIERARCHICAL
+brief_role:
+  unit_kind: track | deliverable
+  terminal: true | false
+work_type: code | research | document | operations | review | release
+assigned_level: L1 | L2
+```
+
+The six confirmed combinations are the only valid non-DIRECT combinations. A
+malformed field, invalid combination, or work-type/role incompatibility must
+return `INVALID_BRIEF` with a stable reason code and exact field paths before a
+task, child, dispatch, receipt, or event write. A structurally valid brief
+waiting for confirmation, dependency, authority, budget, or environment returns
+`BLOCKED` with a specific reason code. The validator must not silently infer,
+normalize, repair, or downgrade a field.
 
 ## 3. Lifecycle overview
 

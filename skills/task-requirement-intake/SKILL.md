@@ -1,7 +1,7 @@
 ---
 name: task-requirement-intake
 description: Use when a user or execution finding needs bounded requirement clarification, scope control, acceptance criteria, dependency/risk capture, or a guarded handoff without promoting draft text into task runtime state.
-version: 1.1.0
+version: 1.2.0
 author: Hermes Agent
 license: MIT
 category: hermes
@@ -75,6 +75,8 @@ not simulate the result in a document.
 
 For each requirement, preserve a stable local identifier and these fields:
 
+- execution mode: `DIRECT`, `FLAT`, or `HIERARCHICAL`;
+- independent `brief_role`, `work_type`, and `assigned_level` fields;
 - source and observed evidence, including whether a statement is fact,
   hypothesis, proposal, or user-confirmed decision;
 - Problem Kernel: `objective`, `in-scope`, `non-goals`, `unchanged behavior`,
@@ -90,6 +92,16 @@ For each requirement, preserve a stable local identifier and these fields:
 A discussion document, TODO row, README, changelog, or checkbox may mirror this
 record for human navigation. It must not be used as a state transition,
 acceptance record, dispatch receipt, or completion proof.
+
+## Brief admission disposition
+
+Before task, child, dispatch, receipt, or runtime writes, validate
+`execution_mode`, `brief_role`, `work_type`, and `assigned_level`. A malformed
+field, invalid six-row combination, or unsupported work-type/role pair is
+`INVALID_BRIEF` with a stable reason code and exact field paths. A structurally
+valid requirement waiting for user/L0 confirmation, dependency, authority,
+budget, or environment is `BLOCKED`; it is not an invalid brief. Intake must
+not silently infer, normalize, or repair conflicting values.
 
 ## Acceptance criteria
 

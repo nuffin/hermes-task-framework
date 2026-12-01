@@ -1,7 +1,7 @@
 ---
 name: task-nested-subtask-lifecycle
 description: "Use when a related TODO needs a bounded child-task decision."
-version: 1.2.0
+version: 1.3.0
 author: Hermes Agent
 license: MIT
 category: hermes
@@ -42,6 +42,21 @@ requests retain the no-deeper-child guard; canonical requests use the same
 `child-create` operation and require the exact current confirmation marker for
 computed depth greater than one.
 
+## Execution mode and child admission
+
+Select exactly one mode before child creation:
+
+- `DIRECT`: L0 completes the bounded objective; no child task or child conversation.
+- `FLAT`: one terminal L1 task may execute; it cannot create L2.
+- `HIERARCHICAL`: L1 may propose a direct L2 child, but L0 confirms the complete
+  proposal before `child-create`; L2 is terminal and cannot create L3/deeper.
+
+The child brief must carry independent `execution_mode`, `brief_role`,
+`work_type`, and `assigned_level` fields. Invalid fields, unlisted combinations,
+or work-type/role conflicts return `INVALID_BRIEF` before child, receipt, event,
+or projection writes. A valid child waiting for confirmation, dependency,
+authority, budget, or environment returns `BLOCKED` with a reason code.
+
 ## Route before creation
 
 1. Read the parent contract and replayed event state. Treat the parent
@@ -71,14 +86,9 @@ contract's `parent_task_id` against the parent's canonical `task_id`; do not
 use a directory basename or `parent_hash` as runtime identity.
 
 The compatibility guard rejects a child that attempts to create a further
-child. Preserve that safety boundary for compatibility trees. Canonical
-`child-create` uses the same direct containment rule at every level, but a
-computed depth greater than one is permitted only with the exact current
-confirmation marker. Do not repair a legacy child by hand-moving it, editing
-metadata directly, calling an implicit index writer, performing legacy
-migration, or using destructive cleanup. Legacy children may be diagnosed
-through read-only/guarded plans or refused; migration and metadata-rewrite
-semantics remain `PENDING`/`UNKNOWN`.
+child. Preserve that safety boundary for compatibility trees. Canonical `child-create` may represent task-DAG nesting when the current contract
+explicitly authorizes it, but task-child depth never creates a deeper conversation
+level. All execution delegation remains L0→L1→optional L2; L2 cannot create L3.
 
 ## Context, outputs, and acceptance
 

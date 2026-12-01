@@ -53,11 +53,23 @@ Agent interpretation, lint output, recommendations, and summaries are
 non-authoritative: they cannot substitute for the user's confirmation or for
 the canonical contract, event, receipt, evidence, projection, or readback.
 
+### Brief admission before task creation or dispatch
+
+Validate `execution_mode`, `brief_role`, `work_type`, and `assigned_level` before
+any task, child, dispatch, receipt, or event write. A malformed field, invalid
+six-row combination, or unsupported work-type/role pair returns
+`INVALID_BRIEF` with a stable reason code and exact field paths. A structurally
+valid proposal waiting for user/L0 confirmation, dependency, authority, budget,
+or environment returns `BLOCKED`; it is not an invalid brief. The validator
+must not infer or silently rewrite missing or conflicting values.
+
 ### 1. First task creation: Task Understanding
 
 Before invoking the source-backed creation surface, ordinary dialogue must
 present a Task Understanding containing all of these fields:
 
+- execution mode: `DIRECT`, `FLAT`, or `HIERARCHICAL`;
+- `brief_role`, `work_type`, and `assigned_level` as independent fields;
 - objective and deliverable;
 - `IN_SCOPE` and `OUT_OF_SCOPE`/non-goals;
 - behavior that must remain unchanged;
@@ -110,6 +122,10 @@ contain the complete fields required by `hierarchical-delegate`:
 
 ```text
 Goal:
+execution_mode:
+brief_role:
+work_type:
+assigned_level:
 IN_SCOPE:
 OUT_OF_SCOPE:
 allowed paths/repos:

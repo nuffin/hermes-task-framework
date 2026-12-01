@@ -1,5 +1,14 @@
 # Changelog — task-framework
 
+## 2026-12-02 00:57:31 — v1.5.0
+
+### feat: execution-mode and brief admission
+- Added DIRECT, FLAT, and HIERARCHICAL mode selection before task, child, dispatch, receipt, or event writes.
+- Added independent `brief_role`, `work_type`, and `assigned_level` contract fields.
+- Added fail-closed `INVALID_BRIEF` validation for malformed, unlisted, or incompatible brief combinations.
+- Distinguished valid blocked execution gates as `BLOCKED` rather than invalid briefs.
+- Prohibited L3 and deeper conversation delegation while preserving task-DAG bookkeeping as a separate concern.
+
 ## 2026-11-29
 
 ### feat: guarded canonical repair and reindex apply
