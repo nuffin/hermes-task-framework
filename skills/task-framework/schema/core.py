@@ -94,6 +94,22 @@ def _common(extra: Mapping[str, Field], required: tuple[str, ...]) -> dict[str, 
 EXECUTION = ("PENDING", "READY", "RUNNING", "SUCCEEDED", "FAILED", "BLOCKED", "CANCELLED")
 ACCEPTANCE = ("PENDING", "IN_REVIEW", "ACCEPTED", "REJECTED", "BLOCKED")
 ROLES = ("author", "reviewer")
+BRIEF_MODES = ("FLAT", "HIERARCHICAL")
+BRIEF_WORK_TYPES = ("code", "research", "document", "operations", "review", "release")
+BRIEF_ROLE_COMBINATIONS = {
+    ("FLAT", "track", True, "L1"),
+    ("FLAT", "deliverable", True, "L1"),
+    ("HIERARCHICAL", "track", False, "L1"),
+    ("HIERARCHICAL", "track", True, "L1"),
+    ("HIERARCHICAL", "deliverable", True, "L2"),
+}
+# Each work-type extension must declare this support matrix explicitly. The
+# current core extensions support every legal role shape; unsupported future
+# extensions must remove their pair instead of selecting a fallback.
+WORK_TYPE_BRIEF_ROLES = {
+    work_type: {(unit_kind, terminal) for _, unit_kind, terminal, _ in BRIEF_ROLE_COMBINATIONS}
+    for work_type in BRIEF_WORK_TYPES
+}
 RECEIPT_KINDS = (
     "bootstrap", "draft", "review", "execution", "completion",
     "repair", "handoff", "recovery", "dispatch", "revision-request",
@@ -114,6 +130,10 @@ def _state_pair(data: Mapping[str, Any]) -> None:
 
 def _task(data: Mapping[str, Any]) -> None:
     _state_pair(data)
+    if "execution_mode" in data or any(key in data for key in ("brief_role", "work_type", "assigned_level")):
+        if data.get("execution_mode") == "DIRECT":
+            raise ValidationError("INVALID_BRIEF:DIRECT_HAS_DELEGATION_FIELDS $.execution_mode: DIRECT task contracts cannot carry delegation brief fields")
+        _validate_brief_admission(data)
     if not isinstance(data.get("epoch"), int) or data["epoch"] < 0:
         raise ValidationError("epoch must be a non-negative integer")
     profile = data.get("execution_profile", "fast")
@@ -216,15 +236,19 @@ def _child_create_request(data: Mapping[str, Any]) -> None:
     for entry in entries:
         if not isinstance(entry, dict):
             raise ValidationError("child_step_briefs entries must be objects")
-        if set(entry) - {"step_id", "title", "objective", "inputs", "outputs", "acceptance", "budget", "target"}:
+        if set(entry) - {"step_id", "title", "objective", "execution_mode", "brief_role", "work_type", "assigned_level", "inputs", "outputs", "acceptance", "budget", "target"}:
             raise UnknownFieldError("child_step_briefs contains unknown fields")
-        for key in ("step_id", "title", "objective", "inputs", "outputs", "acceptance"):
+        for key in ("step_id", "title", "objective", "execution_mode", "brief_role", "work_type", "assigned_level", "inputs", "outputs", "acceptance"):
             if key not in entry:
                 raise ValidationError(f"child_step_briefs.{key} is required")
         if entry["step_id"] in seen or entry["step_id"] not in expected:
             raise ValidationError("child_step_briefs step IDs do not match child contract")
         seen.append(entry["step_id"])
-        _step_brief_schema({"objective": entry["objective"], "inputs": entry["inputs"],
+        _step_brief_schema({"execution_mode": entry["execution_mode"],
+                            "brief_role": entry["brief_role"],
+                            "work_type": entry["work_type"],
+                            "assigned_level": entry["assigned_level"],
+                            "objective": entry["objective"], "inputs": entry["inputs"],
                             "outputs": entry["outputs"], "acceptance": entry["acceptance"]})
     if seen != expected:
         raise ValidationError("child_step_briefs order must match child contract steps")
@@ -358,7 +382,43 @@ def _step_brief(data: Mapping[str, Any]) -> None:
             _brief_item(value, f"$.{key}[{index}]")
 
 
+def _validate_brief_admission(data: Mapping[str, Any]) -> None:
+    """Validate the bounded mode/role/level contract before runtime writes."""
+    mode = data.get("execution_mode")
+    role = data.get("brief_role")
+    work_type = data.get("work_type")
+    level = data.get("assigned_level")
+    if mode not in BRIEF_MODES:
+        raise ValidationError(
+            f"INVALID_BRIEF:EXECUTION_MODE_REQUIRED $.execution_mode: expected FLAT or HIERARCHICAL"
+        )
+    if not isinstance(role, dict):
+        raise ValidationError("INVALID_BRIEF:BRIEF_ROLE_SHAPE $.brief_role: expected an object")
+    unit_kind = role.get("unit_kind")
+    terminal = role.get("terminal")
+    if unit_kind not in ("track", "deliverable"):
+        raise ValidationError("INVALID_BRIEF:BRIEF_ROLE_UNIT_KIND $.brief_role.unit_kind: expected track or deliverable")
+    if not isinstance(terminal, bool):
+        raise ValidationError("INVALID_BRIEF:BRIEF_ROLE_TERMINAL $.brief_role.terminal: expected boolean")
+    if work_type not in BRIEF_WORK_TYPES:
+        raise ValidationError("INVALID_BRIEF:WORK_TYPE_UNSUPPORTED $.work_type: unsupported work type")
+    if level not in ("L1", "L2"):
+        raise ValidationError("INVALID_BRIEF:ASSIGNED_LEVEL_INVALID $.assigned_level: expected L1 or L2")
+    combination = (mode, unit_kind, terminal, level)
+    if combination not in BRIEF_ROLE_COMBINATIONS:
+        raise ValidationError(
+            "INVALID_BRIEF:EXECUTION_COMBINATION "
+            "$.execution_mode, $.brief_role, $.assigned_level: unsupported combination"
+        )
+    if (unit_kind, terminal) not in WORK_TYPE_BRIEF_ROLES[work_type]:
+        raise ValidationError(
+            f"INVALID_BRIEF:WORK_TYPE_BRIEF_ROLE_UNSUPPORTED $.work_type, $.brief_role: "
+            f"{work_type} does not support {unit_kind}/{terminal}"
+        )
+
+
 def _step_brief_schema(data: Mapping[str, Any]) -> None:
+    _validate_brief_admission(data)
     _state_pair(data)
     _step_brief(data)
 
@@ -426,6 +486,12 @@ def _result(data: Mapping[str, Any]) -> None:
         raise ValidationError("successful result cannot carry error_code")
     if data.get("ok") is False and not data.get("error_code"):
         raise ValidationError("failed result requires error_code")
+    if data.get("code") == "INVALID_BRIEF":
+        if not isinstance(data.get("reason_code"), str) or not data["reason_code"].strip():
+            raise ValidationError("INVALID_BRIEF requires a stable reason_code")
+        paths = data.get("conflicting_paths")
+        if not isinstance(paths, list) or not paths or not all(isinstance(path, str) and path for path in paths):
+            raise ValidationError("INVALID_BRIEF requires non-empty conflicting_paths")
 
 
 _TEXT = _field("string")
@@ -437,6 +503,13 @@ def _definitions() -> tuple[SchemaDefinition, ...]:
     defs: list[SchemaDefinition] = []
     defs.append(SchemaDefinition("task-contract", "v1", _common({
         "task_id": _ID, "title": _TEXT, "description": _TEXT,
+        "execution_mode": _field("string"),
+        "brief_role": _field("object", fields={
+            "unit_kind": _field("string"),
+            "terminal": _field("boolean"),
+        }),
+        "work_type": _field("string"),
+        "assigned_level": _field("string"),
         "execution_state": _field("string", enum=EXECUTION),
         "acceptance_state": _field("string", enum=ACCEPTANCE),
         "epoch": _field("integer"), "auto_complete": _field("boolean"),
@@ -453,6 +526,13 @@ def _definitions() -> tuple[SchemaDefinition, ...]:
     defs.append(SchemaDefinition("step-brief", "v1", _common({
         "task_id": _ID, "step_id": _ID, "title": _TEXT,
         "objective": _field("string", True),
+        "execution_mode": _field("string", True),
+        "brief_role": _field("object", True, fields={
+            "unit_kind": _field("string", True),
+            "terminal": _field("boolean", True),
+        }),
+        "work_type": _field("string", True),
+        "assigned_level": _field("string", True),
         "inputs": _field("array", True, items=_any()),
         "outputs": _field("array", True, items=_any()),
         "acceptance": _field("array", True, items=_TEXT),
@@ -518,6 +598,7 @@ def _definitions() -> tuple[SchemaDefinition, ...]:
     }, ("handoff_id", "task_id", "epoch", "reason", "bounded")), _handoff))
     defs.append(SchemaDefinition("error-result", "v1", _common({
         "ok": _field("boolean"), "code": _field("string"), "error_code": _field("string", nullable=True),
+        "reason_code": _field("string", nullable=True), "conflicting_paths": _arr(_TEXT),
         "message": _TEXT, "details": _field("object"), "artifact_refs": _arr(_TEXT), "evidence": _arr(_any()),
         "write_set": _arr(_any()), "mutation_applied": _field("boolean"), "readback": _field("boolean"),
         "exit_code": _field("integer"),

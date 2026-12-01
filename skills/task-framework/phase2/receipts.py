@@ -196,11 +196,22 @@ class ReceiptStore:
 
 def error_result(code: str, message: str, *, mutation_applied: bool = False,
                  exit_code: int | None = None, details: Mapping[str, Any] | None = None,
-                 artifact_refs: list[str] | None = None) -> dict[str, Any]:
+                 artifact_refs: list[str] | None = None,
+                 reason_code: str | None = None,
+                 conflicting_paths: list[str] | None = None) -> dict[str, Any]:
+    detail_value = dict(details or {})
+    if code == "INVALID_BRIEF":
+        reason_code = reason_code or detail_value.get("reason_code")
+        conflicting_paths = conflicting_paths or detail_value.get("conflicting_paths")
+        if not isinstance(reason_code, str) or not reason_code.strip():
+            raise ValueError("INVALID_BRIEF requires reason_code")
+        if not isinstance(conflicting_paths, list) or not conflicting_paths:
+            raise ValueError("INVALID_BRIEF requires conflicting_paths")
     return {
         "schema": "error-result", "version": "v1", "ok": False,
-        "code": code, "error_code": code, "message": message,
-        "details": dict(details or {}), "artifact_refs": list(artifact_refs or []),
+        "code": code, "error_code": code, "reason_code": reason_code,
+        "conflicting_paths": list(conflicting_paths or []), "message": message,
+        "details": detail_value, "artifact_refs": list(artifact_refs or []),
         "evidence": [], "write_set": [], "mutation_applied": mutation_applied,
         "readback": False, "exit_code": exit_code_for(code, requested=exit_code),
     }

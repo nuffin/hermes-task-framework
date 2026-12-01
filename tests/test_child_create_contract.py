@@ -44,6 +44,9 @@ def test_child_step_briefs_require_contract_order():
     value["child_contract"]["steps"] = ["first", "second"]
     brief = lambda step_id: {
         "step_id": step_id, "title": step_id, "objective": "do " + step_id,
+        "execution_mode": "FLAT",
+        "brief_role": {"unit_kind": "deliverable", "terminal": True},
+        "work_type": "code", "assigned_level": "L1",
         "inputs": ["input"], "outputs": ["output"], "acceptance": ["accepted"],
     }
     value["child_step_briefs"] = [brief("second"), brief("first")]

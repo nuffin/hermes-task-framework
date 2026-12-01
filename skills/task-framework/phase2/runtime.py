@@ -1110,7 +1110,9 @@ def _validated_step_briefs(contract: Mapping[str, Any], step_entries: list[Any] 
         detail = details[step_id]
         brief = {"schema": "step-brief", "version": "v1", "task_id": contract["task_id"],
                  "step_id": step_id, "title": detail.get("title", step_id),
-                 "objective": detail.get("objective"), "inputs": detail.get("inputs"),
+                 "objective": detail.get("objective"), "execution_mode": detail.get("execution_mode"),
+                 "brief_role": detail.get("brief_role"), "work_type": detail.get("work_type"),
+                 "assigned_level": detail.get("assigned_level"), "inputs": detail.get("inputs"),
                  "outputs": detail.get("outputs"), "acceptance": detail.get("acceptance"),
                  "execution_state": "PENDING", "acceptance_state": "PENDING", "epoch": contract["epoch"]}
         for key in ("budget", "target"):

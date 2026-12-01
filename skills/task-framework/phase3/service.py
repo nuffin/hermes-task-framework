@@ -392,7 +392,9 @@ class GuardedMutationService:
             _validated_step_briefs(contract_value, steps)
             self._identity(actor)
         except (RuntimeError, TypeError, ValueError, KeyError) as exc:
-            raise Phase3Error("SCHEMA_INVALID", f"bootstrap validation failed: {exc}") from exc
+            message = f"bootstrap validation failed: {exc}"
+            code = "INVALID_BRIEF" if "INVALID_BRIEF:" in str(exc) else "SCHEMA_INVALID"
+            raise Phase3Error(code, message) from exc
         if repository_policy is _REPOSITORY_POLICY_UNSET:
             repository_policy = os.environ.get("HERMES_REPOSITORY_BOOTSTRAP_POLICY")
         try:

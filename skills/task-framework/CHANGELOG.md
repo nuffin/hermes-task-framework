@@ -1,5 +1,14 @@
 # Changelog — task-framework
 
+## 2026-12-02 01:42:18 — v1.6.0
+
+### feat: enforce mode-aware brief schema and fail-closed runtime admission
+- Added structured `brief_role.unit_kind` and `brief_role.terminal` fields to task and step contracts.
+- Added the six legal FLAT/HIERARCHICAL combinations and work-type support validation.
+- Added stable `INVALID_BRIEF` reason codes and exact conflicting paths to error results.
+- Propagated structured brief fields through CLI step loading and runtime canonical briefs.
+- Rejected invalid briefs before task-root writes and preserved no-write behavior.
+
 ## 2026-12-02 01:01:12 — v1.5.1
 
 ### feat: enforce admission in code and document operations

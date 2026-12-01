@@ -27,7 +27,11 @@ class NestedSubtaskTests(unittest.TestCase):
         self.steps_file = self.root / "structured-steps.json"
         self.steps_file.write_text(json.dumps([{
             "step_id": "step-1", "title": "Execute task step",
-            "objective": "execute the task step", "inputs": ["task input"],
+            "objective": "execute the task step",
+            "execution_mode": "FLAT",
+            "brief_role": {"unit_kind": "deliverable", "terminal": True},
+            "work_type": "code", "assigned_level": "L1",
+            "inputs": ["task input"],
             "outputs": ["task output"], "acceptance": ["task output is readable"],
         }]))
         subprocess.run([sys.executable, str(MANAGE), "create", "parent", "--desc", "Parent",

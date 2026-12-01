@@ -164,3 +164,33 @@ def test_valid_artifact_tree_and_noop_scope(tmp_path):
     assert report.contract_digest
     assert _snapshot(target) == before
     assert all((target / f).is_file() for f in report.files)
+
+
+def test_brief_admission_rejects_unlisted_combinations_before_runtime_writes():
+    base = json.loads((FIXTURES / "valid-schemas" / "step-brief.json").read_text())
+    base["brief_role"] = {"unit_kind": "deliverable", "terminal": False}
+    with pytest.raises(ValidationError, match="INVALID_BRIEF:EXECUTION_COMBINATION"):
+        parse_document(json.dumps(base), "step-brief", format="json")
+
+
+def test_brief_admission_reports_work_type_role_conflicts():
+    base = json.loads((FIXTURES / "valid-schemas" / "step-brief.json").read_text())
+    base["work_type"] = "unsupported"
+    with pytest.raises((ValidationError, SchemaError), match="WORK_TYPE"):
+        parse_document(json.dumps(base), "step-brief", format="json")
+
+
+def test_invalid_brief_result_requires_reason_code_and_conflicting_paths():
+    result = {
+        "schema": "error-result", "version": "v1", "ok": False,
+        "code": "INVALID_BRIEF", "error_code": "INVALID_BRIEF",
+        "reason_code": "WORK_TYPE_BRIEF_ROLE_UNSUPPORTED",
+        "conflicting_paths": ["$.work_type", "$.brief_role"],
+        "message": "brief is incompatible", "details": {}, "artifact_refs": [],
+        "evidence": [], "write_set": [], "mutation_applied": False,
+        "readback": False, "exit_code": 70,
+    }
+    assert parse_document(json.dumps(result), "error-result", format="json")["reason_code"] == "WORK_TYPE_BRIEF_ROLE_UNSUPPORTED"
+    result.pop("conflicting_paths")
+    with pytest.raises(ValidationError, match="conflicting_paths"):
+        parse_document(json.dumps(result), "error-result", format="json")

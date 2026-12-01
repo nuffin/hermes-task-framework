@@ -735,7 +735,7 @@ def _load_structured_steps(steps_file):
         raise ValueError(f"structured steps file must contain valid JSON: {exc}") from exc
     if not isinstance(value, list) or not value:
         raise ValueError("structured steps file must contain a non-empty JSON array")
-    required = ("step_id", "title", "objective", "inputs", "outputs", "acceptance")
+    required = ("step_id", "title", "objective", "execution_mode", "brief_role", "work_type", "assigned_level", "inputs", "outputs", "acceptance")
     for index, entry in enumerate(value):
         if not isinstance(entry, dict):
             raise ValueError(f"structured step {index} must be an object")
@@ -824,11 +824,20 @@ def cmd_create(name, from_inbox=None, description=None, allow_duplicate=False, p
             repository_policy=repository_policy,
         )
     except Phase3Error as exc:
+        details = dict(exc.details)
+        reason_code = None
+        conflicting_paths = []
+        if exc.code == "INVALID_BRIEF":
+            match = re.search(r"INVALID_BRIEF:([A-Z0-9_]+)", str(exc))
+            reason_code = match.group(1) if match else "BRIEF_VALIDATION_FAILED"
+            conflicting_paths = re.findall(r"\$\.[A-Za-z0-9_.]+", str(exc))
+            details.update({"reason_code": reason_code, "conflicting_paths": conflicting_paths})
         return _phase3_emit({"schema": "error-result", "version": "v1", "ok": False,
-                             "code": exc.code, "error_code": exc.code, "message": str(exc),
-                             "details": exc.details, "artifact_refs": [], "evidence": [],
-                             "write_set": [], "mutation_applied": False, "readback": False,
-                             "exit_code": exc.exit_code})
+                             "code": exc.code, "error_code": exc.code,
+                             "reason_code": reason_code, "conflicting_paths": conflicting_paths,
+                             "message": str(exc), "details": details, "artifact_refs": [],
+                             "evidence": [], "write_set": [], "mutation_applied": False,
+                             "readback": False, "exit_code": exc.exit_code})
     if not result.get("readback"):
         return _phase3_emit(result)
     print(f"Created task:\n  hash={h}\n  dir={task_dir}")
