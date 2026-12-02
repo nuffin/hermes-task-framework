@@ -1,8 +1,8 @@
 """Legacy upgrade source-capture primitives (source-capture design 02D).
 
 This module implements the function-level split of the legacy upgrade
-source-capture pipeline.  Each leaf of the design adds exactly one function
-to this module; this commit carries Leaf 01 through Leaf 11.
+source-capture pipeline.  Each leaf of the design adds exactly one
+function to this module; this commit carries Leaf 01 through Leaf 12.
 
 Leaf 01 — ``normalize_relative_path``
     Pure normalization of exactly one caller-supplied path value into a
@@ -137,6 +137,22 @@ Leaf 11 — ``relocate_source_symlink``
     resolved, stat'ed, lstat'ed, verified, or repaired — dangling links
     are preserved — and the only reason code owned here is
     ``SYMLINK_REFUSED``.
+
+Leaf 12 — ``build_symlink_manifest_entry``
+    Pure in-memory construction of exactly one Step 01 schema
+    ``source-manifest.json`` ``symlinks[]`` entry and its inseparable
+    ``path-map.json`` binding for one relocated source symlink.  Entry
+    and binding ids are the deterministic ``sm-<8hex>-sNNN`` and
+    ``pm-NNN`` forms; ``object_kind`` is ``"symlink"``; the target is
+    recorded as ``UNKNOWN`` and unchecked (``target_checked`` is
+    ``False``, ``target_preserved`` is ``True``); link-kind
+    preservation is recorded exactly (``relative`` stays relative,
+    ``absolute`` text is verbatim); and the link-object preservation
+    flag is ``True``.  The single reason code owned here is
+    ``SYMLINK_KIND_MISMATCH`` (malformed record, invalid manifest id
+    or index, kind/text incoherence, or an unsafe stored path).  No
+    filesystem access, no symlink creation, no target checking, no
+    serialization, no manifest assembly, no writes of any kind.
 """
 from __future__ import annotations
 
@@ -462,6 +478,83 @@ _SYMLINK_FAILURE_CODES: frozenset[str] = frozenset((SYMLINK_REFUSED,))
 # text alone.
 _LINK_KIND_RELATIVE = "relative"
 _LINK_KIND_ABSOLUTE = "absolute"
+
+# Closed key set of the Leaf 11 ``RelocatedLink`` input record this leaf
+# consumes: a record with any other key set is not a ``RelocatedLink``.
+_RELOCATED_LINK_KEYS: frozenset[str] = frozenset(
+    (
+        "path",
+        "category",
+        "original_link_text",
+        "relocated_link_text",
+        "link_kind",
+        "stored_rel",
+    )
+)
+
+# Closed key set of the Step 01 schema ``source-manifest.json``
+# ``symlinks[]`` entry this leaf builds (design Leaf 12).
+_SYMLINK_MANIFEST_ENTRY_KEYS: tuple[str, ...] = (
+    "entry_id",
+    "link_object_path",
+    "original_link_text",
+    "relocated_link_text",
+    "link_kind",
+    "stored_relative_path",
+    "repair_reason",
+    "path_map_binding",
+    "target_status",
+    "target_checked",
+    "target_preserved",
+    "note",
+)
+
+# Closed key set of the Step 01 schema ``path-map.json`` symlink
+# ``bindings[]`` record this leaf builds (design Leaf 12).
+_SYMLINK_PATH_MAP_BINDING_KEYS: tuple[str, ...] = (
+    "binding_id",
+    "object_kind",
+    "original_relative_path",
+    "stored_relative_path",
+    "original_link_text",
+    "relocated_link_text",
+    "link_kind",
+    "link_kind_preserved",
+    "repair_reason",
+    "target_status",
+    "target_checked",
+    "link_object_preserved",
+)
+
+# Fixed literal target status: the target was never checked, so its
+# status is exactly ``UNKNOWN`` (never ``MISSING``, never ``PRESENT``).
+_TARGET_STATUS_UNKNOWN = "UNKNOWN"
+
+# Leaf 12's fixed note text: the link object is preserved while the
+# target remains unchecked, using the Step 01 schema wording where
+# present.  The schema example carries ``"target existence does not
+# affect link object preservation"``, and the manifest-level rule for
+# ``input/`` symlinks uses ``"in-place input symlink; lstat only;
+# followed: false"``.  This leaf combines the preserved-object and
+# unchecked-target facts into one fixed literal.
+_SYMLINK_ENTRY_NOTE = (
+    "link object preserved; target existence does not affect link "
+    "object preservation; target unchecked"
+)
+
+# Leaf 12 owns the single-member ``SYMLINK_KIND_MISMATCH`` reason code
+# (design §2, reason-code ownership rule): a malformed or wrong-key-set
+# ``RelocatedLink``, an invalid ``manifest_id`` or index, an invalid
+# link kind, kind/text incoherence (a relative link whose relocated
+# text is absolute, an absolute link whose text was not preserved
+# verbatim), or a malformed/unsafe stored relative path.  No other leaf
+# defines or emits this code, and this leaf defines no other
+# reason-code family at all.
+SYMLINK_KIND_MISMATCH = "SYMLINK_KIND_MISMATCH"
+
+_SYMLINK_ENTRY_FAILURE_CODES: frozenset[str] = frozenset(
+    (SYMLINK_KIND_MISMATCH,)
+)
 
 
 def _under_excluded_prefix(normalized: str) -> bool:
@@ -2918,3 +3011,310 @@ def relocate_source_symlink(
         },
         None,
     )
+
+
+def build_symlink_manifest_entry(
+    link: RelocatedLink,
+    manifest_id: str,
+    index: int,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None] | tuple[None, Failure]:
+    """Build one manifest ``symlinks[]`` entry and its path-map binding.
+
+    Input: one Leaf 11 ``RelocatedLink`` record — exactly the closed
+    six-key shape ``{"path": str, "category": str, "original_link_text":
+    str, "relocated_link_text": str, "link_kind": "relative" |
+    "absolute", "stored_rel": str}`` — a ``manifest_id`` of the form
+    ``sm-<8 lowercase hex digits>``, and a positive 1-based ``index``.
+    On success the return is exactly ``(entry, binding)`` with the
+    closed Step 01 schema shapes:
+
+    * ``entry`` — ``symlinks[]`` keys ``entry_id``
+      (``f"{manifest_id}-s{index:03d}"``), ``link_object_path`` (=
+      ``link["path"]``, the original relative path of the link
+      object), ``original_link_text``, ``relocated_link_text``
+      (copied exactly), ``link_kind`` (copied exactly; "relative" or
+      "absolute"), ``stored_relative_path`` (=
+      ``link["stored_rel"]``), ``repair_reason`` (the Step 01/Leaf 09
+      reason convention: the record carries no explicit reason
+      field, so the per-category default migration reason applies),
+      ``path_map_binding`` (= ``binding_id``), ``target_status``
+      (exactly ``"UNKNOWN"``), ``target_checked`` (exactly
+      ``False``), ``target_preserved`` (exactly ``True``), and
+      ``note`` (a fixed literal recording that the link object is
+      preserved while the target remains unchecked).
+    * ``binding`` — symlink ``bindings[]`` keys ``binding_id``
+      (``f"pm-{index:03d}"``), ``object_kind`` (exactly
+      ``"symlink"``), ``original_relative_path`` (=
+      ``link["path"]``), ``stored_relative_path`` (=
+      ``link["stored_rel"]``), ``original_link_text``,
+      ``relocated_link_text``, ``link_kind``, ``link_kind_preserved``
+      (exactly ``True``), ``repair_reason``, ``target_status``
+      (exactly ``"UNKNOWN"``), ``target_checked`` (exactly
+      ``False``), and ``link_object_preserved`` (exactly ``True``).
+
+    Coherence invariants hold by construction:
+    ``entry["relocated_link_text"] == binding["relocated_link_text"]
+    == link["relocated_link_text"]``; ``entry["path_map_binding"] ==
+    binding["binding_id"]``; ``entry["link_object_path"] ==
+    binding["original_relative_path"]``; and both records agree on
+    link kind, text, stored path, reason, target status, and the
+    preservation flags.  ``sNNN``/``pm-NNN`` numbering is dense and
+    1-based.
+
+    On invalid input the return is ``(None, Failure)`` with exactly
+    one reason code, this leaf's single-member family
+    ``SYMLINK_KIND_MISMATCH``:
+
+    * a ``link`` record that is not a mapping, does not carry exactly
+      the six ``RelocatedLink`` keys, or has a non-``str`` (or empty)
+      ``path``/``category``/``original_link_text``/
+      ``relocated_link_text``/``stored_rel``;
+    * an unknown category (not in the Leaf 03 allowlist);
+    * a ``manifest_id`` that is not a ``str`` of the form
+      ``sm-<8 lowercase hex digits>``;
+    * a ``link_kind`` that is neither ``"relative"`` nor
+      ``"absolute"``;
+    * a relative link whose relocated text is absolute (kind
+      incoherence);
+    * an absolute link whose original and relocated link text are not
+      verbatim equal (kind incoherence — the absolute text must be
+      preserved verbatim);
+    * an absolute link whose original/relocated text is not actually
+      absolute, or a relative link whose text is not actually
+      relative (kind/text coherence);
+    * a ``stored_rel`` that is not a normalized relative path under
+      the generation envelope (``upgrade-source/``) — the same
+      unsafe-form refusal Leaf 09 applies to file entries;
+    * a ``path`` that is not a normalized task-root-relative path;
+    * a non-positive, non-``int``, or ``bool`` ``index`` (must be
+      1-based).
+
+    The function is pure in-memory construction: it performs no
+    filesystem access of any kind (no stat, lstat, readlink, open, or
+    mkdir), no symlink creation, no target checking, no
+    serialization, no manifest assembly, and no writes.  The input
+    mapping is never mutated.
+    """
+    # 1. ``link`` must be exactly the closed RelocatedLink record.
+    if not isinstance(link, Mapping):
+        return None, _failure(
+            SYMLINK_KIND_MISMATCH,
+            "relocated link record is not a mapping",
+            {"link_type": type(link).__name__},
+        )
+    keys = set(link.keys())
+    if keys != _RELOCATED_LINK_KEYS:
+        return None, _failure(
+            SYMLINK_KIND_MISMATCH,
+            "relocated link record does not carry exactly the "
+            "RelocatedLink keys",
+            {
+                "link_keys": sorted(keys),
+                "expected_keys": sorted(_RELOCATED_LINK_KEYS),
+            },
+        )
+    path = link["path"]
+    if not isinstance(path, str) or not path:
+        return None, _failure(
+            SYMLINK_KIND_MISMATCH,
+            "relocated link path must be a non-empty string",
+            {"path": path if isinstance(path, str) else None},
+        )
+    category = link["category"]
+    if not isinstance(category, str) or not category:
+        return None, _failure(
+            SYMLINK_KIND_MISMATCH,
+            "relocated link category must be a non-empty string",
+            {"category": category if isinstance(category, str) else None},
+        )
+    if category not in _SOURCE_CATEGORIES:
+        return None, _failure(
+            SYMLINK_KIND_MISMATCH,
+            "relocated link category is not in the allowlist",
+            {
+                "category": category,
+                "allowed_categories": sorted(_SOURCE_CATEGORIES),
+            },
+        )
+    original_link_text = link["original_link_text"]
+    if not isinstance(original_link_text, str) or not original_link_text:
+        return None, _failure(
+            SYMLINK_KIND_MISMATCH,
+            "relocated link original_link_text must be a non-empty string",
+            {
+                "original_link_text": (
+                    original_link_text
+                    if isinstance(original_link_text, str)
+                    else None
+                )
+            },
+        )
+    relocated_link_text = link["relocated_link_text"]
+    if not isinstance(relocated_link_text, str) or not relocated_link_text:
+        return None, _failure(
+            SYMLINK_KIND_MISMATCH,
+            "relocated link relocated_link_text must be a non-empty string",
+            {
+                "relocated_link_text": (
+                    relocated_link_text
+                    if isinstance(relocated_link_text, str)
+                    else None
+                )
+            },
+        )
+    stored_rel = link["stored_rel"]
+    if not isinstance(stored_rel, str) or not stored_rel:
+        return None, _failure(
+            SYMLINK_KIND_MISMATCH,
+            "relocated link stored_rel must be a non-empty string",
+            {
+                "stored_rel": (
+                    stored_rel if isinstance(stored_rel, str) else None
+                )
+            },
+        )
+
+    # 2. ``manifest_id`` is the sm-<8hex> form (the same closed form
+    #    Leaf 09 enforces for file entries).
+    if not isinstance(manifest_id, str) or not _MANIFEST_ID_PATTERN.fullmatch(
+        manifest_id
+    ):
+        return None, _failure(
+            SYMLINK_KIND_MISMATCH,
+            "manifest_id must be the sm-<8hex> form",
+            {
+                "manifest_id": (
+                    manifest_id if isinstance(manifest_id, str) else None
+                )
+            },
+        )
+
+    # 3. ``index`` is a positive 1-based non-bool integer.
+    if isinstance(index, bool) or not isinstance(index, int):
+        return None, _failure(
+            SYMLINK_KIND_MISMATCH,
+            "index must be an int",
+            {"index": index, "index_type": type(index).__name__},
+        )
+    if index <= 0:
+        return None, _failure(
+            SYMLINK_KIND_MISMATCH,
+            "index must be a positive 1-based integer",
+            {"index": index},
+        )
+
+    # 4. ``link_kind`` is copied exactly and must be one of the two
+    #    closed values.
+    link_kind = link["link_kind"]
+    if link_kind not in (_LINK_KIND_RELATIVE, _LINK_KIND_ABSOLUTE):
+        return None, _failure(
+            SYMLINK_KIND_MISMATCH,
+            "link_kind must be 'relative' or 'absolute'",
+            {"link_kind": link_kind},
+        )
+
+    # 5. Link-kind/text coherence (defense-in-depth: Leaf 11 already
+    #    guarantees these invariants on real records).  A relative link
+    #    must have relative original and relocated text; an absolute
+    #    link must have absolute text, preserved verbatim.
+    if link_kind == _LINK_KIND_RELATIVE:
+        if os.path.isabs(relocated_link_text) or os.path.isabs(
+            original_link_text
+        ):
+            return None, _failure(
+                SYMLINK_KIND_MISMATCH,
+                "relative link kind with absolute link text",
+                {
+                    "path": path,
+                    "link_kind": link_kind,
+                    "original_link_text": original_link_text,
+                    "relocated_link_text": relocated_link_text,
+                },
+            )
+    else:
+        if original_link_text != relocated_link_text:
+            return None, _failure(
+                SYMLINK_KIND_MISMATCH,
+                "absolute link text was not preserved verbatim",
+                {
+                    "path": path,
+                    "link_kind": link_kind,
+                    "original_link_text": original_link_text,
+                    "relocated_link_text": relocated_link_text,
+                },
+            )
+        if not os.path.isabs(original_link_text):
+            return None, _failure(
+                SYMLINK_KIND_MISMATCH,
+                "absolute link kind with non-absolute link text",
+                {
+                    "path": path,
+                    "link_kind": link_kind,
+                    "original_link_text": original_link_text,
+                    "relocated_link_text": relocated_link_text,
+                },
+            )
+
+    # 6. The stored path must remain strictly under the captured
+    #    generation envelope: a normalized relative path of at least
+    #    ``upgrade-source/<generation>/<tail>`` with no empty, dot, or
+    #    parent component and no backslash component (the same closed
+    #    unsafe-form refusal Leaf 09 applies to file entries).
+    stored_parts = stored_rel.split("/")
+    if (
+        len(stored_parts) < 3
+        or any(
+            part in ("", ".", "..") or part.startswith("\\")
+            for part in stored_parts
+        )
+        or stored_parts[0] != _GENERATION_PARENT_NAME
+    ):
+        return None, _failure(
+            SYMLINK_KIND_MISMATCH,
+            "relocated link stored_rel is not under the generation envelope",
+            {"stored_rel": stored_rel},
+        )
+
+    # 7. The link object's original path must be a normalized
+    #    task-root-relative path (no empty, dot, or parent component).
+    path_parts = path.split("/")
+    if any(part in ("", ".", "..") for part in path_parts):
+        return None, _failure(
+            SYMLINK_KIND_MISMATCH,
+            "relocated link path is not a normalized relative path",
+            {"path": path},
+        )
+
+    # 8. Deterministic closed success pair.
+    entry_id = f"{manifest_id}-s{index:03d}"
+    binding_id = f"pm-{index:03d}"
+    repair_reason = _DEFAULT_MIGRATION_REASONS[category]
+    entry: dict[str, Any] = {
+        "entry_id": entry_id,
+        "link_object_path": path,
+        "original_link_text": original_link_text,
+        "relocated_link_text": relocated_link_text,
+        "link_kind": link_kind,
+        "stored_relative_path": stored_rel,
+        "repair_reason": repair_reason,
+        "path_map_binding": binding_id,
+        "target_status": _TARGET_STATUS_UNKNOWN,
+        "target_checked": False,
+        "target_preserved": True,
+        "note": _SYMLINK_ENTRY_NOTE,
+    }
+    binding: dict[str, Any] = {
+        "binding_id": binding_id,
+        "object_kind": "symlink",
+        "original_relative_path": path,
+        "stored_relative_path": stored_rel,
+        "original_link_text": original_link_text,
+        "relocated_link_text": relocated_link_text,
+        "link_kind": link_kind,
+        "link_kind_preserved": True,
+        "repair_reason": repair_reason,
+        "target_status": _TARGET_STATUS_UNKNOWN,
+        "target_checked": False,
+        "link_object_preserved": True,
+    }
+    return entry, binding

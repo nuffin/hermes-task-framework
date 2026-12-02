@@ -4197,6 +4197,7 @@ def test_leaf10_only_one_public_function_added():
         "build_regular_manifest_entry",
         "serialize_manifest_and_path_map",
         "relocate_source_symlink",
+        "build_symlink_manifest_entry",
     }
     assert public == expected
 
@@ -4927,6 +4928,7 @@ def test_leaf11_only_one_public_function_added():
         "build_regular_manifest_entry",
         "serialize_manifest_and_path_map",
         "relocate_source_symlink",
+        "build_symlink_manifest_entry",
     }
     assert public == expected
 
@@ -4956,3 +4958,630 @@ def test_leaf11_works_with_leaf05_generation_and_leaf07_routing(tmp_path):
     assert (stored.parent / record["relocated_link_text"]).resolve() == (
         tmp_path / "real.md"
     )
+
+
+# Leaf 12 — build_symlink_manifest_entry
+
+_ENTRY12_CODES = frozenset({"SYMLINK_KIND_MISMATCH"})
+
+build_symlink_manifest_entry = legacy_upgrade.build_symlink_manifest_entry
+
+_MANIFEST_ID_12 = "sm-3f2a9c1e"
+
+_ENTRY12_KEYS = (
+    "entry_id",
+    "link_object_path",
+    "original_link_text",
+    "relocated_link_text",
+    "link_kind",
+    "stored_relative_path",
+    "repair_reason",
+    "path_map_binding",
+    "target_status",
+    "target_checked",
+    "target_preserved",
+    "note",
+)
+
+_BINDING12_KEYS = (
+    "binding_id",
+    "object_kind",
+    "original_relative_path",
+    "stored_relative_path",
+    "original_link_text",
+    "relocated_link_text",
+    "link_kind",
+    "link_kind_preserved",
+    "repair_reason",
+    "target_status",
+    "target_checked",
+    "link_object_preserved",
+)
+
+
+def _link12(
+    *,
+    category: str = "task-document",
+    path: str = "docs/TASK.md",
+    original_link_text: str = "../real.md",
+    relocated_link_text: str = "../../../real.md",
+    link_kind: str = "relative",
+    stored_rel: str | None = None,
+) -> dict:
+    """One minimal closed RelocatedLink record (Leaf 11 output shape)."""
+    if stored_rel is None:
+        directory = legacy_upgrade._CATEGORY_DIRECTORY_NAMES[category] if (
+            category in legacy_upgrade._CATEGORY_DIRECTORY_NAMES
+        ) else "task-documents"
+        stored_rel = f"upgrade-source/20261202-024013/{directory}/TASK.md"
+    return {
+        "path": path,
+        "category": category,
+        "original_link_text": original_link_text,
+        "relocated_link_text": relocated_link_text,
+        "link_kind": link_kind,
+        "stored_rel": stored_rel,
+    }
+
+
+def _assert_symlink_entry_failure(failure) -> None:
+    assert isinstance(failure, dict)
+    assert set(failure) == {"code", "message", "context"}
+    assert failure["code"] == "SYMLINK_KIND_MISMATCH"
+    assert failure["code"] in _ENTRY12_CODES
+    assert isinstance(failure["message"], str) and failure["message"]
+    assert failure["context"] is None or isinstance(failure["context"], dict)
+
+
+def test_leaf12_entry_and_binding_pair_coherence():
+    link = _link12()
+    entry, binding = build_symlink_manifest_entry(link, _MANIFEST_ID_12, 1)
+    assert entry is not None and binding is not None
+    assert entry["path_map_binding"] == binding["binding_id"]
+    assert entry["link_object_path"] == binding["original_relative_path"]
+    assert entry["original_link_text"] == binding["original_link_text"]
+    assert entry["relocated_link_text"] == binding["relocated_link_text"]
+    assert entry["relocated_link_text"] == link["relocated_link_text"]
+    assert entry["original_link_text"] == link["original_link_text"]
+    assert entry["link_kind"] == binding["link_kind"] == link["link_kind"]
+    assert entry["stored_relative_path"] == binding["stored_relative_path"]
+    assert entry["stored_relative_path"] == link["stored_rel"]
+    assert entry["repair_reason"] == binding["repair_reason"]
+    assert entry["target_status"] == binding["target_status"] == "UNKNOWN"
+    assert entry["target_checked"] is binding["target_checked"] is False
+    assert entry["entry_id"] == f"{_MANIFEST_ID_12}-s001"
+    assert binding["binding_id"] == "pm-001"
+    assert entry["link_object_path"] == link["path"]
+    assert entry["stored_relative_path"].startswith("upgrade-source/")
+
+
+def test_leaf12_exact_key_sets_for_both_objects():
+    link = _link12()
+    entry, binding = build_symlink_manifest_entry(link, _MANIFEST_ID_12, 1)
+    assert entry is not None and binding is not None
+    assert tuple(entry) == _ENTRY12_KEYS
+    assert set(entry) == set(_ENTRY12_KEYS)
+    assert tuple(binding) == _BINDING12_KEYS
+    assert set(binding) == set(_BINDING12_KEYS)
+    # No extra keys ever appear in either object.
+    assert "extra" not in entry and "extra" not in binding
+    # No file-entry keys leak into the symlink entry.
+    assert "file_type" not in entry
+    assert "sha256" not in entry
+    assert "size" not in entry
+    assert "category" not in entry
+
+
+def test_leaf12_deterministic_entry_and_binding_ids():
+    link = _link12()
+    for index in (1, 2, 9, 10, 999):
+        entry, binding = build_symlink_manifest_entry(
+            link, _MANIFEST_ID_12, index
+        )
+        assert entry is not None and binding is not None
+        assert entry["entry_id"] == f"{_MANIFEST_ID_12}-s{index:03d}"
+        assert binding["binding_id"] == f"pm-{index:03d}"
+    # Same inputs always produce identical outputs (pure determinism).
+    first = build_symlink_manifest_entry(link, _MANIFEST_ID_12, 1)
+    second = build_symlink_manifest_entry(link, _MANIFEST_ID_12, 1)
+    assert first == second
+
+
+def test_leaf12_dense_1_based_numbering():
+    link = _link12()
+    entry_ids = []
+    binding_ids = []
+    for index in (1, 2, 3):
+        entry, binding = build_symlink_manifest_entry(
+            link, _MANIFEST_ID_12, index
+        )
+        assert entry is not None and binding is not None
+        entry_ids.append(entry["entry_id"])
+        binding_ids.append(binding["binding_id"])
+    assert entry_ids == [
+        f"{_MANIFEST_ID_12}-s001",
+        f"{_MANIFEST_ID_12}-s002",
+        f"{_MANIFEST_ID_12}-s003",
+    ]
+    assert binding_ids == ["pm-001", "pm-002", "pm-003"]
+
+
+def test_leaf12_relative_link_kind_preserved_and_target_unchecked():
+    link = _link12(
+        original_link_text="../shared/old-run.log",
+        relocated_link_text="../../../shared/old-run.log",
+    )
+    entry, binding = build_symlink_manifest_entry(link, _MANIFEST_ID_12, 1)
+    assert entry is not None and binding is not None
+    assert entry["link_kind"] == "relative"
+    assert binding["link_kind"] == "relative"
+    assert binding["link_kind_preserved"] is True
+    # Target-unchecked fields: the target status is UNKNOWN — never
+    # MISSING or PRESENT — and was never checked.
+    assert entry["target_status"] == "UNKNOWN"
+    assert entry["target_checked"] is False
+    assert entry["target_preserved"] is True
+    assert binding["target_status"] == "UNKNOWN"
+    assert binding["target_checked"] is False
+    assert binding["link_object_preserved"] is True
+    # The relocated text of a relative link is genuinely relative.
+    assert not os.path.isabs(entry["relocated_link_text"])
+    assert not os.path.isabs(binding["relocated_link_text"])
+
+
+def test_leaf12_absolute_link_text_preserved_verbatim():
+    literal = "/definitely/not/a/real/target.md"
+    link = _link12(
+        original_link_text=literal,
+        relocated_link_text=literal,
+        link_kind="absolute",
+    )
+    entry, binding = build_symlink_manifest_entry(link, _MANIFEST_ID_12, 4)
+    assert entry is not None and binding is not None
+    assert entry["link_kind"] == "absolute"
+    assert entry["original_link_text"] == literal
+    assert entry["relocated_link_text"] == literal
+    assert binding["original_link_text"] == literal
+    assert binding["relocated_link_text"] == literal
+    assert binding["link_kind_preserved"] is True
+    assert binding["link_object_preserved"] is True
+    assert entry["entry_id"] == f"{_MANIFEST_ID_12}-s004"
+    assert binding["binding_id"] == "pm-004"
+
+
+def test_leaf12_dangling_link_record_target_unknown_and_unchecked():
+    # A dangling link (target does not exist) is still recorded with
+    # target UNKNOWN and unchecked: existence is never a decision input.
+    link = _link12(
+        original_link_text="../no-such-target.md",
+        relocated_link_text="../../../no-such-target.md",
+    )
+    entry, binding = build_symlink_manifest_entry(link, _MANIFEST_ID_12, 1)
+    assert entry is not None and binding is not None
+    assert entry["target_status"] == "UNKNOWN"
+    assert entry["target_checked"] is False
+    assert entry["target_preserved"] is True
+    assert binding["target_status"] == "UNKNOWN"
+    assert binding["target_checked"] is False
+    assert binding["link_object_preserved"] is True
+    # The note records preserved-object + unchecked-target semantics.
+    assert isinstance(entry["note"], str) and entry["note"]
+    assert "preserv" in entry["note"]
+    assert "unchecked" in entry["note"]
+
+
+def test_leaf12_preservation_flags_exactly_as_specified():
+    link = _link12()
+    entry, binding = build_symlink_manifest_entry(link, _MANIFEST_ID_12, 1)
+    assert entry is not None and binding is not None
+    # Exact boolean identity — never truthy lookalikes.
+    assert entry["target_preserved"] is True
+    assert entry["target_checked"] is False
+    assert binding["link_kind_preserved"] is True
+    assert binding["link_object_preserved"] is True
+    assert binding["target_checked"] is False
+    # target_status is exactly the UNKNOWN literal.
+    assert entry["target_status"] == "UNKNOWN"
+    assert binding["target_status"] == "UNKNOWN"
+    # object_kind is exactly "symlink".
+    assert binding["object_kind"] == "symlink"
+
+
+def test_leaf12_repair_reason_uses_per_category_default_convention():
+    # RelocatedLink carries no explicit reason field, so the existing
+    # Step 01/Leaf 09 per-category default convention applies verbatim
+    # (no new reason family is invented).
+    for category in sorted(legacy_upgrade._SOURCE_CATEGORIES):
+        link = _link12(category=category)
+        entry, binding = build_symlink_manifest_entry(
+            link, _MANIFEST_ID_12, 1
+        )
+        assert entry is not None and binding is not None
+        expected = legacy_upgrade._DEFAULT_MIGRATION_REASONS[category]
+        assert entry["repair_reason"] == expected
+        assert binding["repair_reason"] == expected
+        assert isinstance(entry["repair_reason"], str)
+        assert entry["repair_reason"]
+
+
+@pytest.mark.parametrize(
+    ("link", "why"),
+    [
+        # Relative kind whose relocated text is absolute.
+        (
+            _link12(
+                original_link_text="../real.md",
+                relocated_link_text="/abs/target.md",
+            ),
+            "relative kind, absolute relocated text",
+        ),
+        # Relative kind whose original text is absolute.
+        (
+            _link12(
+                original_link_text="/abs/target.md",
+                relocated_link_text="../../../real.md",
+            ),
+            "relative kind, absolute original text",
+        ),
+        # Absolute kind whose text was not preserved verbatim.
+        (
+            _link12(
+                original_link_text="/etc/hosts",
+                relocated_link_text="/etc/other",
+                link_kind="absolute",
+            ),
+            "absolute text not verbatim",
+        ),
+        # Absolute kind with non-absolute text.
+        (
+            _link12(
+                original_link_text="relative.md",
+                relocated_link_text="relative.md",
+                link_kind="absolute",
+            ),
+            "absolute kind, relative text",
+        ),
+        # Invalid link_kind value.
+        (
+            _link12(link_kind="symlink"),
+            "invalid link kind",
+        ),
+        (
+            _link12(link_kind="Relative"),
+            "case-mangled link kind",
+        ),
+    ],
+)
+def test_leaf12_symlink_kind_mismatch_on_fabricated_inputs(link, why):
+    entry, failure = build_symlink_manifest_entry(link, _MANIFEST_ID_12, 1)
+    assert entry is None, why
+    assert failure is not None
+    _assert_symlink_entry_failure(failure)
+
+
+@pytest.mark.parametrize(
+    "manifest_id",
+    ["", "sm-xyz", "SM-01234567", "sm-0123456789", "pm-01234567", 42, None],
+)
+def test_leaf12_invalid_manifest_id_fails_closed(manifest_id):
+    link = _link12()
+    entry, failure = build_symlink_manifest_entry(link, manifest_id, 1)
+    assert entry is None
+    assert failure is not None
+    _assert_symlink_entry_failure(failure)
+
+
+@pytest.mark.parametrize(
+    "index",
+    [0, -1, 1.5, "1", None, True, False],
+)
+def test_leaf12_invalid_index_fails_closed(index):
+    link = _link12()
+    entry, failure = build_symlink_manifest_entry(link, _MANIFEST_ID_12, index)
+    assert entry is None
+    assert failure is not None
+    _assert_symlink_entry_failure(failure)
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        # Wrong key set: missing key.
+        {
+            "path": "docs/TASK.md",
+            "category": "task-document",
+            "original_link_text": "../real.md",
+            "relocated_link_text": "../../../real.md",
+            "link_kind": "relative",
+        },
+        # Wrong key set: extra key.
+        {
+            "path": "docs/TASK.md",
+            "category": "task-document",
+            "original_link_text": "../real.md",
+            "relocated_link_text": "../../../real.md",
+            "link_kind": "relative",
+            "stored_rel": "upgrade-source/20261202-024013/task-documents/TASK.md",
+            "reason": "extra key",
+        },
+        # Reason-shaped file record (Leaf 08 shape) is not a RelocatedLink.
+        _captured(),
+    ],
+)
+def test_leaf12_malformed_record_wrong_key_set_fails_closed(link):
+    entry, failure = build_symlink_manifest_entry(link, _MANIFEST_ID_12, 1)
+    assert entry is None
+    assert failure is not None
+    _assert_symlink_entry_failure(failure)
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        _link12(path="../escape.md"),
+        _link12(path="./docs/TASK.md"),
+        _link12(path="docs//TASK.md"),
+        _link12(path="docs/../TASK.md"),
+        _link12(path=""),
+        _link12(category="unknown-category"),
+        _link12(category=""),
+        _link12(stored_rel="task-documents/TASK.md"),
+        _link12(stored_rel="upgrade-source/20261202-024013/task-documents/../TASK.md"),
+        _link12(stored_rel="upgrade-source/20261202-024013/task-documents/\\TASK.md"),
+        _link12(stored_rel="upgrade-source/20261202-024013/task-documents/."),
+        _link12(stored_rel="/absolute/task-documents/TASK.md"),
+        _link12(stored_rel="upgrade-source/20261202-024013/task-documents/"),
+    ],
+)
+def test_leaf12_unsafe_paths_and_unknown_category_fail_closed(link):
+    entry, failure = build_symlink_manifest_entry(link, _MANIFEST_ID_12, 1)
+    assert entry is None
+    assert failure is not None
+    _assert_symlink_entry_failure(failure)
+
+
+def test_leaf12_non_mapping_input_fails_closed():
+    for bad in ("not a mapping", ["list"], 42, object(), None):
+        entry, failure = build_symlink_manifest_entry(bad, _MANIFEST_ID_12, 1)
+        assert entry is None
+        assert failure is not None
+        _assert_symlink_entry_failure(failure)
+
+
+def test_leaf12_non_string_link_fields_fail_closed():
+    for field in (
+        "path",
+        "category",
+        "original_link_text",
+        "relocated_link_text",
+        "stored_rel",
+    ):
+        link = _link12()
+        link[field] = 42
+        entry, failure = build_symlink_manifest_entry(link, _MANIFEST_ID_12, 1)
+        assert entry is None, field
+        assert failure is not None
+        _assert_symlink_entry_failure(failure)
+
+
+def test_leaf12_empty_link_text_fields_fail_closed():
+    for field in ("original_link_text", "relocated_link_text"):
+        link = _link12()
+        link[field] = ""
+        entry, failure = build_symlink_manifest_entry(link, _MANIFEST_ID_12, 1)
+        assert entry is None, field
+        assert failure is not None
+        _assert_symlink_entry_failure(failure)
+
+
+def test_leaf12_does_not_mutate_input_mapping():
+    link = _link12()
+    before = dict(link)
+    entry, binding = build_symlink_manifest_entry(link, _MANIFEST_ID_12, 1)
+    assert entry is not None and binding is not None
+    assert link == before
+    assert set(link) == set(before)
+
+
+def test_leaf12_performs_no_filesystem_access(monkeypatch):
+    """Leaf 12 must never touch the filesystem on valid or invalid input."""
+    forbidden = (
+        "os.stat",
+        "os.lstat",
+        "os.readlink",
+        "os.mkdir",
+        "os.makedirs",
+        "os.open",
+        "os.scandir",
+        "os.walk",
+        "os.symlink",
+        "pathlib.Path.exists",
+        "pathlib.Path.is_file",
+        "pathlib.Path.is_dir",
+        "pathlib.Path.is_symlink",
+        "pathlib.Path.resolve",
+        "pathlib.Path.stat",
+        "pathlib.Path.lstat",
+        "pathlib.Path.read_bytes",
+        "pathlib.Path.read_text",
+        "pathlib.Path.open",
+        "builtins.open",
+        "os.path.realpath",
+    )
+    calls: list[str] = []
+    for target in forbidden:
+        monkeypatch.setattr(
+            target,
+            lambda *args, _target=target, **kwargs: calls.append(_target),
+            raising=False,
+        )
+    valid = _link12()
+    invalid_samples = (
+        _link12(link_kind="symlink"),
+        _link12(stored_rel="task-documents/TASK.md"),
+        _link12(category="unknown"),
+        "not a mapping",
+    )
+    for link in (valid, *invalid_samples):
+        entry, failure = build_symlink_manifest_entry(
+            link, _MANIFEST_ID_12, 1
+        )
+        assert entry is not None or failure is not None
+    for bad in (0, -1, 1.5, "1"):
+        entry, failure = build_symlink_manifest_entry(valid, _MANIFEST_ID_12, bad)
+        assert entry is None
+        assert failure is not None
+    for bad_id in ("", "sm-xyz", "SM-01234567", "sm-0123456789"):
+        entry, failure = build_symlink_manifest_entry(valid, bad_id, 1)
+        assert entry is None
+        assert failure is not None
+    assert calls == []
+
+
+def test_leaf12_no_target_or_serialization_calls(monkeypatch):
+    """No target-inspecting or serializing call may ever fire."""
+    watched = (
+        "os.stat",
+        "os.lstat",
+        "os.readlink",
+        "os.open",
+        "os.path.realpath",
+        "os.getcwd",
+        "json.dumps",
+        "json.dump",
+        "json.loads",
+    )
+    calls: list[str] = []
+    for target in watched:
+        monkeypatch.setattr(
+            target,
+            lambda *args, _target=target, **kwargs: calls.append(_target),
+            raising=False,
+        )
+    valid = _link12()
+    entry, binding = build_symlink_manifest_entry(valid, _MANIFEST_ID_12, 1)
+    assert entry is not None and binding is not None
+    invalid = _link12(
+        original_link_text="/etc/hosts",
+        relocated_link_text="/etc/other",
+        link_kind="absolute",
+    )
+    entry, failure = build_symlink_manifest_entry(invalid, _MANIFEST_ID_12, 1)
+    assert entry is None and failure is not None
+    assert calls == []
+
+
+def test_leaf12_reason_code_family_is_closed():
+    assert legacy_upgrade.SYMLINK_KIND_MISMATCH == "SYMLINK_KIND_MISMATCH"
+    assert legacy_upgrade._SYMLINK_ENTRY_FAILURE_CODES == _ENTRY12_CODES
+    # This leaf owns no other code, and no other leaf's family contains
+    # a SYMLINK_KIND_MISMATCH member.
+    for codes in (
+        legacy_upgrade._ROOT_FAILURE_CODES,
+        legacy_upgrade._SOURCE_FAILURE_CODES,
+        legacy_upgrade._CAPTURE_FAILURE_CODES,
+        legacy_upgrade._SERIALIZE_FAILURE_CODES,
+        legacy_upgrade._SYMLINK_FAILURE_CODES,
+    ):
+        assert "SYMLINK_KIND_MISMATCH" not in codes
+    assert "SYMLINK_KIND_MISMATCH" not in {
+        "INVALID_SOURCE_SPEC",
+        "SECRET_REDACTED",
+        "GENERATION_CREATE_FAILED",
+        "INPUT_UNREADABLE",
+        "PATH_ESCAPE",
+        "ENTRY_INVALID",
+        "SYMLINK_REFUSED",
+    }
+
+
+def test_leaf12_module_key_set_constants_match_contracts():
+    assert legacy_upgrade._SYMLINK_MANIFEST_ENTRY_KEYS == _ENTRY12_KEYS
+    assert legacy_upgrade._SYMLINK_PATH_MAP_BINDING_KEYS == _BINDING12_KEYS
+    assert legacy_upgrade._RELOCATED_LINK_KEYS == frozenset(
+        (
+            "path",
+            "category",
+            "original_link_text",
+            "relocated_link_text",
+            "link_kind",
+            "stored_rel",
+        )
+    )
+
+
+def test_leaf12_only_one_public_function_added():
+    """Leaf 12 adds exactly build_symlink_manifest_entry as its public unit."""
+    public = {
+        name
+        for name in dir(legacy_upgrade)
+        if not name.startswith("_")
+        and callable(getattr(legacy_upgrade, name))
+        and getattr(legacy_upgrade, name).__module__
+        == legacy_upgrade.__name__
+    }
+    expected = {
+        "normalize_relative_path",
+        "resolve_authorized_task_root",
+        "validate_source_spec",
+        "classify_secret_like_source",
+        "allocate_generation_directory",
+        "scan_input_lstat",
+        "precheck_regular_source",
+        "capture_regular_source_file",
+        "build_regular_manifest_entry",
+        "serialize_manifest_and_path_map",
+        "relocate_source_symlink",
+        "build_symlink_manifest_entry",
+    }
+    assert public == expected
+
+
+def test_leaf12_accepts_real_leaf11_relocated_link_record(tmp_path):
+    """A real Leaf 11 RelocatedLink record round-trips through Leaf 12."""
+    gen = _gen11(tmp_path)
+    _make_source_link(tmp_path, "docs/TASK.md", "../real.md")
+    (tmp_path / "real.md").write_text("real", encoding="utf-8")
+    record, failure = relocate_source_symlink(
+        tmp_path, _link_spec("docs/TASK.md"), gen
+    )
+    assert failure is None
+    assert record is not None
+    entry, binding = build_symlink_manifest_entry(
+        record, "sm-00000001", 1
+    )
+    assert entry is not None and binding is not None
+    assert entry["entry_id"] == "sm-00000001-s001"
+    assert entry["path_map_binding"] == binding["binding_id"] == "pm-001"
+    assert entry["link_object_path"] == record["path"]
+    assert entry["original_link_text"] == record["original_link_text"]
+    assert entry["relocated_link_text"] == record["relocated_link_text"]
+    assert entry["relocated_link_text"] == binding["relocated_link_text"]
+    assert entry["link_kind"] == binding["link_kind"] == record["link_kind"]
+    assert entry["stored_relative_path"] == record["stored_rel"]
+    assert entry["target_status"] == "UNKNOWN"
+    assert entry["target_checked"] is False
+    assert binding["link_object_preserved"] is True
+
+
+def test_leaf12_accepts_real_leaf11_dangling_absolute_record(tmp_path):
+    """A dangling absolute link from Leaf 11 is still UNKNOWN/unchecked."""
+    gen = _gen11(tmp_path)
+    literal = "/nonexistent/absolute/target.md"
+    _make_source_link(tmp_path, "docs/absent.md", literal, create_target=False)
+    record, failure = relocate_source_symlink(
+        tmp_path, _link_spec("docs/absent.md"), gen
+    )
+    assert failure is None
+    assert record is not None
+    assert record["link_kind"] == "absolute"
+    entry, binding = build_symlink_manifest_entry(
+        record, "sm-00000001", 2
+    )
+    assert entry is not None and binding is not None
+    assert entry["link_kind"] == "absolute"
+    assert entry["relocated_link_text"] == literal
+    assert entry["target_status"] == "UNKNOWN"
+    assert entry["target_checked"] is False
+    assert entry["target_preserved"] is True
+    assert binding["link_object_preserved"] is True
