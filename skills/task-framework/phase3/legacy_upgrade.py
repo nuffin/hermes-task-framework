@@ -2,8 +2,10 @@
 
 This module implements the function-level split of the legacy upgrade
 source-capture pipeline.  Each leaf of the design adds exactly one
-function to this module; this commit carries Leaf 01 through Leaf 13
-plus Leaf 15 (the Leaf 14 composition lands last, per the design).
+function to this module.  All fifteen leaves are now present: the
+Leaf 14 orchestration landed last, after every primitive — including
+the readback — was independently tested, and its commit finalized the
+module's ``__all__`` public surface.
 
 Leaf 01 — ``normalize_relative_path``
     Pure normalization of exactly one caller-supplied path value into a
@@ -171,6 +173,26 @@ Leaf 13 — ``preflight_capture_plan``
     never constructed.  Every preflight refusal is a pre-generation
     refusal with an empty write set and no filesystem write of any
     kind; no generation directory is allocated here.
+
+Leaf 14 — ``capture_source_snapshot``
+    The one public orchestration of the whole capture in the mandated
+    order — preflight plan (Leaf 13) → generation allocation (Leaf 05)
+    → bounded regular writes (Leaf 08) and symlink relocations (Leaf
+    11) → entry construction (Leaves 09 and 12) → canonical
+    serialization (Leaf 10) → final readback (Leaf 15).  It performs no
+    filesystem operation of its own; every envelope write comes from a
+    composed leaf, and the ordered ``write_set`` is exactly the union
+    of those leaves' actual writes.  Success is returned only when
+    Leaf 15's readback reports ``ok``; a failure after generation
+    allocation (bounded write, entry construction, serialization, or
+    readback) returns the single ``SOURCE_CAPTURE_ABORTED`` code with
+    the exact ordered write set and a complete ``generation_preserved``
+    block — the generation envelope is never deleted, rolled back, or
+    overwritten.  Every pre-generation refusal propagates its owning
+    member code verbatim with an empty write set and leaves no
+    ``upgrade-source/`` tree.  The closed, JSON-serializable result
+    carries the established ``legacy-upgrade-source-capture-result``
+    fields, and this leaf's commit finalizes the module ``__all__``.
 
 Leaf 15 — ``readback_source_snapshot``
     Strictly read-only verification of one completed source snapshot
@@ -733,6 +755,55 @@ _READBACK_PREDICATE_KEYS: tuple[str, ...] = (
     "input_retained_in_place",
     "ok",
 )
+
+# Leaf 14 owns the single-member ``SOURCE_CAPTURE_*`` reason-code family
+# (design §2, reason-code ownership rule): one mid-write abort code for a
+# failure during stages D–F (bounded write, entry construction,
+# serialization, or readback) after generation allocation.  Every
+# pre-generation refusal — ``ROOT_*``, ``SPEC_*``/``PATH_ESCAPE``,
+# ``SECRET_*``, ``INPUT_*``, ``SOURCE_*`` or ``PREFLIGHT_*`` — propagates
+# its owning leaf's code verbatim and is never translated into this
+# family.  No other reason-code family is defined or emitted here.
+SOURCE_CAPTURE_ABORTED = "SOURCE_CAPTURE_ABORTED"
+
+_SOURCE_CAPTURE_FAILURE_CODES: frozenset[str] = frozenset(
+    (SOURCE_CAPTURE_ABORTED,)
+)
+
+# Closed result schema identity (design Leaf 14, the audited Step 02A
+# public result contract preserved verbatim): the closed
+# ``legacy-upgrade-source-capture-result`` v1 record every caller of the
+# one public orchestration consumes.
+_RESULT_SCHEMA = "legacy-upgrade-source-capture-result"
+_RESULT_VERSION = "v1"
+
+# Success code of the closed result (design Leaf 14): the single success
+# member of the result's ``code`` field.  It is result data, not a
+# refusal code, and stays in the audited public contract.
+_SOURCE_CAPTURED = "SOURCE_CAPTURED"
+
+# Fixed manifest schema literals (design Leaf 14 / Step 01 schema
+# ``source-manifest.json`` v2 and ``path-map.json`` v2): the two
+# authority-record identities and versions, plus the fixed
+# upgrade-kind marker of the ``generation`` block.
+_MANIFEST_SCHEMA = "task-framework/legacy-upgrade-source-manifest"
+_MANIFEST_VERSION = "2"
+_PATH_MAP_SCHEMA = "task-framework/legacy-upgrade-path-map"
+_PATH_MAP_VERSION = "2"
+_UPGRADE_KIND = "legacy-task-rebuild-in-place"
+
+# Fixed manifest field literals preserved verbatim from the audited
+# Step 02A candidate (design Leaf 14): the subtask inventory reference
+# is a hardcoded schema string deferred to the controller design
+# (design §6 item 5 — Leaf 14 records it verbatim and performs no
+# subtask discovery), and the path-map reference names the sibling
+# authority file (Leaf 10's closed file name).
+_SUBTASK_INVENTORY_REF = "subtask-inventory.json"
+
+# Exit-code literals of the closed result contract (design Leaf 14):
+# success is ``0`` and every refusal is a non-success exit.
+_EXIT_SUCCESS = 0
+_EXIT_FAILURE = 1
 
 
 def _under_excluded_prefix(normalized: str) -> bool:
@@ -4706,3 +4777,542 @@ def readback_source_snapshot(
         "ok": ok,
     }
     return report, None
+
+
+
+
+
+# Leaf 14 — capture_source_snapshot
+
+
+def _format_timezone(moment: datetime) -> str:
+    """Format one moment's UTC offset as the schema's ``±HH:MM`` form.
+
+    Kept verbatim from the audited Step 02A candidate (design Leaf 14):
+    ``moment.strftime("%z")`` yields ``±HHMM`` on every supported
+    platform, which is split into ``±HH:MM``; an empty or short offset
+    falls back to the UTC literal.
+    """
+    offset = moment.strftime("%z")
+    if len(offset) == 5:
+        return f"{offset[:3]}:{offset[3:]}"
+    return offset or "+00:00"
+
+
+def _result_refusal(
+    code: str,
+    message: str,
+    *,
+    write_set: Sequence[str] = (),
+    generation_preserved: Mapping[str, Any] | None = None,
+    manifest: Mapping[str, Any] | None = None,
+    path_map: Mapping[str, Any] | None = None,
+    readback: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build one closed ``legacy-upgrade-source-capture-result`` refusal.
+
+    The base shape is exactly the audited public contract — ``ok``,
+    ``code``/``error_code``, ``message``, ``mutation_applied``,
+    ``write_set`` and ``exit_code``.  The evidence blocks are attached
+    only when they exist: a post-allocation abort always carries
+    ``generation_preserved`` and the exact ordered ``write_set``; a
+    serialization or readback failure additionally preserves the
+    manifest/path-map summaries and the readback report as applicable.
+    """
+    result: dict[str, Any] = {
+        "schema": _RESULT_SCHEMA,
+        "version": _RESULT_VERSION,
+        "ok": False,
+        "code": code,
+        "error_code": code,
+        "message": message,
+        "mutation_applied": False,
+        "write_set": list(write_set),
+        "exit_code": _EXIT_FAILURE,
+    }
+    if generation_preserved is not None:
+        result["generation_preserved"] = dict(generation_preserved)
+    if manifest is not None:
+        result["manifest"] = dict(manifest)
+    if path_map is not None:
+        result["path_map"] = dict(path_map)
+    if readback is not None:
+        result["readback"] = dict(readback)
+    return result
+
+
+def _propagated_refusal(failure: Failure) -> dict[str, Any]:
+    """Convert one pre-generation member refusal into a closed result.
+
+    The member leaf's ``code`` and ``message`` propagate verbatim —
+    never translated into ``SOURCE_CAPTURE_ABORTED`` — with an empty
+    write set: a pre-generation refusal leaves no ``upgrade-source/``
+    tree because Leaf 05 never ran.
+    """
+    return {
+        "schema": _RESULT_SCHEMA,
+        "version": _RESULT_VERSION,
+        "ok": False,
+        "code": failure["code"],
+        "error_code": failure["code"],
+        "message": failure["message"],
+        "mutation_applied": False,
+        "write_set": [],
+        "exit_code": _EXIT_FAILURE,
+    }
+
+
+def _jsonable(value: Any) -> Any:
+    """Convert one internal value to its established external form.
+
+    ``Path`` becomes ``str`` and ``datetime`` becomes ``isoformat()``
+    so the closed result is JSON-serializable without changing any
+    canonical manifest/path-map record; mappings and sequences convert
+    recursively, and every other value passes through unchanged.
+    """
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, Mapping):
+        return {key: _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    return value
+
+
+def capture_source_snapshot(
+    task_root: str | Path,
+    *,
+    source_files: Sequence[str | Mapping[str, Any]] = (),
+    excluded_paths: Sequence[str] = (),
+    task_id: str | None = None,
+    task_name: str | None = None,
+    source_format: str = "legacy",
+    actor: Mapping[str, Any] | None = None,
+    authorized_roots: Sequence[str | Path] = (),
+    input_dir: str = "input",
+    input_digests: bool = True,
+    captured_at: datetime | None = None,
+    discovered_at: datetime | None = None,
+) -> dict[str, Any]:
+    """Capture one deterministic, fail-closed source snapshot generation.
+
+    This is the one public orchestration of the source-capture design
+    (Leaf 14).  It composes the already-tested leaves in the mandated
+    order and performs no filesystem operation of its own:
+
+    1. ``preflight_capture_plan`` (Leaf 13) with the public admission
+       parameters — a refusal propagates the member leaf's code
+       verbatim with ``write_set == []`` and leaves no
+       ``upgrade-source/`` tree;
+    2. ``allocate_generation_directory`` (Leaf 05) with the plan's
+       ``abs_root`` and the plan's moment;
+    3. per routed source, in deterministic plan order,
+       ``capture_regular_source_file`` (Leaf 08) for ``"regular"`` and
+       ``relocate_source_symlink`` (Leaf 11) for ``"symlink"`` — each
+       successful record extends the ordered write set;
+    4. dense 1-based manifest indexes through
+       ``build_regular_manifest_entry`` (Leaf 09) and
+       ``build_symlink_manifest_entry`` (Leaf 12);
+    5. the canonical v2 manifest and path-map mappings, serialized
+       exactly once through ``serialize_manifest_and_path_map``
+       (Leaf 10);
+    6. the closed ``SnapshotFacts`` record for Leaf 15;
+    7. ``readback_source_snapshot`` (Leaf 15) exactly once — success is
+       returned only when the report's ``ok`` is ``True``.
+
+    Any failure after generation allocation — a bounded write, entry
+    construction, serialization, or readback failure — returns
+    ``SOURCE_CAPTURE_ABORTED`` with the exact ordered ``write_set`` and
+    a complete ``generation_preserved`` block; the generation envelope
+    and every partial stored object are preserved as evidence and
+    never deleted, rolled back, or overwritten.  Original source files
+    and ``input/`` always remain in place.
+
+    The returned dictionary is the closed, JSON-serializable
+    ``legacy-upgrade-source-capture-result`` v1 record: ``ok``,
+    ``code``, ``message``, ``mutation_applied``, ``exit_code``,
+    ``write_set``, ``generation``, ``manifest``, ``path_map``,
+    ``input_inventory``, ``captured_entries``, ``symlink_entries``,
+    ``excluded``, ``readback`` and ``actor``; failures add the
+    applicable ``generation_preserved``, ``manifest``, ``path_map`` and
+    ``readback`` blocks.
+    """
+    # ---- Stage A–C: the read-only preflight plan (Leaf 13). ----------
+    plan, plan_failure = preflight_capture_plan(
+        task_root,
+        source_files=source_files,
+        excluded_paths=excluded_paths,
+        authorized_roots=authorized_roots,
+        input_dir=input_dir,
+        input_digests=input_digests,
+        actor=actor,
+        captured_at=captured_at,
+    )
+    if plan_failure is not None:
+        return _propagated_refusal(plan_failure)
+    assert plan is not None
+    abs_root = plan["abs_root"]
+    moment = plan["moment"]
+
+    # ---- Stage D: generation allocation (Leaf 05). --------------------
+    allocation, allocation_failure = allocate_generation_directory(
+        abs_root, moment
+    )
+    if allocation_failure is not None:
+        # Leaf 05's refusal carries its own established semantics
+        # (``GENERATION_CREATE_FAILED``): no partial generation
+        # directory was created, so the refusal propagates verbatim
+        # with an empty write set, exactly like a pre-generation one.
+        return _propagated_refusal(allocation_failure)
+    assert allocation is not None
+    generation_rel = allocation["generation_rel"]
+    generation_id = allocation["generation_id"]
+    write_set: list[str] = []
+    preserved: dict[str, Any] = {
+        "generation_id": generation_id,
+        "directory": generation_rel,
+        "path": str(allocation["directory"]),
+    }
+
+    # ---- Stage D: bounded writes (Leaves 08 and 11). ------------------
+    captured_files: list[dict[str, Any]] = []
+    relocated_links: list[dict[str, Any]] = []
+    for routed in plan["routed"]:
+        spec = routed["spec"]
+        if routed["kind"] == _SOURCE_ROUTE_SYMLINK:
+            link, link_failure = relocate_source_symlink(
+                abs_root, spec, generation_rel
+            )
+            if link is None or link_failure is not None:
+                message = (
+                    link_failure["message"]
+                    if link_failure is not None
+                    else "relocate_source_symlink returned neither a"
+                    " record nor a failure"
+                )
+                return _result_refusal(
+                    SOURCE_CAPTURE_ABORTED,
+                    f"source capture aborted during symlink relocation:"
+                    f" {message}",
+                    write_set=write_set,
+                    generation_preserved=preserved,
+                )
+            relocated_links.append(link)
+            write_set.append(link["stored_rel"])
+        else:
+            captured, capture_failure = capture_regular_source_file(
+                abs_root, spec, generation_rel
+            )
+            if captured is None or capture_failure is not None:
+                message = (
+                    capture_failure["message"]
+                    if capture_failure is not None
+                    else "capture_regular_source_file returned neither a"
+                    " record nor a failure"
+                )
+                return _result_refusal(
+                    SOURCE_CAPTURE_ABORTED,
+                    f"source capture aborted during regular capture:"
+                    f" {message}",
+                    write_set=write_set,
+                    generation_preserved=preserved,
+                )
+            captured_files.append(captured)
+            write_set.append(captured["stored_rel"])
+
+    # ---- Stage E: entry construction (Leaves 09 and 12). --------------
+    # Dense 1-based indexes: files first (in capture order), then
+    # symlinks (in relocation order), so fNNN/sNNN and pm-NNN are dense
+    # and deterministic for the manifest id below.
+    manifest_id = "sm-" + hashlib.sha256(
+        f"{abs_root}|{generation_id}".encode("utf-8")
+    ).hexdigest()[:8]
+    file_entries: list[dict[str, Any]] = []
+    bindings: list[dict[str, Any]] = []
+    for index, captured in enumerate(captured_files, start=1):
+        entry, entry_or_failure = build_regular_manifest_entry(
+            captured, manifest_id, index
+        )
+        if entry is None:
+            # Leaf 09's contract: success is exactly ``(entry,
+            # binding)``; refusal is ``(None, Failure)`` with the
+            # failure on the second slot.
+            failure = entry_or_failure
+            message = (
+                failure["message"]
+                if isinstance(failure, Mapping)
+                else "build_regular_manifest_entry returned neither an"
+                " entry nor a failure"
+            )
+            return _result_refusal(
+                SOURCE_CAPTURE_ABORTED,
+                f"source capture aborted during manifest entry"
+                f" construction: {message}",
+                write_set=write_set,
+                generation_preserved=preserved,
+            )
+        binding = entry_or_failure
+        if binding is None:
+            return _result_refusal(
+                SOURCE_CAPTURE_ABORTED,
+                "source capture aborted during manifest entry"
+                " construction: binding missing",
+                write_set=write_set,
+                generation_preserved=preserved,
+            )
+        file_entries.append(entry)
+        bindings.append(binding)
+    symlink_entries: list[dict[str, Any]] = []
+    for offset, link in enumerate(relocated_links, start=1):
+        index = len(captured_files) + offset
+        entry, entry_or_failure = build_symlink_manifest_entry(
+            link, manifest_id, index
+        )
+        if entry is None:
+            failure = entry_or_failure
+            message = (
+                failure["message"]
+                if isinstance(failure, Mapping)
+                else "build_symlink_manifest_entry returned neither an"
+                " entry nor a failure"
+            )
+            return _result_refusal(
+                SOURCE_CAPTURE_ABORTED,
+                f"source capture aborted during symlink entry"
+                f" construction: {message}",
+                write_set=write_set,
+                generation_preserved=preserved,
+            )
+        binding = entry_or_failure
+        if binding is None:
+            return _result_refusal(
+                SOURCE_CAPTURE_ABORTED,
+                "source capture aborted during symlink entry"
+                " construction: binding missing",
+                write_set=write_set,
+                generation_preserved=preserved,
+            )
+        symlink_entries.append(entry)
+        bindings.append(binding)
+
+    # ---- Stage E: canonical manifest and path-map assembly. -----------
+    # ``source_envelope_digest`` is derived from the captured
+    # ``stored_rel:sha256`` facts, sorted by stored_rel (the audited
+    # candidate's exact convention); ``manifest_readback_ok`` is
+    # asserted after Leaf 10's write-time readback and Leaf 15's final
+    # verification both succeed (the value below is written into the
+    # manifest only because the serialization and readback stages —
+    # which this assertion precedes and completes — are the design's
+    # owners of its truth).
+    envelope_payload = "\n".join(
+        f"{item['stored_rel']}:{item['sha256']}"
+        for item in sorted(captured_files, key=lambda e: e["stored_rel"])
+    )
+    source_envelope_digest = hashlib.sha256(
+        envelope_payload.encode("utf-8")
+    ).hexdigest()
+    discovered_iso = (
+        discovered_at.isoformat()
+        if discovered_at is not None
+        else moment.isoformat()
+    )
+    manifest: dict[str, Any] = {
+        "schema": _MANIFEST_SCHEMA,
+        "version": _MANIFEST_VERSION,
+        "manifest_id": manifest_id,
+        "generation": {
+            "generation_id": generation_id,
+            "directory": generation_rel,
+            "captured_at": moment.isoformat(),
+            "captured_at_timezone": _format_timezone(moment),
+            "upgrade_kind": _UPGRADE_KIND,
+            "append_only": True,
+            "task_root_unchanged": True,
+        },
+        "source_task": {
+            "task_id": task_id,
+            "task_name": task_name or abs_root.name,
+            "root": str(abs_root),
+            "root_unmodified": True,
+            "directory_name_preserved": True,
+            "format": source_format,
+            "discovered_at": discovered_iso,
+        },
+        "capture": {
+            "actor": dict(plan["actor"]),
+            "read_only_completed": True,
+            "no_follow": True,
+            "containment_verified": True,
+            "readback": {
+                "source_envelope_digest": source_envelope_digest,
+                "manifest_readback_ok": True,
+            },
+        },
+        "input_inventory": plan["input_inventory"],
+        "files": file_entries,
+        "symlinks": symlink_entries,
+        "excluded": plan["excluded_records"],
+        "subtask_inventory_ref": _SUBTASK_INVENTORY_REF,
+        "path_map_ref": _PATH_MAP_FILE_NAME,
+    }
+    path_map: dict[str, Any] = {
+        "schema": _PATH_MAP_SCHEMA,
+        "version": _PATH_MAP_VERSION,
+        "source_generation": generation_rel,
+        "source_task_root": str(abs_root),
+        "bindings": bindings,
+    }
+
+    # ---- Stage E: serialization (Leaf 10), exactly once. --------------
+    serialization, serialization_failure = serialize_manifest_and_path_map(
+        manifest, path_map, abs_root, generation_rel
+    )
+    if serialization is None or serialization_failure is not None:
+        message = (
+            serialization_failure["message"]
+            if serialization_failure is not None
+            else "serialize_manifest_and_path_map returned neither a"
+            " record nor a failure"
+        )
+        return _result_refusal(
+            SOURCE_CAPTURE_ABORTED,
+            f"source capture aborted during serialization: {message}",
+            write_set=write_set,
+            generation_preserved=preserved,
+        )
+    manifest_summary = serialization["manifest"]
+    path_map_summary = serialization["path_map"]
+    # The two authority paths join the ordered write set after the
+    # bounded object writes, in the deterministic manifest-then-map
+    # order Leaf 10 performed them.
+    write_set.append(manifest_summary["relative_path"])
+    write_set.append(path_map_summary["relative_path"])
+
+    # ---- Stage F: the closed SnapshotFacts record for Leaf 15. --------
+    facts: dict[str, Any] = {
+        "generation_rel": generation_rel,
+        "manifest": {
+            "relative_path": manifest_summary["relative_path"],
+            "digest": manifest_summary["digest"],
+            "record": manifest,
+        },
+        "path_map": {
+            "relative_path": path_map_summary["relative_path"],
+            "digest": path_map_summary["digest"],
+            "record": path_map,
+        },
+        "captured_files": captured_files,
+        "relocated_links": relocated_links,
+        "manifest_file_entries": file_entries,
+        "manifest_symlink_entries": symlink_entries,
+        "path_map_bindings": bindings,
+        "input_rel": normalize_relative_path(input_dir),
+        "input_present": plan["input_present"],
+    }
+    report, readback_failure = readback_source_snapshot(abs_root, facts)
+    if report is None or report.get("ok") is not True:
+        message = (
+            readback_failure["message"]
+            if readback_failure is not None
+            else "source capture readback verification failed"
+        )
+        return _result_refusal(
+            SOURCE_CAPTURE_ABORTED,
+            f"source capture aborted during readback: {message}",
+            write_set=write_set,
+            generation_preserved=preserved,
+            manifest=manifest_summary,
+            path_map=path_map_summary,
+            readback=report,
+        )
+
+    # ---- Stage G: the closed success result. ---------------------------
+    return {
+        "schema": _RESULT_SCHEMA,
+        "version": _RESULT_VERSION,
+        "ok": True,
+        "code": _SOURCE_CAPTURED,
+        "message": (
+            f"captured {len(file_entries)} source file(s) and"
+            f" {len(symlink_entries)} symlink(s) into {generation_rel}"
+        ),
+        "mutation_applied": True,
+        "exit_code": _EXIT_SUCCESS,
+        "write_set": list(write_set),
+        "generation": {
+            "generation_id": generation_id,
+            "directory": generation_rel,
+            "path": str(allocation["directory"]),
+            "collision_suffix": allocation["collision_suffix"],
+            "captured_at": moment.isoformat(),
+        },
+        "manifest": dict(manifest_summary),
+        "path_map": dict(path_map_summary),
+        "input_inventory": dict(plan["input_inventory"]),
+        "captured_entries": list(file_entries),
+        "symlink_entries": list(symlink_entries),
+        "excluded": list(plan["excluded_records"]),
+        "readback": dict(report),
+        "actor": _jsonable(plan["actor"]),
+    }
+
+
+# Closed public surface of this module (design Leaf 14): the 15 approved
+# public leaves — one per design leaf, with Leaf 14 as the single public
+# orchestration — plus the module's public reason-code and record-type
+# names that are part of the established module contract.  No private
+# helper is ever exported.
+__all__ = [
+    # The 15 approved public leaves (design §2).
+    "normalize_relative_path",
+    "resolve_authorized_task_root",
+    "validate_source_spec",
+    "classify_secret_like_source",
+    "allocate_generation_directory",
+    "scan_input_lstat",
+    "precheck_regular_source",
+    "capture_regular_source_file",
+    "build_regular_manifest_entry",
+    "serialize_manifest_and_path_map",
+    "relocate_source_symlink",
+    "build_symlink_manifest_entry",
+    "preflight_capture_plan",
+    "capture_source_snapshot",
+    "readback_source_snapshot",
+    # Closed record types (design §2 shared contract types).
+    "Failure",
+    "SourceSpec",
+    "CapturedFile",
+    "RelocatedLink",
+    # Public reason codes owned by the individual leaves (design §2).
+    "ROOT_MISSING",
+    "ROOT_UNREADABLE",
+    "ROOT_IS_SYMLINK",
+    "ROOT_NOT_DIRECTORY",
+    "ROOT_SYMLINK_ANCESTOR",
+    "ROOT_AUTHORIZATION_MISSING",
+    "ROOT_OUTSIDE_AUTHORIZED",
+    "INVALID_SOURCE_SPEC",
+    "SECRET_REDACTED",
+    "UNREFERENCED",
+    "INPUT_UNREADABLE",
+    "SOURCE_MISSING",
+    "SOURCE_UNREADABLE",
+    "SOURCE_NOT_REGULAR",
+    "SOURCE_SYMLINK_ANCESTOR",
+    "GENERATION_CREATE_FAILED",
+    "CAPTURE_WRITE_FAILED",
+    "CAPTURE_DIGEST_MISMATCH",
+    "ENTRY_INVALID",
+    "SERIALIZE_WRITE_FAILED",
+    "SERIALIZE_READBACK_MISMATCH",
+    "SYMLINK_REFUSED",
+    "SYMLINK_KIND_MISMATCH",
+    "PREFLIGHT_ACTOR_INCOMPLETE",
+    "PREFLIGHT_PLAN_INCONSISTENT",
+    "PREFLIGHT_STORED_PATH_COLLISION",
+    "SOURCE_CAPTURE_ABORTED",
+    "READBACK_MISMATCH",
+]

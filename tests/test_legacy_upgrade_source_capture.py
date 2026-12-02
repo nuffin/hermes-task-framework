@@ -1,12 +1,14 @@
 """Leaf tests for the legacy upgrade source-capture function split.
 
 Each leaf of the source-capture design owns one section of this file.
-This commit carries the Leaf 01 through Leaf 13 sections plus the
-Leaf 15 section (the Leaf 14 composition lands last, per the design).
+This file now carries all fifteen leaf sections: Leaf 01 through Leaf
+13, Leaf 15 (whose readback is independently tested first), and the
+Leaf 14 composition, which landed last per the design.
 """
 from __future__ import annotations
 
 import errno
+import hashlib
 import importlib.util
 import json
 import os
@@ -4202,6 +4204,7 @@ def test_leaf10_only_one_public_function_added():
         "build_symlink_manifest_entry",
         "preflight_capture_plan",
         "readback_source_snapshot",
+        "capture_source_snapshot",
     }
     assert public == expected
 
@@ -4935,6 +4938,7 @@ def test_leaf11_only_one_public_function_added():
         "build_symlink_manifest_entry",
         "preflight_capture_plan",
         "readback_source_snapshot",
+        "capture_source_snapshot",
     }
     assert public == expected
 
@@ -5541,6 +5545,7 @@ def test_leaf12_only_one_public_function_added():
         "build_symlink_manifest_entry",
         "preflight_capture_plan",
         "readback_source_snapshot",
+        "capture_source_snapshot",
     }
     assert public == expected
 
@@ -6467,6 +6472,7 @@ def test_leaf13_only_one_public_function_added():
         "build_symlink_manifest_entry",
         "preflight_capture_plan",
         "readback_source_snapshot",
+        "capture_source_snapshot",
     }
     assert public == expected
 
@@ -7034,5 +7040,1076 @@ def test_leaf15_only_one_public_function_added():
         "build_symlink_manifest_entry",
         "preflight_capture_plan",
         "readback_source_snapshot",
+        "capture_source_snapshot",
     }
     assert public == expected
+
+
+# Leaf 14 — capture_source_snapshot
+
+capture_source_snapshot = legacy_upgrade.capture_source_snapshot
+
+_RESULT14_KEYS = (
+    "schema",
+    "version",
+    "ok",
+    "code",
+    "error_code",
+    "message",
+    "mutation_applied",
+    "exit_code",
+    "write_set",
+)
+
+_ACTOR14_FULL = dict(_ACTOR13_FULL)
+
+_MOMENT14 = datetime(2026, 12, 2, 2, 40, 13, tzinfo=timezone.utc)
+_DISCOVERED14 = datetime(2026, 12, 2, 2, 40, 10, tzinfo=timezone.utc)
+
+_TASK14_ROOT_ENTRIES = {
+    "TASK.md",
+    "docs",
+    "evidence",
+    "input",
+    "upgrade-source",
+}
+
+
+def _task14(tmp_path: Path) -> tuple[Path, Path]:
+    """One authorized task root with regular, symlink, and input fixtures."""
+    auth = tmp_path / "auth"
+    task = auth / "task"
+    (task / "docs").mkdir(parents=True)
+    (task / "TASK.md").write_text("task body", encoding="utf-8")
+    (task / "docs" / "brief.md").write_text("brief body", encoding="utf-8")
+    (task / "evidence").mkdir()
+    os.symlink("../TASK.md", task / "evidence" / "link.md")
+    inp = task / "input"
+    inp.mkdir()
+    (inp / "data.csv").write_text("a,b\n", encoding="utf-8")
+    (inp / "token.txt").write_text("secret-value", encoding="utf-8")
+    return task, auth
+
+
+def _sources14() -> list[Any]:
+    return [
+        "TASK.md",
+        {"path": "docs/brief.md", "category": "step-brief"},
+        {"path": "evidence/link.md", "category": "completion-claim"},
+    ]
+
+
+def _capture14(task: Path, auth: Path, **overrides: Any) -> dict[str, Any]:
+    """Run one capture with the section's standard happy-path arguments."""
+    kwargs: dict[str, Any] = {
+        "source_files": _sources14(),
+        "excluded_paths": ["cache/tmp-01", "old.env"],
+        "task_id": "20260801-120000.report-d4e5f6",
+        "task_name": "report",
+        "authorized_roots": [auth],
+        "actor": _ACTOR14_FULL,
+        "captured_at": _MOMENT14,
+        "discovered_at": _DISCOVERED14,
+    }
+    kwargs.update(overrides)
+    return capture_source_snapshot(task, **kwargs)
+
+
+def _assert_success14(result: dict[str, Any]) -> None:
+    assert result["ok"] is True
+    assert result["code"] == "SOURCE_CAPTURED"
+    assert result["mutation_applied"] is True
+    assert result["exit_code"] == 0
+    assert result["schema"] == "legacy-upgrade-source-capture-result"
+    assert result["version"] == "v1"
+    for key in (
+        "generation",
+        "manifest",
+        "path_map",
+        "input_inventory",
+        "captured_entries",
+        "symlink_entries",
+        "excluded",
+        "readback",
+        "actor",
+        "write_set",
+    ):
+        assert key in result, key
+
+
+def _assert_aborted14(result: dict[str, Any]) -> dict[str, Any]:
+    """One closed SOURCE_CAPTURE_ABORTED refusal with preservation facts."""
+    for key in _RESULT14_KEYS:
+        assert key in result, key
+    assert result["ok"] is False
+    assert result["code"] == "SOURCE_CAPTURE_ABORTED"
+    assert result["error_code"] == "SOURCE_CAPTURE_ABORTED"
+    assert result["mutation_applied"] is False
+    assert result["exit_code"] == 1
+    assert isinstance(result["message"], str) and result["message"]
+    assert isinstance(result["write_set"], list)
+    preserved = result["generation_preserved"]
+    assert set(preserved) == {"generation_id", "directory", "path"}
+    assert preserved["directory"].startswith("upgrade-source/")
+    return result
+
+
+def _tree14(root: Path) -> set[str]:
+    return {str(path.relative_to(root)) for path in root.rglob("*")}
+
+
+def test_leaf14_end_to_end_happy_path(tmp_path):
+    task, auth = _task14(tmp_path)
+    result = _capture14(task, auth)
+    _assert_success14(result)
+    # Ordered write set: two regular writes, one symlink relocation,
+    # then the manifest and path map (Leaf 10's deterministic order).
+    generation_rel = result["generation"]["directory"]
+    assert result["write_set"] == [
+        f"{generation_rel}/task-documents/TASK.md",
+        f"{generation_rel}/step-briefs/brief.md",
+        f"{generation_rel}/completion-claims/link.md",
+        f"{generation_rel}/source-manifest.json",
+        f"{generation_rel}/path-map.json",
+    ]
+    # Final readback: every predicate true, success gated on ok.
+    for key, value in result["readback"].items():
+        assert value is True, key
+    assert result["readback"]["ok"] is True
+    # Dense indexes and coherent bindings.  The manifest id is the
+    # deterministic sm-<8hex> of "<abs_root>|<generation_id>".
+    manifest_id = "sm-" + hashlib.sha256(
+        f"{Path(os.path.abspath(task))}|20261202-024013".encode("utf-8")
+    ).hexdigest()[:8]
+    assert [e["entry_id"] for e in result["captured_entries"]] == [
+        f"{manifest_id}-f001",
+        f"{manifest_id}-f002",
+    ]
+    assert [e["entry_id"] for e in result["symlink_entries"]] == [
+        f"{manifest_id}-s003"
+    ]
+    manifest = json.loads(
+        (task / generation_rel / "source-manifest.json").read_bytes()
+    )
+    path_map = json.loads(
+        (task / generation_rel / "path-map.json").read_bytes()
+    )
+    assert manifest["manifest_id"] == manifest_id
+    assert [b["binding_id"] for b in path_map["bindings"]] == [
+        "pm-001",
+        "pm-002",
+        "pm-003",
+    ]
+    for entry in result["captured_entries"]:
+        matches = [
+            b
+            for b in path_map["bindings"]
+            if b["binding_id"] == entry["path_map_binding"]
+        ]
+        assert len(matches) == 1
+        assert matches[0]["stored_relative_path"] == (
+            entry["stored_relative_path"]
+        )
+    for entry in result["symlink_entries"]:
+        matches = [
+            b
+            for b in path_map["bindings"]
+            if b["binding_id"] == entry["path_map_binding"]
+        ]
+        assert len(matches) == 1
+        assert matches[0]["stored_relative_path"] == (
+            entry["stored_relative_path"]
+        )
+    # Manifest bytes: canonical digest and round-trip.
+    manifest_bytes = (task / generation_rel / "source-manifest.json").read_bytes()
+    assert hashlib.sha256(manifest_bytes).hexdigest() == (
+        result["manifest"]["digest"]
+    )
+    assert json.loads(manifest_bytes) == manifest
+    # Manifest facts: moment, actor, source metadata, input inventory.
+    assert manifest["generation"]["generation_id"] == (
+        result["generation"]["generation_id"]
+    )
+    assert manifest["generation"]["captured_at"] == (
+        _MOMENT14.isoformat()
+    )
+    assert manifest["source_task"]["task_id"] == (
+        "20260801-120000.report-d4e5f6"
+    )
+    assert manifest["source_task"]["task_name"] == "report"
+    assert manifest["source_task"]["format"] == "legacy"
+    assert manifest["source_task"]["discovered_at"] == (
+        _DISCOVERED14.isoformat()
+    )
+    assert manifest["capture"]["actor"] == dict(_ACTOR14_FULL)
+    assert manifest["capture"]["readback"]["manifest_readback_ok"] is True
+    assert manifest["input_inventory"]["lstat_entries"] == (
+        result["input_inventory"]["lstat_entries"]
+    )
+    # Excluded records: caller-declared, verbatim.
+    assert result["excluded"] == [
+        {"path": "cache/tmp-01", "reason_code": "UNREFERENCED", "marker": None},
+        {"path": "old.env", "reason_code": "SECRET_REDACTED", "marker": "[REDACTED]"},
+    ]
+    assert manifest["excluded"] == result["excluded"]
+    # Actor propagated consistently.
+    assert result["actor"] == dict(_ACTOR14_FULL)
+
+
+def test_leaf14_pregeneration_refusal_leaves_no_envelope(tmp_path):
+    task, auth = _task14(tmp_path)
+    before = _tree14(task)
+    # Root outside the authorized roots: a member refusal that must
+    # propagate verbatim with an empty write set.
+    result = capture_source_snapshot(
+        task,
+        source_files=_sources14(),
+        authorized_roots=[tmp_path / "elsewhere"],
+        actor=_ACTOR14_FULL,
+    )
+    assert result["ok"] is False
+    assert result["code"] == "ROOT_AUTHORIZATION_MISSING"
+    assert result["write_set"] == []
+    assert "generation_preserved" not in result
+    assert _tree14(task) == before
+    assert not (task / "upgrade-source").exists()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "code"),
+    [
+        # Member-leaf refusal: secret-like active source (Leaf 04).
+        (
+            {"source_files": ["token.env"], "excluded_paths": []},
+            "SECRET_REDACTED",
+        ),
+        # Preflight-owned refusal: incomplete actor identity (Leaf 13).
+        ({"actor": {"session_id": "only"}}, "PREFLIGHT_ACTOR_INCOMPLETE"),
+        # Preflight-owned refusal: duplicate stored tail (Leaf 13).
+        (
+            {
+                "source_files": ["TASK.md", "docs/TASK.md"],
+                "excluded_paths": [],
+            },
+            "PREFLIGHT_STORED_PATH_COLLISION",
+        ),
+        # Member-leaf refusal: missing source (Leaf 07).
+        ({"source_files": ["missing.md"], "excluded_paths": []}, "SOURCE_MISSING"),
+        # Preflight-owned refusal: excluded = active overlap.
+        (
+            {"excluded_paths": ["TASK.md", "cache/tmp-01"]},
+            "PREFLIGHT_PLAN_INCONSISTENT",
+        ),
+    ],
+)
+def test_leaf14_pregeneration_refusals_propagate_verbatim(
+    tmp_path, kwargs, code
+):
+    task, auth = _task14(tmp_path)
+    (task / "docs" / "TASK.md").write_text("also task", encoding="utf-8")
+    result = _capture14(task, auth, **kwargs)
+    assert result["ok"] is False
+    assert result["code"] == code
+    assert result["error_code"] == code
+    assert result["write_set"] == []
+    assert result["mutation_applied"] is False
+    assert result["exit_code"] == 1
+    assert "generation_preserved" not in result
+    assert not (task / "upgrade-source").exists()
+    assert (task / "TASK.md").read_text(encoding="utf-8") == "task body"
+
+
+def test_leaf14_generation_allocation_failure_uses_leaf05_semantics(
+    tmp_path, monkeypatch
+):
+    task, auth = _task14(tmp_path)
+    # A narrow monkeypatch on Leaf 05's allocation: the allocation
+    # leaf's established refusal semantics (code verbatim, empty write
+    # set, no partial generation) without touching the filesystem.
+    real_allocate = legacy_upgrade.allocate_generation_directory
+
+    def refusing(abs_root, moment):
+        return None, legacy_upgrade._failure(
+            "GENERATION_CREATE_FAILED", "simulated allocation refusal", {}
+        )
+
+    monkeypatch.setattr(
+        legacy_upgrade, "allocate_generation_directory", refusing
+    )
+    result = _capture14(task, auth)
+    monkeypatch.setattr(
+        legacy_upgrade, "allocate_generation_directory", real_allocate
+    )
+    assert result["ok"] is False
+    assert result["code"] == "GENERATION_CREATE_FAILED"
+    assert result["write_set"] == []
+    assert "generation_preserved" not in result
+    assert not (task / "upgrade-source").exists()
+    assert real_allocate is legacy_upgrade.allocate_generation_directory
+
+
+def test_leaf14_midwrite_regular_failure_preserves_generation(tmp_path):
+    task, auth = _task14(tmp_path)
+    real_capture = legacy_upgrade.capture_regular_source_file
+    calls = {"count": 0}
+
+    def failing_second(abs_root, spec, generation_rel):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            return None, legacy_upgrade._failure(
+                "CAPTURE_WRITE_FAILED",
+                "simulated mid-write failure",
+                {"path": spec["path"], "write_set": []},
+            )
+        return real_capture(abs_root, spec, generation_rel)
+
+    legacy_upgrade.capture_regular_source_file = failing_second
+    try:
+        result = _capture14(task, auth)
+    finally:
+        legacy_upgrade.capture_regular_source_file = real_capture
+    _assert_aborted14(result)
+    generation_rel = result["generation_preserved"]["directory"]
+    # Exact ordered write set: only the first capture's stored file.
+    assert result["write_set"] == [
+        f"{generation_rel}/task-documents/TASK.md"
+    ]
+    # The generation envelope and the partial stored object survive.
+    assert (task / generation_rel).is_dir()
+    assert (task / generation_rel / "task-documents" / "TASK.md").is_file()
+    # No manifest, path map, or other object was written.
+    assert not (task / generation_rel / "source-manifest.json").exists()
+    assert not (task / generation_rel / "path-map.json").exists()
+    # Sources are untouched.
+    assert (task / "TASK.md").read_text(encoding="utf-8") == "task body"
+    assert (task / "docs" / "brief.md").read_text(encoding="utf-8") == (
+        "brief body"
+    )
+
+
+def test_leaf14_midwrite_symlink_failure_preserves_generation_and_link(
+    tmp_path,
+):
+    task, auth = _task14(tmp_path)
+    real_relocate = legacy_upgrade.relocate_source_symlink
+
+    def refusing(abs_root, spec, generation_rel):
+        return None, legacy_upgrade._failure(
+            "SYMLINK_REFUSED",
+            "simulated symlink refusal",
+            {"path": spec["path"], "write_set": []},
+        )
+
+    legacy_upgrade.relocate_source_symlink = refusing
+    try:
+        result = _capture14(task, auth)
+    finally:
+        legacy_upgrade.relocate_source_symlink = real_relocate
+    _assert_aborted14(result)
+    generation_rel = result["generation_preserved"]["directory"]
+    # Both regular captures completed before the symlink refusal.
+    assert result["write_set"] == [
+        f"{generation_rel}/task-documents/TASK.md",
+        f"{generation_rel}/step-briefs/brief.md",
+    ]
+    # The source symlink object is preserved unchanged.
+    assert os.path.islink(task / "evidence" / "link.md")
+    assert os.readlink(task / "evidence" / "link.md") == "../TASK.md"
+    # No serialization happened.
+    assert not (task / generation_rel / "source-manifest.json").exists()
+
+
+def test_leaf14_serialization_failure_preserves_generation(tmp_path):
+    task, auth = _task14(tmp_path)
+    real_serialize = legacy_upgrade.serialize_manifest_and_path_map
+
+    def refusing(manifest, path_map, abs_root, generation_rel):
+        return None, legacy_upgrade._failure(
+            "SERIALIZE_WRITE_FAILED",
+            "simulated serialization failure",
+            {"write_set": []},
+        )
+
+    legacy_upgrade.serialize_manifest_and_path_map = refusing
+    try:
+        result = _capture14(task, auth)
+    finally:
+        legacy_upgrade.serialize_manifest_and_path_map = real_serialize
+    _assert_aborted14(result)
+    generation_rel = result["generation_preserved"]["directory"]
+    # All bounded writes happened; neither authority file did.
+    assert result["write_set"] == [
+        f"{generation_rel}/task-documents/TASK.md",
+        f"{generation_rel}/step-briefs/brief.md",
+        f"{generation_rel}/completion-claims/link.md",
+    ]
+    assert (task / generation_rel).is_dir()
+    assert not (task / generation_rel / "source-manifest.json").exists()
+    assert not (task / generation_rel / "path-map.json").exists()
+
+
+def test_leaf14_entry_construction_failure_preserves_generation(tmp_path):
+    task, auth = _task14(tmp_path)
+    real_build = legacy_upgrade.build_regular_manifest_entry
+
+    def refusing(captured, manifest_id, index):
+        return None, legacy_upgrade._failure(
+            "ENTRY_INVALID", "simulated entry refusal", {}
+        )
+
+    legacy_upgrade.build_regular_manifest_entry = refusing
+    try:
+        result = _capture14(task, auth)
+    finally:
+        legacy_upgrade.build_regular_manifest_entry = real_build
+    _assert_aborted14(result)
+    generation_rel = result["generation_preserved"]["directory"]
+    assert result["write_set"] == [
+        f"{generation_rel}/task-documents/TASK.md",
+        f"{generation_rel}/step-briefs/brief.md",
+        f"{generation_rel}/completion-claims/link.md",
+    ]
+    assert not (task / generation_rel / "source-manifest.json").exists()
+
+
+def test_leaf14_readback_mismatch_preserves_generation(tmp_path):
+    task, auth = _task14(tmp_path)
+    real_readback = legacy_upgrade.readback_source_snapshot
+
+    def failing_predicate(abs_root, facts):
+        report, failure = real_readback(abs_root, facts)
+        if report is not None:
+            report = dict(report)
+            report["ok"] = False
+            report["captured_files_verified"] = False
+        return report, failure
+
+    legacy_upgrade.readback_source_snapshot = failing_predicate
+    try:
+        result = _capture14(task, auth)
+    finally:
+        legacy_upgrade.readback_source_snapshot = real_readback
+    _assert_aborted14(result)
+    generation_rel = result["generation_preserved"]["directory"]
+    # The full write set is reported: bounded writes plus authorities.
+    assert result["write_set"] == [
+        f"{generation_rel}/task-documents/TASK.md",
+        f"{generation_rel}/step-briefs/brief.md",
+        f"{generation_rel}/completion-claims/link.md",
+        f"{generation_rel}/source-manifest.json",
+        f"{generation_rel}/path-map.json",
+    ]
+    # The readback block carries the failing predicate; the manifest
+    # and path-map evidence blocks are preserved.
+    assert result["readback"]["ok"] is False
+    assert result["readback"]["captured_files_verified"] is False
+    assert result["manifest"]["digest"] == hashlib.sha256(
+        (task / generation_rel / "source-manifest.json").read_bytes()
+    ).hexdigest()
+    assert result["path_map"]["relative_path"] == (
+        f"{generation_rel}/path-map.json"
+    )
+    # The envelope is fully preserved on disk.
+    assert (task / generation_rel / "source-manifest.json").is_file()
+    assert (task / generation_rel / "path-map.json").is_file()
+
+
+def test_leaf14_success_is_gated_on_real_readback_ok(tmp_path, monkeypatch):
+    """A readback report with ok False (no exception) still refuses."""
+    task, auth = _task14(tmp_path)
+    real_readback = legacy_upgrade.readback_source_snapshot
+    reports: list[dict[str, Any]] = []
+
+    def recording(abs_root, facts):
+        report, failure = real_readback(abs_root, facts)
+        reports.append(dict(report) if report is not None else None)
+        return report, failure
+
+    monkeypatch.setattr(
+        legacy_upgrade, "readback_source_snapshot", recording
+    )
+    result = _capture14(task, auth)
+    _assert_success14(result)
+    # Leaf 15 was called exactly once and the success mirrors its ok.
+    assert len(reports) == 1
+    assert reports[0]["ok"] is True
+    assert result["readback"] == reports[0]
+
+
+def test_leaf14_indexes_are_dense_and_bindings_coherent(tmp_path):
+    task, auth = _task14(tmp_path)
+    result = _capture14(task, auth)
+    _assert_success14(result)
+    # Dense 1-based regular indexes.
+    manifest_id = "sm-" + hashlib.sha256(
+        f"{Path(os.path.abspath(task))}|20261202-024013".encode("utf-8")
+    ).hexdigest()[:8]
+    file_ids = [e["entry_id"] for e in result["captured_entries"]]
+    assert file_ids == [
+        f"{manifest_id}-f{index:03d}"
+        for index in range(1, len(file_ids) + 1)
+    ]
+    # Dense 1-based symlink indexes continuing after the files.
+    symlink_ids = [e["entry_id"] for e in result["symlink_entries"]]
+    assert symlink_ids == [f"{manifest_id}-s003"]
+    # The path-map binding ids are dense and 1-based across both.
+    path_map = json.loads(
+        (task / result["generation"]["directory"] / "path-map.json")
+        .read_bytes()
+    )
+    binding_ids = [b["binding_id"] for b in path_map["bindings"]]
+    assert binding_ids == ["pm-001", "pm-002", "pm-003"]
+    # Every entry's binding resolves to exactly one coherent binding.
+    entries = list(result["captured_entries"]) + list(
+        result["symlink_entries"]
+    )
+    for entry in entries:
+        matches = [
+            b
+            for b in path_map["bindings"]
+            if b["binding_id"] == entry["path_map_binding"]
+        ]
+        assert len(matches) == 1
+        binding = matches[0]
+        assert binding["stored_relative_path"] == (
+            entry["stored_relative_path"]
+        )
+        assert binding["original_relative_path"] in (
+            entry.get("original_relative_path"),
+            entry.get("link_object_path"),
+        )
+
+
+def test_leaf14_input_remains_in_place(tmp_path):
+    task, auth = _task14(tmp_path)
+    result = _capture14(task, auth)
+    _assert_success14(result)
+    # The input directory and its content are untouched.
+    assert (task / "input" / "data.csv").read_text(encoding="utf-8") == (
+        "a,b\n"
+    )
+    assert (task / "input" / "token.txt").read_text(encoding="utf-8") == (
+        "secret-value"
+    )
+    # No input content was copied into the envelope: no stored object
+    # carries the input bytes (files only; directories cannot be read).
+    generation_rel = result["generation"]["directory"]
+    input_bytes = {
+        b"secret-value",
+        (task / "input" / "data.csv").read_bytes(),
+    }
+    for path in (task / generation_rel).rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            assert path.read_bytes() not in input_bytes
+
+
+def test_leaf14_excluded_records_are_caller_declared_and_verbatim(tmp_path):
+    task, auth = _task14(tmp_path)
+    result = _capture14(task, auth)
+    _assert_success14(result)
+    assert result["excluded"] == [
+        {
+            "path": "cache/tmp-01",
+            "reason_code": "UNREFERENCED",
+            "marker": None,
+        },
+        {
+            "path": "old.env",
+            "reason_code": "SECRET_REDACTED",
+            "marker": "[REDACTED]",
+        },
+    ]
+    # The excluded paths never existed on disk: nothing was captured
+    # from them and nothing was written for them.
+    assert not (task / "cache").exists()
+    assert not (task / "old.env").exists()
+
+
+def test_leaf14_result_is_json_serializable(tmp_path):
+    task, auth = _task14(tmp_path)
+    result = _capture14(task, auth)
+    serialized = json.dumps(result, sort_keys=True, separators=(",", ":"))
+    assert json.loads(serialized) == result
+    # Failure results are equally JSON-serializable.
+    failing = capture_source_snapshot(
+        task,
+        source_files=_sources14(),
+        authorized_roots=[auth],
+        actor={"session_id": "only"},
+    )
+    assert failing["ok"] is False
+    assert json.loads(json.dumps(failing, sort_keys=True)) == failing
+
+
+def test_leaf14_actor_and_moment_propagated_consistently(tmp_path):
+    task, auth = _task14(tmp_path)
+    result = _capture14(task, auth)
+    _assert_success14(result)
+    # The moment: one value, propagated to generation id, captured_at,
+    # and the manifest's generation block.
+    assert result["generation"]["generation_id"] == "20261202-024013"
+    assert result["generation"]["captured_at"] == _MOMENT14.isoformat()
+    manifest = json.loads(
+        (task / result["generation"]["directory"] / "source-manifest.json")
+        .read_bytes()
+    )
+    assert manifest["generation"]["captured_at"] == _MOMENT14.isoformat()
+    assert manifest["generation"]["captured_at_timezone"] == "+00:00"
+    assert manifest["source_task"]["discovered_at"] == (
+        _DISCOVERED14.isoformat()
+    )
+    # The actor: one complete record propagated verbatim to both the
+    # manifest and the result.
+    assert result["actor"] == dict(_ACTOR14_FULL)
+    assert manifest["capture"]["actor"] == dict(_ACTOR14_FULL)
+    # A default actor (no caller-supplied record) is also complete.
+    task2, auth2 = _task14(tmp_path / "second")
+    result2 = _capture14(task2, auth2, actor=None)
+    _assert_success14(result2)
+    assert result2["actor"] is not None
+    assert result2["actor"]["session_id"]
+    assert result2["actor"]["model"]
+
+
+def test_leaf14_no_forbidden_writes_or_artifacts(tmp_path):
+    task, auth = _task14(tmp_path)
+    result = _capture14(task, auth)
+    _assert_success14(result)
+    # Every write stays under the generation envelope.
+    assert all(w.startswith("upgrade-source/") for w in result["write_set"])
+    forbidden = [
+        w
+        for w in result["write_set"]
+        if any(
+            token in w
+            for token in (
+                "events",
+                "receipts",
+                "projections",
+                "runtime-state",
+                "state.yaml",
+                "INDEX",
+                "metadata",
+                "journal",
+                "recovery",
+                "task-summary",
+                "README",
+                "subtask-inventory",
+            )
+        )
+    ]
+    assert forbidden == []
+    # The only new top-level entry in the task root is upgrade-source/.
+    top = {p.name for p in task.iterdir()}
+    assert top - _TASK14_ROOT_ENTRIES == set()
+    # No derived views, journals, or controller artifacts exist anywhere.
+    for path in task.rglob("*"):
+        assert path.name not in {
+            "task-summary.json",
+            "README.md",
+            "subtask-inventory.json",
+        }
+    serialized = json.dumps(result, sort_keys=True)
+    for term in ('"receipt', '"projection', '"controller', '"journal'):
+        assert term not in serialized
+
+
+def test_leaf14_composes_only_approved_leaves_in_order(
+    tmp_path, monkeypatch
+):
+    """Assert call ordering with spies over the approved primitives."""
+    task, auth = _task14(tmp_path)
+    order: list[str] = []
+    real_preflight = legacy_upgrade.preflight_capture_plan
+    real_allocate = legacy_upgrade.allocate_generation_directory
+    real_capture = legacy_upgrade.capture_regular_source_file
+    real_relocate = legacy_upgrade.relocate_source_symlink
+    real_build_file = legacy_upgrade.build_regular_manifest_entry
+    real_build_link = legacy_upgrade.build_symlink_manifest_entry
+    real_serialize = legacy_upgrade.serialize_manifest_and_path_map
+    real_readback = legacy_upgrade.readback_source_snapshot
+
+    def spy_preflight(*args, **kwargs):
+        order.append("preflight")
+        return real_preflight(*args, **kwargs)
+
+    def spy_allocate(*args, **kwargs):
+        order.append("allocate")
+        return real_allocate(*args, **kwargs)
+
+    def spy_capture(*args, **kwargs):
+        order.append("capture_regular")
+        return real_capture(*args, **kwargs)
+
+    def spy_relocate(*args, **kwargs):
+        order.append("relocate_symlink")
+        return real_relocate(*args, **kwargs)
+
+    def spy_build_file(*args, **kwargs):
+        order.append("build_file_entry")
+        return real_build_file(*args, **kwargs)
+
+    def spy_build_link(*args, **kwargs):
+        order.append("build_symlink_entry")
+        return real_build_link(*args, **kwargs)
+
+    def spy_serialize(*args, **kwargs):
+        order.append("serialize")
+        return real_serialize(*args, **kwargs)
+
+    def spy_readback(*args, **kwargs):
+        order.append("readback")
+        return real_readback(*args, **kwargs)
+
+    for name, spy in (
+        ("preflight_capture_plan", spy_preflight),
+        ("allocate_generation_directory", spy_allocate),
+        ("capture_regular_source_file", spy_capture),
+        ("relocate_source_symlink", spy_relocate),
+        ("build_regular_manifest_entry", spy_build_file),
+        ("build_symlink_manifest_entry", spy_build_link),
+        ("serialize_manifest_and_path_map", spy_serialize),
+        ("readback_source_snapshot", spy_readback),
+    ):
+        monkeypatch.setattr(legacy_upgrade, name, spy)
+    result = _capture14(task, auth)
+    _assert_success14(result)
+    # The mandated order: preflight → allocation → bounded writes (in
+    # plan order: regular, regular, symlink) → entries → serialization
+    # → readback.  Entry construction interleaves per source kind after
+    # every bounded write completes.
+    assert order == [
+        "preflight",
+        "allocate",
+        "capture_regular",
+        "capture_regular",
+        "relocate_symlink",
+        "build_file_entry",
+        "build_file_entry",
+        "build_symlink_entry",
+        "serialize",
+        "readback",
+    ]
+    # Each composed leaf is called exactly its mandated number of times.
+    assert order.count("preflight") == 1
+    assert order.count("allocate") == 1
+    assert order.count("serialize") == 1
+    assert order.count("readback") == 1
+
+
+def test_leaf14_deterministic_source_order_preserved(tmp_path):
+    task, auth = _task14(tmp_path)
+    result = _capture14(task, auth)
+    _assert_success14(result)
+    assert [e["original_relative_path"] for e in result["captured_entries"]] == [
+        "TASK.md",
+        "docs/brief.md",
+    ]
+    assert [e["link_object_path"] for e in result["symlink_entries"]] == [
+        "evidence/link.md"
+    ]
+    # The manifest preserves the same deterministic order.
+    manifest = json.loads(
+        (task / result["generation"]["directory"] / "source-manifest.json")
+        .read_bytes()
+    )
+    assert [e["original_relative_path"] for e in manifest["files"]] == [
+        "TASK.md",
+        "docs/brief.md",
+    ]
+    assert [e["link_object_path"] for e in manifest["symlinks"]] == [
+        "evidence/link.md"
+    ]
+
+
+def test_leaf14_second_capture_is_append_only_new_generation(tmp_path):
+    task, auth = _task14(tmp_path)
+    first = _capture14(task, auth)
+    _assert_success14(first)
+    before = _snapshot_tree(task)
+    second = _capture14(task, auth)
+    _assert_success14(second)
+    # A new generation directory (collision suffix) is created; the
+    # first generation is untouched, never overwritten.
+    assert second["generation"]["generation_id"] != (
+        first["generation"]["generation_id"]
+    )
+    assert second["generation"]["collision_suffix"] == "-1"
+    first_prefix = first["generation"]["directory"] + "/"
+    first_tree = {
+        path: value
+        for path, value in _snapshot_tree(task).items()
+        if path.startswith(first_prefix)
+    }
+    first_before = {
+        path: value
+        for path, value in before.items()
+        if path.startswith(first_prefix)
+    }
+    assert first_tree == first_before
+
+
+def test_leaf14_reason_code_family_is_closed():
+    assert legacy_upgrade.SOURCE_CAPTURE_ABORTED == "SOURCE_CAPTURE_ABORTED"
+    assert legacy_upgrade._SOURCE_CAPTURE_FAILURE_CODES == frozenset(
+        {"SOURCE_CAPTURE_ABORTED"}
+    )
+    # The single-member family never leaks a second code.
+    assert not (
+        legacy_upgrade._SOURCE_CAPTURE_FAILURE_CODES
+        & legacy_upgrade._PREFLIGHT_FAILURE_CODES
+    )
+    assert not (
+        legacy_upgrade._SOURCE_CAPTURE_FAILURE_CODES
+        & legacy_upgrade._ROOT_FAILURE_CODES
+    )
+
+
+def test_leaf14_public_signature_is_unchanged():
+    """The audited public signature is preserved exactly."""
+    import inspect
+
+    signature = inspect.signature(capture_source_snapshot)
+    parameters = list(signature.parameters.values())
+    assert [p.name for p in parameters] == [
+        "task_root",
+        "source_files",
+        "excluded_paths",
+        "task_id",
+        "task_name",
+        "source_format",
+        "actor",
+        "authorized_roots",
+        "input_dir",
+        "input_digests",
+        "captured_at",
+        "discovered_at",
+    ]
+    assert parameters[0].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+    for parameter in parameters[1:]:
+        assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameters[1].default == ()
+    assert parameters[2].default == ()
+    assert parameters[3].default is None
+    assert parameters[4].default is None
+    assert parameters[5].default == "legacy"
+    assert parameters[6].default is None
+    assert parameters[7].default == ()
+    assert parameters[8].default == "input"
+    assert parameters[9].default is True
+    assert parameters[10].default is None
+    assert parameters[11].default is None
+
+
+def test_leaf14_only_one_public_function_added():
+    """Leaf 14 adds exactly capture_source_snapshot as its public unit."""
+    public = {
+        name
+        for name in dir(legacy_upgrade)
+        if not name.startswith("_")
+        and callable(getattr(legacy_upgrade, name))
+        and getattr(legacy_upgrade, name).__module__
+        == legacy_upgrade.__name__
+    }
+    expected = {
+        "normalize_relative_path",
+        "resolve_authorized_task_root",
+        "validate_source_spec",
+        "classify_secret_like_source",
+        "allocate_generation_directory",
+        "scan_input_lstat",
+        "precheck_regular_source",
+        "capture_regular_source_file",
+        "build_regular_manifest_entry",
+        "serialize_manifest_and_path_map",
+        "relocate_source_symlink",
+        "build_symlink_manifest_entry",
+        "preflight_capture_plan",
+        "capture_source_snapshot",
+        "readback_source_snapshot",
+    }
+    assert public == expected
+
+
+def test_leaf14_all_is_the_closed_public_surface():
+    """The module ``__all__`` is exactly the approved public surface."""
+    assert legacy_upgrade.__all__ == [
+        # The 15 approved public leaves.
+        "normalize_relative_path",
+        "resolve_authorized_task_root",
+        "validate_source_spec",
+        "classify_secret_like_source",
+        "allocate_generation_directory",
+        "scan_input_lstat",
+        "precheck_regular_source",
+        "capture_regular_source_file",
+        "build_regular_manifest_entry",
+        "serialize_manifest_and_path_map",
+        "relocate_source_symlink",
+        "build_symlink_manifest_entry",
+        "preflight_capture_plan",
+        "capture_source_snapshot",
+        "readback_source_snapshot",
+        # Closed record types.
+        "Failure",
+        "SourceSpec",
+        "CapturedFile",
+        "RelocatedLink",
+        # Public reason codes.
+        "ROOT_MISSING",
+        "ROOT_UNREADABLE",
+        "ROOT_IS_SYMLINK",
+        "ROOT_NOT_DIRECTORY",
+        "ROOT_SYMLINK_ANCESTOR",
+        "ROOT_AUTHORIZATION_MISSING",
+        "ROOT_OUTSIDE_AUTHORIZED",
+        "INVALID_SOURCE_SPEC",
+        "SECRET_REDACTED",
+        "UNREFERENCED",
+        "INPUT_UNREADABLE",
+        "SOURCE_MISSING",
+        "SOURCE_UNREADABLE",
+        "SOURCE_NOT_REGULAR",
+        "SOURCE_SYMLINK_ANCESTOR",
+        "GENERATION_CREATE_FAILED",
+        "CAPTURE_WRITE_FAILED",
+        "CAPTURE_DIGEST_MISMATCH",
+        "ENTRY_INVALID",
+        "SERIALIZE_WRITE_FAILED",
+        "SERIALIZE_READBACK_MISMATCH",
+        "SYMLINK_REFUSED",
+        "SYMLINK_KIND_MISMATCH",
+        "PREFLIGHT_ACTOR_INCOMPLETE",
+        "PREFLIGHT_PLAN_INCONSISTENT",
+        "PREFLIGHT_STORED_PATH_COLLISION",
+        "SOURCE_CAPTURE_ABORTED",
+        "READBACK_MISMATCH",
+    ]
+    # No private helper is ever exported.
+    assert not any(name.startswith("_") for name in legacy_upgrade.__all__)
+    # Every exported name exists.
+    for name in legacy_upgrade.__all__:
+        assert hasattr(legacy_upgrade, name), name
+
+
+def test_leaf14_no_write_orchestrated_outside_composed_leaves(
+    tmp_path, monkeypatch
+):
+    """Leaf 14 adds no filesystem behavior of its own.
+
+    With every envelope-writing leaf (05, 08, 11, 10) replaced by
+    narrow stubs that never touch the filesystem, the orchestration
+    performs no write-capable call at all.
+    """
+    task, auth = _task14(tmp_path)
+    real_preflight = legacy_upgrade.preflight_capture_plan
+    plan, _failure = real_preflight(
+        task,
+        source_files=["TASK.md"],
+        excluded_paths=[],
+        authorized_roots=[auth],
+        actor=_ACTOR14_FULL,
+        captured_at=_MOMENT14,
+    )
+    assert plan is not None
+    calls = _watch_write_capable(monkeypatch)
+    # Stubs that answer the composed leaves' contracts without any
+    # filesystem operation: allocation returns a real plan-relative
+    # directory name, capture/relocate return closed records, and
+    # serialization returns closed summaries.
+    monkeypatch.setattr(
+        legacy_upgrade,
+        "allocate_generation_directory",
+        lambda abs_root, moment: (
+            {
+                "generation_id": "20261202-024013",
+                "directory": abs_root / "upgrade-source" / "20261202-024013",
+                "generation_rel": "upgrade-source/20261202-024013",
+                "collision_suffix": None,
+            },
+            None,
+        ),
+    )
+    captured_stub = {
+        "path": "TASK.md",
+        "category": "task-document",
+        "reason": None,
+        "size": 9,
+        "sha256": "0" * 64,
+        "stored_rel": "upgrade-source/20261202-024013/task-documents/TASK.md",
+    }
+    monkeypatch.setattr(
+        legacy_upgrade,
+        "capture_regular_source_file",
+        lambda abs_root, spec, generation_rel: (dict(captured_stub), None),
+    )
+    monkeypatch.setattr(
+        legacy_upgrade,
+        "relocate_source_symlink",
+        lambda abs_root, spec, generation_rel: (None, None),
+    )
+    monkeypatch.setattr(
+        legacy_upgrade,
+        "build_regular_manifest_entry",
+        lambda captured, manifest_id, index: (
+            {
+                "entry_id": f"{manifest_id}-f{index:03d}",
+                "category": "task-document",
+                "original_relative_path": "TASK.md",
+                "stored_relative_path": captured["stored_rel"],
+                "file_type": "regular",
+                "size": 9,
+                "sha256": "0" * 64,
+                "byte_preserving": True,
+                "migration_disposition": "CAPTURED",
+                "migration_reason": "reason",
+                "path_map_binding": f"pm-{index:03d}",
+            },
+            {
+                "binding_id": f"pm-{index:03d}",
+                "original_relative_path": "TASK.md",
+                "stored_relative_path": captured["stored_rel"],
+                "object_kind": "regular",
+                "sha256": "0" * 64,
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        legacy_upgrade,
+        "serialize_manifest_and_path_map",
+        lambda manifest, path_map, abs_root, generation_rel: (
+            {
+                "manifest": {
+                    "path": str(abs_root / generation_rel / "source-manifest.json"),
+                    "relative_path": f"{generation_rel}/source-manifest.json",
+                    "digest": "0" * 64,
+                },
+                "path_map": {
+                    "path": str(abs_root / generation_rel / "path-map.json"),
+                    "relative_path": f"{generation_rel}/path-map.json",
+                    "digest": "0" * 64,
+                },
+            },
+            None,
+        ),
+    )
+    monkeypatch.setattr(
+        legacy_upgrade,
+        "readback_source_snapshot",
+        lambda abs_root, facts: (dict.fromkeys(
+            legacy_upgrade._READBACK_PREDICATE_KEYS, True
+        ), None),
+    )
+    result = capture_source_snapshot(
+        task,
+        source_files=["TASK.md"],
+        excluded_paths=[],
+        authorized_roots=[auth],
+        actor=_ACTOR14_FULL,
+        captured_at=_MOMENT14,
+    )
+    # The stubbed readback reports every predicate true, so the result
+    # is a success built entirely from the stubs' records.
+    assert result["ok"] is True
+    # No write-capable call happened: Leaf 14 wrote nothing itself.
+    assert calls == []
