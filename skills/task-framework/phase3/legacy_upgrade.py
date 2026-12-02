@@ -2,7 +2,7 @@
 
 This module implements the function-level split of the legacy upgrade
 source-capture pipeline.  Each leaf of the design adds exactly one function
-to this module; this commit carries Leaf 01 through Leaf 08.
+to this module; this commit carries Leaf 01 through Leaf 09.
 
 Leaf 01 — ``normalize_relative_path``
     Pure normalization of exactly one caller-supplied path value into a
@@ -85,12 +85,29 @@ Leaf 08 — ``capture_regular_source_file``
     manifest, path-map, symlink, event, receipt, or projection file is
     ever written.  The only reason codes owned here are
     ``CAPTURE_WRITE_FAILED`` and ``CAPTURE_DIGEST_MISMATCH``.
+
+Leaf 09 — ``build_regular_manifest_entry``
+    Pure in-memory construction of exactly one Step 01 schema
+    ``source-manifest.json`` ``files[]`` entry and its inseparable
+    ``path-map.json`` binding for one captured regular file.  Entry and
+    binding ids are the deterministic ``sm-<8hex>-fNNN`` and ``pm-NNN``
+    forms; ``migration_reason`` is the captured spec reason or the
+    per-category default migration reason kept verbatim from the audited
+    Step 02A candidate; ``file_type``/``object_kind`` are ``"regular"``;
+    ``byte_preserving`` is ``True``; ``migration_disposition`` is
+    ``CAPTURED``; and the stored path remains under the captured
+    generation prefix.  The single reason code owned here is
+    ``ENTRY_INVALID`` (unknown category, missing/malformed SHA-256, size
+    disagreement with the captured record, non-positive index, or a
+    malformed manifest id).  No filesystem access, no serialization, no
+    manifest assembly, no writes of any kind.
 """
 from __future__ import annotations
 
 import errno
 import hashlib
 import os
+import re
 import stat
 from collections.abc import Mapping, Sequence
 from datetime import datetime
@@ -291,6 +308,66 @@ _CATEGORY_DIRECTORY_NAMES: dict[str, str] = {
 # added only where the platform supports it.
 _OPEN_READ_FLAGS = os.O_RDONLY | getattr(os, "O_BINARY", 0)
 _OPEN_READ_NOFOLLOW_FLAGS = _OPEN_READ_FLAGS | getattr(os, "O_NOFOLLOW", 0)
+
+# Leaf 09 owns the single-member ``ENTRY_INVALID`` reason code (design
+# §2, reason-code ownership rule).  No other leaf defines or emits it,
+# and this leaf defines no other reason-code family at all.
+ENTRY_INVALID = "ENTRY_INVALID"
+
+# Per-category default migration reason for manifest file entries,
+# kept verbatim from the audited Step 02A candidate (design Leaf 09):
+# a captured file with no explicit spec reason records its category's
+# default.  Keys are exactly the Leaf 03 category allowlist.
+_DEFAULT_MIGRATION_REASONS: dict[str, str] = {
+    "task-document": (
+        "legacy task-level material captured byte-preserving "
+        "before in-place rebuild"
+    ),
+    "step-brief": (
+        "legacy step brief captured byte-preserving before in-place rebuild"
+    ),
+    "completion-claim": (
+        "legacy completion claim captured as claim-only evidence"
+    ),
+    "output-manifest": (
+        "output manifest referenced by a captured completion claim"
+    ),
+}
+
+# Closed key set of the Leaf 08 ``CapturedFile`` input record this leaf
+# consumes: a record with any other key set is not a ``CapturedFile``.
+_CAPTURED_FILE_KEYS: frozenset[str] = frozenset(
+    ("path", "category", "reason", "size", "sha256", "stored_rel")
+)
+
+# Closed key sets of the Step 01 schema shapes this leaf builds.
+_MANIFEST_FILE_ENTRY_KEYS: tuple[str, ...] = (
+    "entry_id",
+    "category",
+    "original_relative_path",
+    "stored_relative_path",
+    "file_type",
+    "size",
+    "sha256",
+    "byte_preserving",
+    "migration_disposition",
+    "migration_reason",
+    "path_map_binding",
+)
+_PATH_MAP_BINDING_KEYS: tuple[str, ...] = (
+    "binding_id",
+    "original_relative_path",
+    "stored_relative_path",
+    "object_kind",
+    "sha256",
+)
+
+# ``manifest_id`` form: ``sm-`` followed by exactly 8 lowercase hex
+# digits (Step 01 schema ``source-manifest.json`` ``manifest_id``).
+_MANIFEST_ID_PATTERN = re.compile(r"sm-[0-9a-f]{8}\Z")
+
+# SHA-256 lowercase-hex digest form (64 characters).
+_SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 
 
 def _under_excluded_prefix(normalized: str) -> bool:
@@ -1707,3 +1784,218 @@ def capture_regular_source_file(
         },
         None,
     )
+
+
+def build_regular_manifest_entry(
+    captured: CapturedFile,
+    manifest_id: str,
+    index: int,
+) -> tuple[dict[str, Any] | None, Failure | None]:
+    """Build one manifest ``files[]`` entry and its path-map binding.
+
+    Input: one Leaf 08 ``CapturedFile`` record — exactly the closed
+    six-key shape ``{"path": str, "category": str, "reason": str | None,
+    "size": int, "sha256": str, "stored_rel": str}`` — a ``manifest_id``
+    of the form ``sm-<8 lowercase hex digits>``, and a positive 1-based
+    ``index``.  On success the return is exactly ``(entry, binding)``
+    with the closed Step 01 schema shapes:
+
+    * ``entry`` — ``files[]`` keys ``entry_id``
+      (``f"{manifest_id}-f{index:03d}"``), ``category``,
+      ``original_relative_path`` (= ``captured["path"]``),
+      ``stored_relative_path`` (= ``captured["stored_rel"]``),
+      ``file_type`` (exactly ``"regular"``), ``size``, ``sha256``,
+      ``byte_preserving`` (exactly ``True``), ``migration_disposition``
+      (exactly ``"CAPTURED"``), ``migration_reason`` (the captured
+      reason when it is a non-empty string, else the per-category
+      default migration reason kept verbatim from the audited Step 02A
+      candidate), and ``path_map_binding`` (= ``binding_id``);
+    * ``binding`` — ``bindings[]`` keys ``binding_id``
+      (``f"pm-{index:03d}"``), ``original_relative_path``,
+      ``stored_relative_path``, ``object_kind`` (exactly
+      ``"regular"``), ``sha256``.
+
+    Coherence invariants hold by construction:
+    ``entry["sha256"] == binding["sha256"] == captured["sha256"]``;
+    ``entry["path_map_binding"] == binding["binding_id"]``; and the
+    stored path remains under the captured generation prefix (it starts
+    with the ``upgrade-source/<generation>/`` prefix of
+    ``captured["stored_rel"]``, which Leaf 08 guarantees).
+
+    On invalid input the return is ``(None, Failure)`` with exactly one
+    reason code, this leaf's single-member family ``ENTRY_INVALID``:
+
+    * a ``captured`` record that is not a mapping, does not carry
+      exactly the six ``CapturedFile`` keys, or has a non-``str``
+      ``path``/``stored_rel``/``category`` or a ``reason`` that is
+      neither ``str`` nor ``None``;
+    * an unknown category (not in the Leaf 03 allowlist);
+    * a missing, non-string, or malformed (not 64 lowercase hex
+      digits) ``sha256``;
+    * a ``size`` that is not a non-negative ``int`` — a disagreement
+      with the captured record's byte count;
+    * a ``stored_rel`` that is not a normalized relative path under
+      the generation envelope (``upgrade-source/``);
+    * a non-positive or non-``int`` ``index`` (must be 1-based, never
+      a ``bool``);
+    * a ``manifest_id`` that is not a ``str`` of the form
+      ``sm-<8 lowercase hex digits>``.
+
+    The function is pure in-memory construction: it performs no
+    filesystem access of any kind (no stat, lstat, open, read, or
+    mkdir), no serialization, no manifest assembly, and no writes.  The
+    input mapping is never mutated.
+    """
+    # 1. ``captured`` must be exactly the closed CapturedFile record.
+    if not isinstance(captured, Mapping):
+        return None, _failure(
+            ENTRY_INVALID,
+            "captured record is not a mapping",
+            {"captured_type": type(captured).__name__},
+        )
+    keys = set(captured.keys())
+    if keys != _CAPTURED_FILE_KEYS:
+        return None, _failure(
+            ENTRY_INVALID,
+            "captured record does not carry exactly the CapturedFile keys",
+            {
+                "captured_keys": sorted(keys),
+                "expected_keys": sorted(_CAPTURED_FILE_KEYS),
+            },
+        )
+    path = captured["path"]
+    if not isinstance(path, str) or not path:
+        return None, _failure(
+            ENTRY_INVALID,
+            "captured path must be a non-empty string",
+            {"path": path if isinstance(path, str) else None},
+        )
+    stored_rel = captured["stored_rel"]
+    if not isinstance(stored_rel, str) or not stored_rel:
+        return None, _failure(
+            ENTRY_INVALID,
+            "captured stored_rel must be a non-empty string",
+            {
+                "stored_rel": (
+                    stored_rel if isinstance(stored_rel, str) else None
+                )
+            },
+        )
+    category = captured["category"]
+    if not isinstance(category, str) or not category:
+        return None, _failure(
+            ENTRY_INVALID,
+            "captured category must be a non-empty string",
+            {"category": category if isinstance(category, str) else None},
+        )
+    if category not in _SOURCE_CATEGORIES:
+        return None, _failure(
+            ENTRY_INVALID,
+            "captured category is not in the allowlist",
+            {
+                "category": category,
+                "allowed_categories": sorted(_SOURCE_CATEGORIES),
+            },
+        )
+    reason = captured["reason"]
+    if reason is not None and not isinstance(reason, str):
+        return None, _failure(
+            ENTRY_INVALID,
+            "captured reason must be a string or None",
+            {"reason": reason},
+        )
+
+    # 2. Digest and size: copied exactly, and the entry's size is the
+    #    captured record's byte count.  A missing, malformed, or
+    #    disagreeing value fails closed.
+    sha256 = captured["sha256"]
+    if not isinstance(sha256, str) or not _SHA256_PATTERN.fullmatch(sha256):
+        return None, _failure(
+            ENTRY_INVALID,
+            "captured sha256 must be a 64-character lowercase hex digest",
+            {"sha256": sha256 if isinstance(sha256, str) else None},
+        )
+    size = captured["size"]
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        return None, _failure(
+            ENTRY_INVALID,
+            "captured size disagrees with the captured record",
+            {"size": size},
+        )
+
+    # 3. The stored path must remain strictly under the captured
+    #    generation envelope: a normalized relative path of at least
+    #    ``upgrade-source/<generation>/<tail>`` (Leaf 05's convention,
+    #    guaranteed by Leaf 08), with no empty, dot, or parent
+    #    component and no backslash component.
+    stored_parts = stored_rel.split("/")
+    if (
+        len(stored_parts) < 3
+        or any(
+            part in ("", ".", "..") or part.startswith("\\")
+            for part in stored_parts
+        )
+        or stored_parts[0] != _GENERATION_PARENT_NAME
+    ):
+        return None, _failure(
+            ENTRY_INVALID,
+            "captured stored_rel is not under the generation envelope",
+            {"stored_rel": stored_rel},
+        )
+
+    # 4. ``index`` is a positive 1-based integer.
+    if isinstance(index, bool) or not isinstance(index, int):
+        return None, _failure(
+            ENTRY_INVALID,
+            "index must be an int",
+            {"index": index, "index_type": type(index).__name__},
+        )
+    if index <= 0:
+        return None, _failure(
+            ENTRY_INVALID,
+            "index must be a positive 1-based integer",
+            {"index": index},
+        )
+
+    # 5. ``manifest_id`` is the sm-<8hex> form.
+    if not isinstance(manifest_id, str) or not _MANIFEST_ID_PATTERN.fullmatch(
+        manifest_id
+    ):
+        return None, _failure(
+            ENTRY_INVALID,
+            "manifest_id must be the sm-<8hex> form",
+            {
+                "manifest_id": (
+                    manifest_id if isinstance(manifest_id, str) else None
+                )
+            },
+        )
+
+    # 6. Deterministic closed success pair.
+    entry_id = f"{manifest_id}-f{index:03d}"
+    binding_id = f"pm-{index:03d}"
+    migration_reason = (
+        reason if isinstance(reason, str) and reason
+        else _DEFAULT_MIGRATION_REASONS[category]
+    )
+    entry: dict[str, Any] = {
+        "entry_id": entry_id,
+        "category": category,
+        "original_relative_path": path,
+        "stored_relative_path": stored_rel,
+        "file_type": "regular",
+        "size": size,
+        "sha256": sha256,
+        "byte_preserving": True,
+        "migration_disposition": "CAPTURED",
+        "migration_reason": migration_reason,
+        "path_map_binding": binding_id,
+    }
+    binding: dict[str, Any] = {
+        "binding_id": binding_id,
+        "original_relative_path": path,
+        "stored_relative_path": stored_rel,
+        "object_kind": "regular",
+        "sha256": sha256,
+    }
+    return entry, binding

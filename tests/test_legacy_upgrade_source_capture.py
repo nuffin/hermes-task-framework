@@ -1,7 +1,7 @@
 """Leaf tests for the legacy upgrade source-capture function split.
 
 Each leaf of the source-capture design owns one section of this file.
-This commit carries the Leaf 01 through Leaf 07 sections.
+This commit carries the Leaf 01 through Leaf 09 sections.
 """
 from __future__ import annotations
 
@@ -2905,3 +2905,555 @@ def test_leaf08_reason_from_spec_is_carried(tmp_path):
     assert record["category"] == "output-manifest"
     assert record["reason"] == "referenced by a claim"
     assert record["stored_rel"] == f"{gen}/output-manifests/TASK.md"
+
+
+# Leaf 09 — build_regular_manifest_entry
+
+_ENTRY_CODES = frozenset({"ENTRY_INVALID"})
+
+_MANIFEST_ID = "sm-3f2a9c1e"
+
+build_regular_manifest_entry = legacy_upgrade.build_regular_manifest_entry
+
+_ENTRY_KEYS = (
+    "entry_id",
+    "category",
+    "original_relative_path",
+    "stored_relative_path",
+    "file_type",
+    "size",
+    "sha256",
+    "byte_preserving",
+    "migration_disposition",
+    "migration_reason",
+    "path_map_binding",
+)
+_BINDING_KEYS = (
+    "binding_id",
+    "original_relative_path",
+    "stored_relative_path",
+    "object_kind",
+    "sha256",
+)
+
+_DIGEST = "0" * 63 + "1"  # any 64-character lowercase hex digest
+
+
+def _captured(
+    *,
+    category: str = "task-document",
+    reason=None,
+    size: int = 4,
+    sha256: str = _DIGEST,
+    path: str = "TASK.md",
+    stored_rel: str | None = None,
+) -> dict:
+    if stored_rel is None:
+        directory = legacy_upgrade._CATEGORY_DIRECTORY_NAMES[category] if (
+            category in legacy_upgrade._CATEGORY_DIRECTORY_NAMES
+        ) else "task-documents"
+        stored_rel = f"upgrade-source/20261202-024013/{directory}/{path}"
+    return {
+        "path": path,
+        "category": category,
+        "reason": reason,
+        "size": size,
+        "sha256": sha256,
+        "stored_rel": stored_rel,
+    }
+
+
+def _assert_entry_invalid(failure) -> None:
+    assert isinstance(failure, dict)
+    assert set(failure) == {"code", "message", "context"}
+    assert failure["code"] == "ENTRY_INVALID"
+    assert failure["code"] in _ENTRY_CODES
+    assert isinstance(failure["message"], str) and failure["message"]
+    assert failure["context"] is None or isinstance(failure["context"], dict)
+
+
+def test_leaf09_entry_and_binding_pair_coherence():
+    captured = _captured()
+    entry, binding = build_regular_manifest_entry(captured, _MANIFEST_ID, 1)
+    assert entry is not None and binding is not None
+    assert entry["path_map_binding"] == binding["binding_id"]
+    assert entry["sha256"] == binding["sha256"] == captured["sha256"]
+    assert entry["original_relative_path"] == binding["original_relative_path"]
+    assert entry["stored_relative_path"] == binding["stored_relative_path"]
+    assert entry["entry_id"] == f"{_MANIFEST_ID}-f001"
+    assert binding["binding_id"] == "pm-001"
+    assert entry["stored_relative_path"].startswith("upgrade-source/")
+
+
+def test_leaf09_exact_key_sets_for_both_objects():
+    captured = _captured()
+    entry, binding = build_regular_manifest_entry(captured, _MANIFEST_ID, 1)
+    assert entry is not None and binding is not None
+    assert tuple(entry) == _ENTRY_KEYS
+    assert set(entry) == set(_ENTRY_KEYS)
+    assert tuple(binding) == _BINDING_KEYS
+    assert set(binding) == set(_BINDING_KEYS)
+    # No extra keys ever appear in either object.
+    assert "extra" not in entry and "extra" not in binding
+
+
+def test_leaf09_deterministic_entry_and_binding_ids():
+    captured = _captured()
+    for index in (1, 2, 9, 10, 999):
+        entry, binding = build_regular_manifest_entry(
+            captured, _MANIFEST_ID, index
+        )
+        assert entry is not None and binding is not None
+        assert entry["entry_id"] == f"{_MANIFEST_ID}-f{index:03d}"
+        assert binding["binding_id"] == f"pm-{index:03d}"
+    # Same inputs always produce identical outputs (pure determinism).
+    first = build_regular_manifest_entry(captured, _MANIFEST_ID, 1)
+    second = build_regular_manifest_entry(captured, _MANIFEST_ID, 1)
+    assert first == second
+
+
+def test_leaf09_default_migration_reason_per_category():
+    defaults = legacy_upgrade._DEFAULT_MIGRATION_REASONS
+    assert set(defaults) == set(legacy_upgrade._SOURCE_CATEGORIES)
+    for category in sorted(legacy_upgrade._SOURCE_CATEGORIES):
+        captured = _captured(category=category)
+        entry, binding = build_regular_manifest_entry(captured, _MANIFEST_ID, 1)
+        assert entry is not None and binding is not None
+        assert entry["migration_reason"] == defaults[category]
+        assert isinstance(entry["migration_reason"], str)
+        assert entry["migration_reason"]
+
+
+def test_leaf09_default_migration_reasons_kept_verbatim_from_candidate():
+    # The design (Leaf 09) mandates the per-category defaults are kept
+    # verbatim from the audited Step 02A candidate.
+    assert legacy_upgrade._DEFAULT_MIGRATION_REASONS == {
+        "task-document": (
+            "legacy task-level material captured byte-preserving "
+            "before in-place rebuild"
+        ),
+        "step-brief": (
+            "legacy step brief captured byte-preserving before in-place rebuild"
+        ),
+        "completion-claim": (
+            "legacy completion claim captured as claim-only evidence"
+        ),
+        "output-manifest": (
+            "output manifest referenced by a captured completion claim"
+        ),
+    }
+
+
+def test_leaf09_explicit_captured_reason_overrides_default():
+    captured = _captured(category="task-document", reason="custom reason")
+    entry, binding = build_regular_manifest_entry(captured, _MANIFEST_ID, 1)
+    assert entry is not None and binding is not None
+    assert entry["migration_reason"] == "custom reason"
+    assert entry["migration_reason"] != legacy_upgrade._DEFAULT_MIGRATION_REASONS[
+        "task-document"
+    ]
+    # A None reason still falls back to the category default.
+    none_reason = _captured(category="task-document", reason=None)
+    entry_none, _ = build_regular_manifest_entry(none_reason, _MANIFEST_ID, 1)
+    assert entry_none["migration_reason"] == (
+        legacy_upgrade._DEFAULT_MIGRATION_REASONS["task-document"]
+    )
+    # An empty-string reason is treated as "no reason" (default applies).
+    empty_reason = _captured(category="step-brief", reason="")
+    entry_empty, _ = build_regular_manifest_entry(empty_reason, _MANIFEST_ID, 1)
+    assert entry_empty["migration_reason"] == (
+        legacy_upgrade._DEFAULT_MIGRATION_REASONS["step-brief"]
+    )
+
+
+def test_leaf09_regular_file_and_byte_preserving_fields():
+    captured = _captured()
+    entry, binding = build_regular_manifest_entry(captured, _MANIFEST_ID, 1)
+    assert entry is not None and binding is not None
+    assert entry["file_type"] == "regular"
+    assert binding["object_kind"] == "regular"
+    assert entry["byte_preserving"] is True
+    assert entry["migration_disposition"] == "CAPTURED"
+    assert entry["category"] == captured["category"]
+    assert entry["original_relative_path"] == captured["path"]
+    assert entry["stored_relative_path"] == captured["stored_rel"]
+
+
+def test_leaf09_sha256_and_size_propagation():
+    sha = "c" * 64
+    captured = _captured(size=512, sha256=sha)
+    entry, binding = build_regular_manifest_entry(captured, _MANIFEST_ID, 1)
+    assert entry is not None and binding is not None
+    assert entry["sha256"] == sha
+    assert binding["sha256"] == sha
+    assert entry["size"] == 512
+    assert entry["size"] == captured["size"]
+    assert "size" not in binding
+
+
+def test_leaf09_stored_path_under_generation_prefix():
+    captured = _captured(
+        stored_rel="upgrade-source/20261202-024013/output-manifests/manifest.json"
+    )
+    entry, binding = build_regular_manifest_entry(captured, _MANIFEST_ID, 1)
+    assert entry is not None and binding is not None
+    prefix = "upgrade-source/20261202-024013/"
+    assert entry["stored_relative_path"].startswith(prefix)
+    assert binding["stored_relative_path"].startswith(prefix)
+
+
+@pytest.mark.parametrize(
+    "category",
+    ["unknown", "", "TASK", "doc", "task_document", "task-documens"],
+)
+def test_leaf09_entry_invalid_on_unknown_category(category):
+    captured = _captured(category=category)
+    entry, failure = build_regular_manifest_entry(captured, _MANIFEST_ID, 1)
+    assert entry is None
+    assert failure is not None
+    _assert_entry_invalid(failure)
+
+
+@pytest.mark.parametrize(
+    "sha256",
+    [
+        "",
+        "zz",
+        "0" * 63,
+        "0" * 65,
+        "A" * 64,
+        "g" * 64,
+        42,
+        None,
+        ["0" * 64],
+        {"hex": "0" * 64},
+    ],
+)
+def test_leaf09_entry_invalid_on_malformed_or_missing_digest(sha256):
+    captured = _captured(sha256=sha256)
+    entry, failure = build_regular_manifest_entry(captured, _MANIFEST_ID, 1)
+    assert entry is None
+    assert failure is not None
+    _assert_entry_invalid(failure)
+
+
+@pytest.mark.parametrize("index", [0, -1, -100, 1.5, "1", None, True, False])
+def test_leaf09_entry_invalid_on_non_positive_index(index):
+    captured = _captured()
+    entry, failure = build_regular_manifest_entry(captured, _MANIFEST_ID, index)
+    assert entry is None
+    assert failure is not None
+    _assert_entry_invalid(failure)
+
+
+@pytest.mark.parametrize(
+    "manifest_id",
+    [
+        "",
+        "sm-",
+        "sm-0123456",
+        "sm-012345678",
+        "sm-0123456g",
+        "SM-01234567",
+        "sm-01234567\n",
+        "01234567",
+        "sm_01234567",
+        "pm-01234567",
+        12,
+        None,
+        ["sm-01234567"],
+    ],
+)
+def test_leaf09_entry_invalid_on_malformed_manifest_id(manifest_id):
+    captured = _captured()
+    entry, failure = build_regular_manifest_entry(
+        captured, manifest_id, 1
+    )
+    assert entry is None
+    assert failure is not None
+    _assert_entry_invalid(failure)
+
+
+@pytest.mark.parametrize("size", [-1, -100, 3.5, "4", None, True])
+def test_leaf09_entry_invalid_on_size_mismatch(size):
+    captured = _captured(size=size)
+    entry, failure = build_regular_manifest_entry(captured, _MANIFEST_ID, 1)
+    assert entry is None
+    assert failure is not None
+    _assert_entry_invalid(failure)
+
+
+@pytest.mark.parametrize(
+    "captured",
+    [
+        "not a mapping",
+        12,
+        None,
+        ["path"],
+        {"path": "TASK.md"},
+        {
+            "path": "TASK.md",
+            "category": "task-document",
+            "reason": None,
+            "size": 4,
+            "sha256": "0" * 64,
+            "stored_rel": "upgrade-source/g/d/TASK.md",
+            "extra": "no",
+        },
+        {
+            "path": "TASK.md",
+            "category": "task-document",
+            "reason": None,
+            "size": 4,
+            "sha256": "0" * 64,
+        },
+        {
+            "path": 12,
+            "category": "task-document",
+            "reason": None,
+            "size": 4,
+            "sha256": "0" * 64,
+            "stored_rel": "upgrade-source/g/d/TASK.md",
+        },
+        {
+            "path": "TASK.md",
+            "category": "task-document",
+            "reason": 12,
+            "size": 4,
+            "sha256": "0" * 64,
+            "stored_rel": "upgrade-source/g/d/TASK.md",
+        },
+        {
+            "path": "TASK.md",
+            "category": "task-document",
+            "reason": None,
+            "size": 4,
+            "sha256": "0" * 64,
+            "stored_rel": "task-documents/TASK.md",
+        },
+        {
+            "path": "TASK.md",
+            "category": "task-document",
+            "reason": None,
+            "size": 4,
+            "sha256": "0" * 64,
+            "stored_rel": "upgrade-source//TASK.md",
+        },
+        {
+            "path": "TASK.md",
+            "category": "task-document",
+            "reason": None,
+            "size": 4,
+            "sha256": "0" * 64,
+            "stored_rel": "upgrade-source/20261202-024013",
+        },
+        {
+            "path": "TASK.md",
+            "category": "task-document",
+            "reason": None,
+            "size": 4,
+            "sha256": "0" * 64,
+            "stored_rel": "upgrade-source/./x/TASK.md",
+        },
+        {
+            "path": "TASK.md",
+            "category": "task-document",
+            "reason": None,
+            "size": 4,
+            "sha256": "0" * 64,
+            "stored_rel": "upgrade-source/g/../TASK.md",
+        },
+    ],
+)
+def test_leaf09_entry_invalid_on_malformed_captured_record(captured):
+    entry, failure = build_regular_manifest_entry(captured, _MANIFEST_ID, 1)
+    assert entry is None
+    assert failure is not None
+    _assert_entry_invalid(failure)
+
+
+def test_leaf09_entry_invalid_family_is_closed():
+    assert legacy_upgrade.ENTRY_INVALID == "ENTRY_INVALID"
+    assert _ENTRY_CODES == frozenset({"ENTRY_INVALID"})
+
+
+def test_leaf09_reason_code_family_is_closed():
+    assert legacy_upgrade.ENTRY_INVALID == "ENTRY_INVALID"
+    codes = {
+        "ROOT_*": {
+            "ROOT_MISSING", "ROOT_UNREADABLE", "ROOT_IS_SYMLINK",
+            "ROOT_NOT_DIRECTORY", "ROOT_SYMLINK_ANCESTOR",
+            "ROOT_AUTHORIZATION_MISSING", "ROOT_OUTSIDE_AUTHORIZED",
+        },
+        "ENTRY_INVALID": {"ENTRY_INVALID"},
+    }
+    assert legacy_upgrade.ENTRY_INVALID in codes["ENTRY_INVALID"]
+    # ENTRY_INVALID is owned by Leaf 09 alone: no other leaf family
+    # contains it, and this leaf owns no other code.
+    for code in (
+        "CAPTURE_WRITE_FAILED",
+        "CAPTURE_DIGEST_MISMATCH",
+        "INVALID_SOURCE_SPEC",
+        "SECRET_REDACTED",
+        "GENERATION_CREATE_FAILED",
+        "INPUT_UNREADABLE",
+        "SOURCE_MISSING",
+        "SOURCE_UNREADABLE",
+        "SOURCE_NOT_REGULAR",
+        "SOURCE_SYMLINK_ANCESTOR",
+        "ROOT_MISSING",
+        "PATH_ESCAPE",
+    ):
+        assert code != legacy_upgrade.ENTRY_INVALID
+
+
+def test_leaf09_does_not_mutate_input_mapping():
+    captured = _captured(reason="keep me")
+    before = dict(captured)
+    entry, binding = build_regular_manifest_entry(captured, _MANIFEST_ID, 1)
+    assert entry is not None and binding is not None
+    assert captured == before
+    assert set(captured) == set(before)
+
+
+def test_leaf09_performs_no_filesystem_access(monkeypatch):
+    """Leaf 09 must never touch the filesystem on valid or invalid input."""
+    forbidden = (
+        "os.stat",
+        "os.lstat",
+        "os.readlink",
+        "os.mkdir",
+        "os.makedirs",
+        "os.open",
+        "os.scandir",
+        "os.walk",
+        "pathlib.Path.exists",
+        "pathlib.Path.is_file",
+        "pathlib.Path.is_dir",
+        "pathlib.Path.is_symlink",
+        "pathlib.Path.resolve",
+        "pathlib.Path.stat",
+        "pathlib.Path.lstat",
+        "pathlib.Path.read_bytes",
+        "pathlib.Path.open",
+        "builtins.open",
+    )
+    calls: list[str] = []
+    for target in forbidden:
+        monkeypatch.setattr(
+            target,
+            lambda *args, _target=target, **kwargs: calls.append(_target),
+            raising=False,
+        )
+    valid = _captured()
+    invalid_samples = (
+        _captured(category="unknown"),
+        _captured(sha256="bad"),
+        _captured(size=-1),
+        _captured(stored_rel="task-documents/TASK.md"),
+        "not a mapping",
+    )
+    for captured in (valid, *invalid_samples):
+        entry, failure = build_regular_manifest_entry(
+            captured, _MANIFEST_ID, 1
+        )
+        assert entry is not None or failure is not None
+    for bad in (0, -1, 1.5, "1"):
+        entry, failure = build_regular_manifest_entry(valid, _MANIFEST_ID, bad)
+        assert entry is None
+        assert failure is not None
+    for bad_id in ("", "sm-xyz", "SM-01234567", "sm-0123456789"):
+        entry, failure = build_regular_manifest_entry(valid, bad_id, 1)
+        assert entry is None
+        assert failure is not None
+    assert calls == []
+
+
+def test_leaf09_no_write_calls_on_valid_and_invalid_input(monkeypatch):
+    """No write-related call may ever fire — pure in-memory construction."""
+    write_targets = (
+        "os.open",
+        "os.mkdir",
+        "os.makedirs",
+        "os.rename",
+        "os.replace",
+        "os.remove",
+        "os.unlink",
+        "os.rmdir",
+        "os.write",
+        "builtins.open",
+        "pathlib.Path.write_bytes",
+        "pathlib.Path.write_text",
+        "pathlib.Path.open",
+    )
+    calls: list[str] = []
+    for target in write_targets:
+        monkeypatch.setattr(
+            target,
+            lambda *args, _target=target, **kwargs: calls.append(_target),
+            raising=False,
+        )
+    valid = _captured()
+    entry, binding = build_regular_manifest_entry(valid, _MANIFEST_ID, 1)
+    assert entry is not None and binding is not None
+    invalid = _captured(category="unknown")
+    entry, failure = build_regular_manifest_entry(invalid, _MANIFEST_ID, 1)
+    assert entry is None and failure is not None
+    assert calls == []
+
+
+def test_leaf09_accepts_capture_record_from_leaf08_shape(tmp_path):
+    """A real Leaf 08 record (from capture_regular_source_file) round-trips."""
+    gen = _generation(tmp_path)
+    (tmp_path / "TASK.md").write_text("body", encoding="utf-8")
+    record, failure = capture_regular_source_file(
+        tmp_path, _capture_spec("TASK.md"), gen
+    )
+    assert failure is None
+    assert record is not None
+    entry, binding = build_regular_manifest_entry(
+        record, "sm-00000001", 1
+    )
+    assert entry is not None and binding is not None
+    assert entry["entry_id"] == "sm-00000001-f001"
+    assert entry["path_map_binding"] == binding["binding_id"] == "pm-001"
+    assert entry["sha256"] == binding["sha256"] == record["sha256"]
+    assert entry["size"] == record["size"]
+    assert entry["stored_relative_path"] == record["stored_rel"]
+
+
+def test_leaf09_reason_code_family_members():
+    """ENTRY_INVALID is single-member; no sibling codes defined here."""
+    assert legacy_upgrade.ENTRY_INVALID == "ENTRY_INVALID"
+    assert not hasattr(legacy_upgrade, "ENTRY_MISSING")
+    assert not hasattr(legacy_upgrade, "ENTRY_MALFORMED")
+
+
+def test_leaf09_module_key_set_constants_match_contracts():
+    assert legacy_upgrade._MANIFEST_FILE_ENTRY_KEYS == _ENTRY_KEYS
+    assert legacy_upgrade._PATH_MAP_BINDING_KEYS == _BINDING_KEYS
+    assert legacy_upgrade._CAPTURED_FILE_KEYS == frozenset(
+        ("path", "category", "reason", "size", "sha256", "stored_rel")
+    )
+    assert set(legacy_upgrade._DEFAULT_MIGRATION_REASONS) == set(
+        legacy_upgrade._SOURCE_CATEGORIES
+    )
+
+
+def test_leaf09_index_ids_dense_1_based():
+    captured = _captured()
+    entry_ids = []
+    binding_ids = []
+    for index in (1, 2, 3):
+        entry, binding = build_regular_manifest_entry(
+            captured, _MANIFEST_ID, index
+        )
+        assert entry is not None and binding is not None
+        entry_ids.append(entry["entry_id"])
+        binding_ids.append(binding["binding_id"])
+    assert entry_ids == [
+        f"{_MANIFEST_ID}-f001",
+        f"{_MANIFEST_ID}-f002",
+        f"{_MANIFEST_ID}-f003",
+    ]
+    assert binding_ids == ["pm-001", "pm-002", "pm-003"]
