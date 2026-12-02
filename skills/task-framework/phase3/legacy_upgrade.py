@@ -2,7 +2,7 @@
 
 This module implements the function-level split of the legacy upgrade
 source-capture pipeline.  Each leaf of the design adds exactly one
-function to this module; this commit carries Leaf 01 through Leaf 12.
+function to this module; this commit carries Leaf 01 through Leaf 13.
 
 Leaf 01 — ``normalize_relative_path``
     Pure normalization of exactly one caller-supplied path value into a
@@ -153,18 +153,37 @@ Leaf 12 — ``build_symlink_manifest_entry``
     or index, kind/text incoherence, or an unsafe stored path).  No
     filesystem access, no symlink creation, no target checking, no
     serialization, no manifest assembly, no writes of any kind.
+
+Leaf 13 — ``preflight_capture_plan``
+    Read-only pre-generation composition gate: composes Leaves 02, 03,
+    04, 06 and 07 — in the exact mandated order — into one closed
+    ``CapturePlan`` before any generation allocation or envelope write.
+    The plan carries the resolved authorized root, the complete actor
+    identity, the validated specs, the caller-declared excluded
+    records, the lstat input inventory, the per-source routing, the
+    derived stored tails, and the single capture moment.  Member-leaf
+    refusals propagate verbatim with their owning code; a duplicate
+    stored tail refuses with ``PREFLIGHT_STORED_PATH_COLLISION``; a
+    self-contradictory plan refuses with ``PREFLIGHT_PLAN_INCONSISTENT``;
+    and a missing or incomplete actor identity refuses with
+    ``PREFLIGHT_ACTOR_INCOMPLETE`` — a partial fallback identity is
+    never constructed.  Every preflight refusal is a pre-generation
+    refusal with an empty write set and no filesystem write of any
+    kind; no generation directory is allocated here.
 """
 from __future__ import annotations
 
 import errno
 import hashlib
+import importlib.util
 import json
 import os
 import posixpath
 import re
 import stat
+import sys
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -555,6 +574,95 @@ SYMLINK_KIND_MISMATCH = "SYMLINK_KIND_MISMATCH"
 _SYMLINK_ENTRY_FAILURE_CODES: frozenset[str] = frozenset(
     (SYMLINK_KIND_MISMATCH,)
 )
+
+# Leaf 13 owns the complete three-member ``PREFLIGHT_*`` reason-code
+# family (design §2, reason-code ownership rule): an incomplete actor
+# identity, a self-contradictory plan, and a duplicate stored tail.
+# No other leaf defines or emits these codes, and this leaf defines no
+# other reason-code family at all.  Member-leaf failures (leaves 01–04,
+# 06, 07) are never translated into this family; they propagate
+# verbatim with their owning leaf's code.
+PREFLIGHT_ACTOR_INCOMPLETE = "PREFLIGHT_ACTOR_INCOMPLETE"
+PREFLIGHT_PLAN_INCONSISTENT = "PREFLIGHT_PLAN_INCONSISTENT"
+PREFLIGHT_STORED_PATH_COLLISION = "PREFLIGHT_STORED_PATH_COLLISION"
+
+_PREFLIGHT_FAILURE_CODES: frozenset[str] = frozenset(
+    (
+        PREFLIGHT_ACTOR_INCOMPLETE,
+        PREFLIGHT_PLAN_INCONSISTENT,
+        PREFLIGHT_STORED_PATH_COLLISION,
+    )
+)
+
+# ``write_set`` context value carried by every preflight-owned refusal
+# (design §3, pre-generation fail-closed statement): always the empty
+# list, because this leaf performs no write of any kind.  Member-leaf
+# refusals are propagated verbatim instead, so their contexts — which
+# may not carry a ``write_set`` — are never rewritten.
+#
+# Closed top-level key set of the ``CapturePlan`` record (design Leaf
+# 13): exactly the nine keys below, in this order.
+_PLAN_KEYS: tuple[str, ...] = (
+    "abs_root",
+    "actor",
+    "specs",
+    "excluded_records",
+    "input_inventory",
+    "input_present",
+    "routed",
+    "stored_tails",
+    "moment",
+)
+
+# Closed key set of each ``routed`` item: exactly ``{"spec", "kind"}``
+# where ``kind`` is ``"regular"`` or ``"symlink"`` (the Leaf 07 routing
+# results, reused verbatim).
+_ROUTED_ITEM_KEYS: frozenset[str] = frozenset(("spec", "kind"))
+
+# The caller-declared default reason code of a non-secret exclusion.
+# This is record data from the Step 01 schema's closed excluded-reason
+# set (design §2), classified by this leaf for caller-declared
+# exclusions; it is not a refusal code.
+UNREFERENCED = "UNREFERENCED"
+
+# Closed key sets of each ``excluded_records`` item: caller-declared
+# exclusions only, with ``reason_code`` exactly ``UNREFERENCED`` for
+# a plain declared path and ``SECRET_REDACTED`` (plus the Leaf 04
+# ``[REDACTED]`` marker) for a secret-like declared path.
+_EXCLUDED_RECORD_KEYS: frozenset[str] = frozenset(
+    ("path", "reason_code", "marker")
+)
+_EXCLUDED_REASON_CODES: frozenset[str] = frozenset(
+    (UNREFERENCED, SECRET_REDACTED)
+)
+
+# The closed required field set of a complete actor identity, per the
+# ``phase3/identity.build_identity()`` contract: session/dispatch/
+# process identity, provider, model and provenance fields.  A record
+# missing any of these is incomplete and refuses with
+# ``PREFLIGHT_ACTOR_INCOMPLETE``; no partial fallback identity is ever
+# constructed (Step 02A correction, design §6 item 2).  ``dispatch_id``
+# is optional exactly as it is in the authority, and a caller-supplied
+# record may carry additional authority fields (``identity_id``,
+# ``task_root``, ...) verbatim.
+_ACTOR_REQUIRED_KEYS: tuple[str, ...] = (
+    "session_id",
+    "process_id",
+    "process_start_time",
+    "boot_generation",
+    "provider",
+    "model",
+    "provenance",
+    "identity_source",
+)
+
+# Import identity of the identity authority (design Leaf 13, step 7):
+# the existing ``phase3/identity.build_identity()`` contract.  The
+# module is loaded lazily at first use so this leaf stays importable
+# exactly like every other leaf (direct file execution, no package
+# context, no ``sys.path`` requirement at import time).
+_IDENTITY_MODULE_NAME = "task_framework_phase3_identity"
+_IDENTITY_MODULE_PATH = Path(__file__).resolve().parent / "identity.py"
 
 
 def _under_excluded_prefix(normalized: str) -> bool:
@@ -3318,3 +3426,450 @@ def build_symlink_manifest_entry(
         "link_object_preserved": True,
     }
     return entry, binding
+
+
+# Leaf 13 — preflight_capture_plan
+
+
+def _load_identity_module() -> Any:
+    """Load the sibling identity authority once, by file location.
+
+    The module is located next to this file (``phase3/identity.py``)
+    and executed once; the loaded module is cached in ``sys.modules``
+    under ``_IDENTITY_MODULE_NAME`` so repeated preflight calls reuse
+    the exact same module object the way a normal package import
+    would.  The authority's own ``from schema.core import parse_yaml``
+    import needs the framework root (this file's grandparent) on
+    ``sys.path``; the path entry is added once, only when missing, and
+    is the same entry the authority's own ``phase3`` package import
+    requires.  Nothing is written and no file is created: this is a
+    read-only code load of the existing authority.
+    """
+    framework_root = str(Path(__file__).resolve().parents[1])
+    if framework_root not in sys.path:
+        sys.path.insert(0, framework_root)
+    cached = sys.modules.get(_IDENTITY_MODULE_NAME)
+    if cached is not None and getattr(cached, "__file__", None) == str(
+        _IDENTITY_MODULE_PATH
+    ):
+        return cached
+    module_spec = importlib.util.spec_from_file_location(
+        _IDENTITY_MODULE_NAME, _IDENTITY_MODULE_PATH
+    )
+    if module_spec is None or module_spec.loader is None:
+        raise ImportError("identity authority module cannot be located")
+    module = importlib.util.module_from_spec(module_spec)
+    sys.modules[_IDENTITY_MODULE_NAME] = module
+    module_spec.loader.exec_module(module)
+    return module
+
+
+def _stored_tail_of(spec: Mapping[str, Any]) -> str:
+    """Derive one spec's stored tail with the closed category/path convention.
+
+    The convention is exactly the Leaf 08/11 envelope layout: a source
+    ``docs/TASK.md`` of category ``task-document`` stores at
+    ``<generation>/task-documents/TASK.md``, so its stored tail — the
+    stored path relative to the future generation envelope — is
+    ``task-documents/TASK.md``.  Two active specs collide exactly when
+    they share a stored tail.
+    """
+    directory = _CATEGORY_DIRECTORY_NAMES[spec["category"]]
+    basename = spec["path"].rsplit("/", 1)[-1]
+    return f"{directory}/{basename}"
+
+
+def _actor_missing_fields(actor: Mapping[str, Any]) -> list[str]:
+    """Return the sorted authority-required fields absent or blank in ``actor``.
+
+    A field is complete when it is present and non-blank after
+    ``str()``-and-strip normalization, mirroring the authority's own
+    ``_nonblank`` treatment of its scalar identity fields.
+    ``provenance`` is complete when present and a mapping (the
+    authority always builds it as a dict).
+    """
+    missing: list[str] = []
+    for field in _ACTOR_REQUIRED_KEYS:
+        if field == "provenance":
+            if not isinstance(actor.get(field), Mapping):
+                missing.append(field)
+            continue
+        value = actor.get(field)
+        if value is None or not str(value).strip():
+            missing.append(field)
+            continue
+    return sorted(missing)
+
+
+def _plan_refusal(code: str, message: str, context: dict[str, Any]) -> Failure:
+    """Build one preflight-owned refusal with an always-empty write set."""
+    context = dict(context)
+    context["write_set"] = []
+    return _failure(code, message, context)
+
+
+def _caller_excluded_records(
+    excluded_paths: Sequence[str],
+) -> tuple[list[dict[str, Any]] | None, Failure | None]:
+    """Record caller-declared exclusions verbatim, classified per contract.
+
+    Each declared path is normalized through Leaf 01 (the only
+    normalization authority).  A plain declared path records
+    ``{"path": ..., "reason_code": "UNREFERENCED", "marker": None}``
+    verbatim; a secret-like declared path (Leaf 04 name-only
+    classification) records ``"SECRET_REDACTED"`` with the fixed
+    ``[REDACTED]`` marker.  No discovery happens: exactly the
+    caller-declared entries are returned, in declaration order, with
+    no filesystem access of any kind.
+    """
+    if excluded_paths is None or isinstance(excluded_paths, (str, bytes, Mapping)):
+        return None, _plan_refusal(
+            PREFLIGHT_PLAN_INCONSISTENT,
+            "excluded_paths must be a sequence of path strings",
+            {},
+        )
+    try:
+        declared = list(excluded_paths)
+    except TypeError:
+        return None, _plan_refusal(
+            PREFLIGHT_PLAN_INCONSISTENT,
+            "excluded_paths must be an iterable of path strings",
+            {},
+        )
+
+    records: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in declared:
+        if not isinstance(raw, str):
+            return None, _plan_refusal(
+                PREFLIGHT_PLAN_INCONSISTENT,
+                "excluded path entry must be a string",
+                {"path": raw},
+            )
+        normalized = normalize_relative_path(raw)
+        if normalized is None:
+            # Leaf 01's None-refusal contract: the only code a caller
+            # may emit for a refused normalization is PATH_ESCAPE with
+            # the raw offending value in the message.
+            return None, _plan_refusal(
+                _PATH_ESCAPE,
+                "excluded path is not a safe task-root-relative path",
+                {"path": raw},
+            )
+        if normalized in seen:
+            return None, _plan_refusal(
+                PREFLIGHT_PLAN_INCONSISTENT,
+                "duplicate declared excluded path",
+                {"path": normalized},
+            )
+        seen.add(normalized)
+        secret = classify_secret_like_source(normalized)
+        if secret["secret_like"]:
+            records.append(
+                {
+                    "path": normalized,
+                    "reason_code": SECRET_REDACTED,
+                    "marker": _REDACTED_MARKER,
+                }
+            )
+        else:
+            records.append(
+                {
+                    "path": normalized,
+                    "reason_code": UNREFERENCED,
+                    "marker": None,
+                }
+            )
+    return records, None
+
+
+def _preflight_order_failure(failure: Failure | None) -> Failure | None:
+    """Annotate a pre-generation member refusal with an empty write set.
+
+    The member leaf's failure dict is copied — never mutated — and its
+    code and message are propagated verbatim with the owning leaf's
+    code; only the empty ``write_set`` annotation is added, exactly as
+    the design's pre-generation fail-closed statement requires.
+    """
+    if failure is None:
+        return None
+    propagated: Failure = {
+        "code": failure["code"],
+        "message": failure["message"],
+        "context": failure["context"],
+    }
+    if isinstance(propagated["context"], dict):
+        context = dict(propagated["context"])
+        context["write_set"] = []
+        propagated["context"] = context
+    else:
+        propagated["context"] = {"write_set": []}
+    return propagated
+
+
+def preflight_capture_plan(
+    task_root: str | Path,
+    *,
+    source_files: Sequence[str | Mapping[str, Any]] = (),
+    excluded_paths: Sequence[str] = (),
+    authorized_roots: Sequence[str | Path] = (),
+    input_dir: str = "input",
+    input_digests: bool = True,
+    actor: Mapping[str, Any] | None = None,
+    captured_at: datetime | None = None,
+) -> tuple[dict[str, Any] | None, Failure | None]:
+    """Compose the read-only prechecks into one closed pre-generation plan.
+
+    This is the final pre-generation gate (source-capture design Leaf
+    13, the composition of stages A–C of the ordering invariant).  It
+    composes the already-implemented read-only leaves — 02 (root
+    resolution), 03 (spec validation), 04 (secret classification), 06
+    (input inventory) and 07 (source routing) — in exactly the mandated
+    order, then derives stored tails, checks their uniqueness, and
+    validates the actor identity, before any generation allocation or
+    envelope write exists.
+
+    On success the return is ``(plan, None)`` where ``plan`` is the
+    closed ``CapturePlan`` record with exactly these top-level keys:
+
+    * ``abs_root`` — the absolute authorized task root (Leaf 02);
+    * ``actor`` — the complete identity record (complete per the
+      ``phase3/identity.build_identity()`` contract; supplied verbatim
+      by the caller, or built once through the authority when not
+      supplied);
+    * ``specs`` — the ordered closed ``SourceSpec`` records (Leaf 03);
+    * ``excluded_records`` — caller-declared exclusions recorded
+      verbatim with ``reason_code`` ``UNREFERENCED`` or
+      ``SECRET_REDACTED`` as applicable (Leaf 04 classification for
+      secret-like names);
+    * ``input_inventory`` — the lstat-only inventory record and
+      ``input_present`` (Leaf 06, honoring ``input_dir`` and
+      ``input_digests``);
+    * ``routed`` — exactly ``{"spec": SourceSpec, "kind": "regular" |
+      "symlink"}`` per active source (Leaf 07), preserving spec order;
+    * ``stored_tails`` — each active spec's derived stored tail
+      (``<category-dir>/<basename>``) mapped to exactly one original
+      path (``stored_tails[stored_tail] == spec["path"]``);
+    * ``moment`` — the supplied ``captured_at`` verbatim, or exactly
+      one ``datetime.now(timezone.utc)`` value created once for the
+      whole plan.
+
+    On refusal the return is ``(None, Failure)``:
+
+    * member-leaf failures (``ROOT_*``, ``INVALID_SOURCE_SPEC`` /
+      ``PATH_ESCAPE``, ``INPUT_UNREADABLE``, ``SOURCE_*``) propagate
+      verbatim with their owning leaf's code — never translated —
+      annotated with an empty ``write_set``;
+    * a secret-like *active* source refuses with the Leaf 04
+      ``SECRET_REDACTED`` failure verbatim (secret-like active sources
+      are never captured);
+    * two active specs mapping to the same stored tail refuse with
+      ``PREFLIGHT_STORED_PATH_COLLISION``;
+    * a spec both active and excluded (or any other self-contradictory
+      declaration) refuses with ``PREFLIGHT_PLAN_INCONSISTENT``;
+    * a missing or incomplete actor identity refuses with
+      ``PREFLIGHT_ACTOR_INCOMPLETE`` — a partial fallback identity is
+      never constructed (Step 02A correction, design §6 item 2).
+
+    The function is strictly read-only: the only filesystem operations
+    are the read-only operations delegated to Leaves 02, 04, 06 and 07
+    and their existing helpers.  No generation directory is allocated,
+    no envelope is created, no source or input byte is mutated, no
+    manifest, path-map, journal, event, receipt, projection,
+    controller, or subtask record is built or written.
+    """
+    # ---- Stage 1: authorized root resolution (Leaf 02). -----------------
+    abs_root, root_failure = resolve_authorized_task_root(
+        task_root, authorized_roots
+    )
+    if root_failure is not None:
+        return None, _preflight_order_failure(root_failure)
+    if abs_root is None:
+        # Defensive: a member leaf violating its (value, failure)
+        # contract is an internally inconsistent plan, never a pass.
+        return None, _plan_refusal(
+            PREFLIGHT_PLAN_INCONSISTENT,
+            "root resolution returned neither a root nor a failure",
+            {},
+        )
+
+    # ---- Stage 2: source spec validation (Leaf 03). ----------------------
+    specs, spec_failure = validate_source_spec(source_files)
+    if spec_failure is not None:
+        return None, _preflight_order_failure(spec_failure)
+    if specs is None:
+        return None, _plan_refusal(
+            PREFLIGHT_PLAN_INCONSISTENT,
+            "source spec validation returned neither specs nor a failure",
+            {},
+        )
+
+    # ---- Stage 3: caller-declared exclusions (Leaves 01 + 04). -----------
+    excluded_records, excluded_failure = _caller_excluded_records(excluded_paths)
+    if excluded_failure is not None:
+        return None, excluded_failure
+    if excluded_records is None:
+        return None, _plan_refusal(
+            PREFLIGHT_PLAN_INCONSISTENT,
+            "excluded record construction returned neither records nor a"
+            " failure",
+            {},
+        )
+
+    # ---- Stage 4: secret classification of active sources (Leaf 04). -----
+    active_paths = {spec["path"] for spec in specs}
+    excluded_paths_set = {record["path"] for record in excluded_records}
+    overlap = sorted(active_paths & excluded_paths_set)
+    if overlap:
+        return None, _plan_refusal(
+            PREFLIGHT_PLAN_INCONSISTENT,
+            "a source is declared both active and excluded",
+            {"paths": overlap},
+        )
+    for spec in specs:
+        classification = classify_secret_like_source(
+            spec["path"], override=spec["secret_like"]
+        )
+        if classification["secret_like"]:
+            # Leaf 04 owns this refusal; propagate it verbatim.
+            return None, _preflight_order_failure(classification["refusal"])
+
+    # ---- Stage 5: input inventory (Leaf 06). -----------------------------
+    # Leaf 06's contract: ``input_rel`` must not be ``upgrade-source``
+    # or inside it, validated by this caller (Leaf 13).  A declared
+    # input area that is the historical capture area is a
+    # self-contradictory plan, refused with this leaf's own
+    # plan-inconsistency code; every other input-area failure comes
+    # from Leaf 06 itself and propagates verbatim.
+    if not isinstance(input_dir, str) or not input_dir.strip():
+        return None, _plan_refusal(
+            PREFLIGHT_PLAN_INCONSISTENT,
+            "input_dir must be a non-empty string",
+            {"input_dir": input_dir},
+        )
+    normalized_input_dir = normalize_relative_path(input_dir)
+    if normalized_input_dir is None:
+        # Leaf 01's None-refusal contract: the only code a caller may
+        # emit for a refused normalization is PATH_ESCAPE with the raw
+        # offending value in the message.
+        return None, _plan_refusal(
+            _PATH_ESCAPE,
+            "input_dir is not a safe task-root-relative directory",
+            {"input_dir": input_dir},
+        )
+    if (
+        normalized_input_dir == _GENERATION_PARENT_NAME
+        or normalized_input_dir.startswith(f"{_GENERATION_PARENT_NAME}/")
+    ):
+        return None, _plan_refusal(
+            PREFLIGHT_PLAN_INCONSISTENT,
+            "input_dir is the reserved historical capture area",
+            {"input_dir": input_dir},
+        )
+    input_inventory, input_failure, input_present = scan_input_lstat(
+        abs_root, normalized_input_dir, digests_enabled=input_digests
+    )
+    if input_failure is not None:
+        return None, _preflight_order_failure(input_failure)
+    if input_inventory is None:
+        return None, _plan_refusal(
+            PREFLIGHT_PLAN_INCONSISTENT,
+            "input inventory returned neither a record nor a failure",
+            {},
+        )
+
+    # ---- Stage 6: source routing (Leaf 07). ------------------------------
+    routed: list[dict[str, Any]] = []
+    stored_tails: dict[str, str] = {}
+    for spec in specs:
+        kind, source_failure = precheck_regular_source(abs_root, spec)
+        if source_failure is not None:
+            return None, _preflight_order_failure(source_failure)
+        if kind not in (_SOURCE_ROUTE_REGULAR, _SOURCE_ROUTE_SYMLINK):
+            # Defensive: a member leaf violating its (value, failure)
+            # contract is an internally inconsistent plan, never a pass.
+            return None, _plan_refusal(
+                PREFLIGHT_PLAN_INCONSISTENT,
+                "source routing returned neither a kind nor a failure",
+                {"path": spec["path"]},
+            )
+        routed.append({"spec": spec, "kind": kind})
+        tail = _stored_tail_of(spec)
+        if tail in stored_tails:
+            return None, _plan_refusal(
+                PREFLIGHT_STORED_PATH_COLLISION,
+                "two active sources map to the same stored tail",
+                {
+                    "stored_tail": tail,
+                    "paths": sorted((stored_tails[tail], spec["path"])),
+                },
+            )
+        stored_tails[tail] = spec["path"]
+
+    # ---- Stage 7: actor completeness (identity authority). ---------------
+    actor_record: dict[str, Any] | None = None
+    if actor is not None:
+        if not isinstance(actor, Mapping):
+            return None, _plan_refusal(
+                PREFLIGHT_ACTOR_INCOMPLETE,
+                "actor must be a mapping",
+                {"actor_type": type(actor).__name__},
+            )
+        missing = _actor_missing_fields(actor)
+        if missing:
+            return None, _plan_refusal(
+                PREFLIGHT_ACTOR_INCOMPLETE,
+                "actor identity is missing required fields and no partial"
+                " fallback identity is constructed",
+                {"missing_fields": missing},
+            )
+        actor_record = dict(actor)
+    else:
+        try:
+            identity_module = _load_identity_module()
+            built = identity_module.build_identity()
+        except Exception:
+            # No partial fallback identity is ever recorded (Step 02A
+            # correction, design §6 item 2); a failed identity build is
+            # an incomplete-actor refusal, full stop.
+            return None, _plan_refusal(
+                PREFLIGHT_ACTOR_INCOMPLETE,
+                "actor identity could not be established and no partial"
+                " fallback identity is constructed",
+                {"identity_error": True},
+            )
+        missing = _actor_missing_fields(built)
+        if missing:
+            return None, _plan_refusal(
+                PREFLIGHT_ACTOR_INCOMPLETE,
+                "built actor identity is missing required fields and no"
+                " partial fallback identity is constructed",
+                {"missing_fields": missing},
+            )
+        actor_record = dict(built)
+
+    # ---- Stage 8: one moment for the whole plan. -------------------------
+    if captured_at is not None:
+        if not isinstance(captured_at, datetime):
+            return None, _plan_refusal(
+                PREFLIGHT_PLAN_INCONSISTENT,
+                "captured_at must be a datetime",
+                {"captured_at_type": type(captured_at).__name__},
+            )
+        moment = captured_at
+    else:
+        moment = datetime.now(timezone.utc)
+
+    # ---- Stage 9: closed consistent plan. ---------------------------------
+    plan: dict[str, Any] = {
+        "abs_root": abs_root,
+        "actor": actor_record,
+        "specs": specs,
+        "excluded_records": excluded_records,
+        "input_inventory": input_inventory,
+        "input_present": input_present,
+        "routed": routed,
+        "stored_tails": stored_tails,
+        "moment": moment,
+    }
+    return plan, None

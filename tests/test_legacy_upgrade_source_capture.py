@@ -1,7 +1,7 @@
 """Leaf tests for the legacy upgrade source-capture function split.
 
 Each leaf of the source-capture design owns one section of this file.
-This commit carries the Leaf 01 through Leaf 11 sections.
+This commit carries the Leaf 01 through Leaf 13 sections.
 """
 from __future__ import annotations
 
@@ -4198,6 +4198,7 @@ def test_leaf10_only_one_public_function_added():
         "serialize_manifest_and_path_map",
         "relocate_source_symlink",
         "build_symlink_manifest_entry",
+        "preflight_capture_plan",
     }
     assert public == expected
 
@@ -4929,6 +4930,7 @@ def test_leaf11_only_one_public_function_added():
         "serialize_manifest_and_path_map",
         "relocate_source_symlink",
         "build_symlink_manifest_entry",
+        "preflight_capture_plan",
     }
     assert public == expected
 
@@ -5533,6 +5535,7 @@ def test_leaf12_only_one_public_function_added():
         "serialize_manifest_and_path_map",
         "relocate_source_symlink",
         "build_symlink_manifest_entry",
+        "preflight_capture_plan",
     }
     assert public == expected
 
@@ -5585,3 +5588,904 @@ def test_leaf12_accepts_real_leaf11_dangling_absolute_record(tmp_path):
     assert entry["target_checked"] is False
     assert entry["target_preserved"] is True
     assert binding["link_object_preserved"] is True
+
+
+# Leaf 13 — preflight_capture_plan
+
+preflight_capture_plan = legacy_upgrade.preflight_capture_plan
+
+_PLAN13_CODES = frozenset(
+    {
+        "PREFLIGHT_ACTOR_INCOMPLETE",
+        "PREFLIGHT_PLAN_INCONSISTENT",
+        "PREFLIGHT_STORED_PATH_COLLISION",
+    }
+)
+
+_PLAN13_KEYS = (
+    "abs_root",
+    "actor",
+    "specs",
+    "excluded_records",
+    "input_inventory",
+    "input_present",
+    "routed",
+    "stored_tails",
+    "moment",
+)
+
+_ACTOR13_FULL = {
+    "session_id": "session-13",
+    "dispatch_id": "dispatch-13",
+    "process_id": "424242",
+    "process_start_time": "1700000000000000000",
+    "boot_generation": "boot-13",
+    "provider": "provider-13",
+    "model": "model-13",
+    "resolver": "manual-authorized",
+    "budget_snapshot": {"source": "manual-authorized"},
+    "identity_source": "manual-authorized",
+    "provenance": {"kind": "manual-authorized", "config_sources": []},
+    "identity_id": "identity-13",
+    "invocation_provenance_id": "session-13",
+}
+
+_MOMENT13 = datetime(2026, 12, 2, 2, 40, 13, tzinfo=timezone.utc)
+
+
+def _task13(tmp_path: Path) -> tuple[Path, Path]:
+    """One authorized task root with regular, symlink, and input fixtures."""
+    auth = tmp_path / "auth"
+    task = auth / "task"
+    (task / "docs").mkdir(parents=True)
+    (task / "TASK.md").write_text("task", encoding="utf-8")
+    (task / "docs" / "brief.md").write_text("brief", encoding="utf-8")
+    (task / "evidence").mkdir()
+    os.symlink("../real.md", task / "evidence" / "link.md")
+    inp = task / "input"
+    inp.mkdir()
+    (inp / "data.csv").write_text("a,b\n", encoding="utf-8")
+    (inp / "token.txt").write_text("secret-value", encoding="utf-8")
+    return task, auth
+
+
+def _sources13() -> list[dict[str, Any]]:
+    return [
+        "TASK.md",
+        {"path": "docs/brief.md", "category": "step-brief"},
+        {"path": "evidence/link.md", "category": "completion-claim"},
+    ]
+
+
+def _assert_plan13_refusal(failure, code: str) -> None:
+    assert isinstance(failure, dict)
+    assert set(failure) == {"code", "message", "context"}
+    assert failure["code"] == code
+    assert isinstance(failure["message"], str) and failure["message"]
+    context = failure["context"]
+    assert isinstance(context, dict)
+    assert context.get("write_set") == []
+
+
+def _assert_member13_refusal(failure, code: str) -> None:
+    """A propagated member-leaf refusal keeps its owning code verbatim."""
+    assert isinstance(failure, dict)
+    assert set(failure) == {"code", "message", "context"}
+    assert failure["code"] == code
+    assert isinstance(failure["message"], str) and failure["message"]
+    context = failure["context"]
+    assert isinstance(context, dict)
+    assert context.get("write_set") == []
+
+
+def _no_write13(root: Path) -> None:
+    """No generation, envelope, manifest, journal, or derived artifact."""
+    assert not (root / "upgrade-source").exists()
+    for path in root.rglob("*"):
+        assert path.name not in {
+            "source-manifest.json",
+            "path-map.json",
+            "task-summary.json",
+            "README.md",
+        }
+
+
+def test_leaf13_happy_plan_composes_all_member_leaves(tmp_path):
+    task, auth = _task13(tmp_path)
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=_sources13(),
+        excluded_paths=["cache/tmp-01", "old.env"],
+        authorized_roots=[auth],
+        input_dir="input",
+        input_digests=True,
+        actor=_ACTOR13_FULL,
+        captured_at=_MOMENT13,
+    )
+    assert failure is None
+    assert plan is not None
+    assert tuple(plan) == _PLAN13_KEYS
+    assert set(plan) == set(_PLAN13_KEYS)
+    assert plan["abs_root"] == Path(os.path.abspath(task))
+    assert plan["actor"] == dict(_ACTOR13_FULL)
+    assert [spec["path"] for spec in plan["specs"]] == [
+        "TASK.md",
+        "docs/brief.md",
+        "evidence/link.md",
+    ]
+    assert plan["routed"] == [
+        {"spec": plan["specs"][0], "kind": "regular"},
+        {"spec": plan["specs"][1], "kind": "regular"},
+        {"spec": plan["specs"][2], "kind": "symlink"},
+    ]
+    assert plan["stored_tails"] == {
+        "task-documents/TASK.md": "TASK.md",
+        "step-briefs/brief.md": "docs/brief.md",
+        "completion-claims/link.md": "evidence/link.md",
+    }
+    assert plan["excluded_records"] == [
+        {"path": "cache/tmp-01", "reason_code": "UNREFERENCED", "marker": None},
+        {
+            "path": "old.env",
+            "reason_code": "SECRET_REDACTED",
+            "marker": "[REDACTED]",
+        },
+    ]
+    assert plan["input_present"] is True
+    assert set(plan["input_inventory"]) == {
+        "retained_in_place",
+        "no_input_content_copied",
+        "lstat_entries",
+    }
+    paths = [entry["path"] for entry in plan["input_inventory"]["lstat_entries"]]
+    assert paths == ["input/data.csv", "input/token.txt"]
+    secret_entry = plan["input_inventory"]["lstat_entries"][1]
+    assert secret_entry["secret_like"] is True
+    assert "digest" not in secret_entry
+    assert plan["moment"] is _MOMENT13
+    _no_write13(task)
+
+
+def test_leaf13_default_actor_is_built_once_and_complete(tmp_path):
+    task, auth = _task13(tmp_path)
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=["TASK.md"],
+        authorized_roots=[auth],
+    )
+    assert failure is None
+    assert plan is not None
+    actor = plan["actor"]
+    for field in (
+        "session_id",
+        "process_id",
+        "process_start_time",
+        "boot_generation",
+        "provider",
+        "model",
+        "provenance",
+        "identity_source",
+    ):
+        assert actor.get(field) not in (None, ""), field
+    # The default moment is one shared, timezone-aware value.
+    assert isinstance(plan["moment"], datetime)
+    assert plan["moment"].tzinfo is not None
+    _no_write13(task)
+
+
+def test_leaf13_root_failure_propagates_verbatim(tmp_path):
+    task, auth = _task13(tmp_path)
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=_sources13(),
+        authorized_roots=[],
+    )
+    assert plan is None
+    _assert_member13_refusal(failure, "ROOT_AUTHORIZATION_MISSING")
+    _no_write13(task)
+
+
+def test_leaf13_missing_root_failure_propagates_verbatim(tmp_path):
+    task, auth = _task13(tmp_path)
+    plan, failure = preflight_capture_plan(
+        auth / "absent",
+        source_files=_sources13(),
+        authorized_roots=[auth],
+    )
+    assert plan is None
+    _assert_member13_refusal(failure, "ROOT_MISSING")
+    _no_write13(auth)
+
+
+def test_leaf13_spec_validation_failure_propagates_verbatim(tmp_path):
+    task, auth = _task13(tmp_path)
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=[{"path": "x.md", "category": "bogus"}],
+        authorized_roots=[auth],
+    )
+    assert plan is None
+    _assert_member13_refusal(failure, "INVALID_SOURCE_SPEC")
+    _no_write13(task)
+
+
+def test_leaf13_spec_path_escape_propagates_verbatim(tmp_path):
+    task, auth = _task13(tmp_path)
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=["../escape.md"],
+        authorized_roots=[auth],
+    )
+    assert plan is None
+    _assert_member13_refusal(failure, "PATH_ESCAPE")
+    _no_write13(task)
+
+
+def test_leaf13_secret_like_active_source_refuses_verbatim(tmp_path):
+    task, auth = _task13(tmp_path)
+    (task / "cred.env").write_text("value", encoding="utf-8")
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=["cred.env"],
+        authorized_roots=[auth],
+        actor=_ACTOR13_FULL,
+    )
+    assert plan is None
+    _assert_member13_refusal(failure, "SECRET_REDACTED")
+    assert failure["context"]["marker"] == "[REDACTED]"
+    _no_write13(task)
+
+
+def test_leaf13_secret_override_true_refuses_verbatim(tmp_path):
+    task, auth = _task13(tmp_path)
+    (task / "plain.md").write_text("plain", encoding="utf-8")
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=[{"path": "plain.md", "secret_like": True}],
+        authorized_roots=[auth],
+        actor=_ACTOR13_FULL,
+    )
+    assert plan is None
+    _assert_member13_refusal(failure, "SECRET_REDACTED")
+    _no_write13(task)
+
+
+def test_leaf13_secret_override_false_captures_secret_named_file(tmp_path):
+    task, auth = _task13(tmp_path)
+    (task / "token.md").write_text("v", encoding="utf-8")
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=[{"path": "token.md", "secret_like": False}],
+        authorized_roots=[auth],
+        actor=_ACTOR13_FULL,
+        captured_at=_MOMENT13,
+    )
+    assert failure is None
+    assert plan is not None
+    assert plan["routed"] == [{"spec": plan["specs"][0], "kind": "regular"}]
+    _no_write13(task)
+
+
+def test_leaf13_input_failure_propagates_verbatim(tmp_path, monkeypatch):
+    task, auth = _task13(tmp_path)
+    real_lstat = os.lstat
+    input_root = task / "input"
+
+    def failing_lstat(path, *args, **kwargs):
+        if os.fspath(path) == os.fspath(input_root):
+            raise OSError("boom")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", failing_lstat)
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=["TASK.md"],
+        authorized_roots=[auth],
+        actor=_ACTOR13_FULL,
+    )
+    assert plan is None
+    _assert_member13_refusal(failure, "INPUT_UNREADABLE")
+    _no_write13(task)
+
+
+def test_leaf13_input_symlink_root_refuses_verbatim(tmp_path):
+    auth = tmp_path / "auth"
+    task = auth / "task"
+    task.mkdir(parents=True)
+    (task / "TASK.md").write_text("task", encoding="utf-8")
+    (task / "real-input").mkdir()
+    os.symlink("real-input", task / "input")
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=["TASK.md"],
+        authorized_roots=[auth],
+        actor=_ACTOR13_FULL,
+    )
+    assert plan is None
+    _assert_member13_refusal(failure, "INPUT_UNREADABLE")
+    _no_write13(task)
+
+
+def test_leaf13_source_routing_failure_propagates_verbatim(tmp_path):
+    task, auth = _task13(tmp_path)
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=["missing.md"],
+        authorized_roots=[auth],
+        actor=_ACTOR13_FULL,
+    )
+    assert plan is None
+    _assert_member13_refusal(failure, "SOURCE_MISSING")
+    assert failure["context"]["path"] == "missing.md"
+    _no_write13(task)
+
+
+def test_leaf13_source_not_regular_failure_propagates_verbatim(tmp_path):
+    task, auth = _task13(tmp_path)
+    (task / "adir").mkdir()
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=["adir"],
+        authorized_roots=[auth],
+        actor=_ACTOR13_FULL,
+    )
+    assert plan is None
+    _assert_member13_refusal(failure, "SOURCE_NOT_REGULAR")
+    _no_write13(task)
+
+
+def test_leaf13_duplicate_stored_tail_refuses_collision(tmp_path):
+    task, auth = _task13(tmp_path)
+    (task / "a").mkdir()
+    (task / "b").mkdir()
+    (task / "a" / "TASK.md").write_text("a", encoding="utf-8")
+    (task / "b" / "TASK.md").write_text("b", encoding="utf-8")
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=["a/TASK.md", "b/TASK.md"],
+        authorized_roots=[auth],
+        actor=_ACTOR13_FULL,
+    )
+    assert plan is None
+    _assert_plan13_refusal(failure, "PREFLIGHT_STORED_PATH_COLLISION")
+    assert failure["context"]["stored_tail"] == "task-documents/TASK.md"
+    assert failure["context"]["paths"] == ["a/TASK.md", "b/TASK.md"]
+    _no_write13(task)
+
+
+def test_leaf13_distinct_categories_same_basename_do_not_collide(tmp_path):
+    task, auth = _task13(tmp_path)
+    (task / "x.md").write_text("x", encoding="utf-8")
+    (task / "y.md").write_text("y", encoding="utf-8")
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=[
+            "x.md",
+            {"path": "y.md", "category": "step-brief"},
+        ],
+        authorized_roots=[auth],
+        actor=_ACTOR13_FULL,
+    )
+    assert failure is None
+    assert plan is not None
+    assert plan["stored_tails"] == {
+        "task-documents/x.md": "x.md",
+        "step-briefs/y.md": "y.md",
+    }
+    _no_write13(task)
+
+
+def test_leaf13_default_actor_supplied_moment_builds_complete_plan(tmp_path):
+    task, auth = _task13(tmp_path)
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=["TASK.md"],
+        authorized_roots=[auth],
+        actor=None,
+        captured_at=_MOMENT13,
+    )
+    # With no caller identity the authority builds a complete record;
+    # a broken authority is covered separately below.
+    assert failure is None
+    assert plan is not None
+    assert plan["moment"] is _MOMENT13
+    for field in legacy_upgrade._ACTOR_REQUIRED_KEYS:
+        assert plan["actor"].get(field) not in (None, ""), field
+    _no_write13(task)
+
+
+def test_leaf13_partial_actor_refuses_incomplete_no_fallback(tmp_path):
+    task, auth = _task13(tmp_path)
+    partial = {
+        "session_id": "session-13",
+        "process_id": "424242",
+        "provider": "provider-13",
+    }
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=["TASK.md"],
+        authorized_roots=[auth],
+        actor=partial,
+    )
+    assert plan is None
+    _assert_plan13_refusal(failure, "PREFLIGHT_ACTOR_INCOMPLETE")
+    missing = failure["context"]["missing_fields"]
+    assert "model" in missing
+    assert "provenance" in missing
+    assert "boot_generation" in missing
+    # No partial fallback identity was recorded anywhere.
+    _no_write13(task)
+
+
+def test_leaf13_blank_actor_fields_refuse_incomplete(tmp_path):
+    task, auth = _task13(tmp_path)
+    blank = dict(_ACTOR13_FULL)
+    blank["provider"] = "   "
+    blank["model"] = None
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=["TASK.md"],
+        authorized_roots=[auth],
+        actor=blank,
+    )
+    assert plan is None
+    _assert_plan13_refusal(failure, "PREFLIGHT_ACTOR_INCOMPLETE")
+    assert failure["context"]["missing_fields"] == ["model", "provider"]
+    _no_write13(task)
+
+
+def test_leaf13_actor_build_failure_refuses_never_falls_back(
+    tmp_path, monkeypatch
+):
+    task, auth = _task13(tmp_path)
+
+    class _BrokenIdentity:
+        @staticmethod
+        def build_identity(**kwargs):
+            raise ValueError("identity authority unavailable")
+
+    def broken_loader():
+        return _BrokenIdentity
+
+    monkeypatch.setattr(legacy_upgrade, "_load_identity_module", broken_loader)
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=["TASK.md"],
+        authorized_roots=[auth],
+        actor=None,
+    )
+    assert plan is None
+    _assert_plan13_refusal(failure, "PREFLIGHT_ACTOR_INCOMPLETE")
+    # No fallback session/process-only identity leaked into the refusal
+    # or the tree.
+    assert "session_id" not in failure["context"]
+    _no_write13(task)
+
+
+def test_leaf13_active_and_excluded_contradiction_refuses(tmp_path):
+    task, auth = _task13(tmp_path)
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=["TASK.md"],
+        excluded_paths=["TASK.md"],
+        authorized_roots=[auth],
+        actor=_ACTOR13_FULL,
+    )
+    assert plan is None
+    _assert_plan13_refusal(failure, "PREFLIGHT_PLAN_INCONSISTENT")
+    assert failure["context"]["paths"] == ["TASK.md"]
+    _no_write13(task)
+
+
+def test_leaf13_secret_exclusion_and_secret_source_contradiction(tmp_path):
+    task, auth = _task13(tmp_path)
+    (task / "cred.env").write_text("v", encoding="utf-8")
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=["TASK.md"],
+        excluded_paths=["cred.env"],
+        authorized_roots=[auth],
+        actor=_ACTOR13_FULL,
+    )
+    assert failure is None
+    assert plan is not None
+    assert plan["excluded_records"] == [
+        {
+            "path": "cred.env",
+            "reason_code": "SECRET_REDACTED",
+            "marker": "[REDACTED]",
+        }
+    ]
+    _no_write13(task)
+
+
+def test_leaf13_exclusions_are_verbatim_no_discovery(tmp_path):
+    task, auth = _task13(tmp_path)
+    (task / "orphan-1.md").write_text("o1", encoding="utf-8")
+    (task / "orphan-2").mkdir()
+    (task / "orphan-2" / "deep.md").write_text("o2", encoding="utf-8")
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=["TASK.md"],
+        excluded_paths=["orphan-1.md", "orphan-2"],
+        authorized_roots=[auth],
+        actor=_ACTOR13_FULL,
+        captured_at=_MOMENT13,
+    )
+    assert failure is None
+    assert plan is not None
+    assert [record["path"] for record in plan["excluded_records"]] == [
+        "orphan-1.md",
+        "orphan-2",
+    ]
+    assert all(
+        record["reason_code"] == "UNREFERENCED"
+        for record in plan["excluded_records"]
+    )
+    # Undeclared orphans are NOT discovered.
+    assert "orphan-2/deep.md" not in {
+        record["path"] for record in plan["excluded_records"]
+    }
+    _no_write13(task)
+
+
+def test_leaf13_excluded_record_shapes_are_closed(tmp_path):
+    task, auth = _task13(tmp_path)
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=["TASK.md"],
+        excluded_paths=["cache/tmp-01", "old.env", "./norm//al.md"],
+        authorized_roots=[auth],
+        actor=_ACTOR13_FULL,
+    )
+    assert failure is None
+    assert plan is not None
+    for record in plan["excluded_records"]:
+        assert set(record) == {"path", "reason_code", "marker"}
+        assert record["reason_code"] in {"UNREFERENCED", "SECRET_REDACTED"}
+    by_path = {record["path"]: record for record in plan["excluded_records"]}
+    assert by_path["norm/al.md"]["reason_code"] == "UNREFERENCED"
+    assert by_path["cache/tmp-01"]["marker"] is None
+    assert by_path["old.env"]["marker"] == "[REDACTED]"
+    _no_write13(task)
+
+
+def test_leaf13_supplied_moment_preserved_default_is_one_value(tmp_path):
+    task, auth = _task13(tmp_path)
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=["TASK.md"],
+        authorized_roots=[auth],
+        actor=_ACTOR13_FULL,
+        captured_at=_MOMENT13,
+    )
+    assert failure is None
+    assert plan is not None
+    assert plan["moment"] is _MOMENT13
+    plan2, failure2 = preflight_capture_plan(
+        task,
+        source_files=["TASK.md"],
+        authorized_roots=[auth],
+        actor=_ACTOR13_FULL,
+    )
+    assert failure2 is None
+    assert plan2 is not None
+    assert plan2["moment"] is not _MOMENT13
+    assert isinstance(plan2["moment"], datetime)
+    assert plan2["moment"].tzinfo is not None
+
+
+def test_leaf13_naive_supplied_moment_is_kept_verbatim(tmp_path):
+    task, auth = _task13(tmp_path)
+    naive = datetime(2026, 12, 2, 2, 40, 13)
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=["TASK.md"],
+        authorized_roots=[auth],
+        actor=_ACTOR13_FULL,
+        captured_at=naive,
+    )
+    assert failure is None
+    assert plan is not None
+    assert plan["moment"] is naive
+
+
+def test_leaf13_non_datetime_captured_at_refuses(tmp_path):
+    task, auth = _task13(tmp_path)
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=["TASK.md"],
+        authorized_roots=[auth],
+        actor=_ACTOR13_FULL,
+        captured_at="2026-12-02T02:40:13+08:00",
+    )
+    assert plan is None
+    _assert_plan13_refusal(failure, "PREFLIGHT_PLAN_INCONSISTENT")
+
+
+def test_leaf13_routed_items_have_exact_closed_shape(tmp_path):
+    task, auth = _task13(tmp_path)
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=_sources13(),
+        authorized_roots=[auth],
+        actor=_ACTOR13_FULL,
+    )
+    assert failure is None
+    assert plan is not None
+    for item in plan["routed"]:
+        assert set(item) == {"spec", "kind"}
+        assert item["kind"] in ("regular", "symlink")
+        assert set(item["spec"]) == {
+            "path",
+            "category",
+            "reason",
+            "secret_like",
+        }
+    kinds = [item["kind"] for item in plan["routed"]]
+    assert kinds == ["regular", "regular", "symlink"]
+    # Each active source appears exactly once in specs and once in routed.
+    assert [item["spec"] for item in plan["routed"]] == plan["specs"]
+
+
+def test_leaf13_plan_key_sets_are_exact(tmp_path):
+    task, auth = _task13(tmp_path)
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=_sources13(),
+        excluded_paths=["old.env"],
+        authorized_roots=[auth],
+        actor=_ACTOR13_FULL,
+    )
+    assert failure is None
+    assert plan is not None
+    assert tuple(plan) == _PLAN13_KEYS
+    assert set(plan) == set(_PLAN13_KEYS)
+    assert "write_set" not in plan
+    assert "generation" not in plan
+
+
+def test_leaf13_no_write_of_any_kind_happy_and_refused(tmp_path, monkeypatch):
+    task, auth = _task13(tmp_path)
+    calls = _watch_write_capable(monkeypatch)
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=_sources13(),
+        excluded_paths=["old.env"],
+        authorized_roots=[auth],
+        actor=_ACTOR13_FULL,
+        captured_at=_MOMENT13,
+    )
+    assert failure is None
+    assert plan is not None
+    assert calls == []
+    _no_write13(task)
+
+
+def test_leaf13_task_root_and_input_tree_unchanged(tmp_path):
+    task, auth = _task13(tmp_path)
+    before = _snapshot_tree(task)
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=_sources13(),
+        excluded_paths=["old.env"],
+        authorized_roots=[auth],
+        actor=_ACTOR13_FULL,
+        captured_at=_MOMENT13,
+    )
+    assert failure is None
+    assert plan is not None
+    assert _snapshot_tree(task) == before
+    # A refused preflight (unreadable input member) also leaves the
+    # task root and input tree byte- and mode-identical.
+    (task / "input" / "data.csv").chmod(0o000)
+    try:
+        before_denied = _snapshot_tree(task)
+        plan2, failure2 = preflight_capture_plan(
+            task,
+            source_files=["TASK.md"],
+            authorized_roots=[auth],
+            actor=_ACTOR13_FULL,
+        )
+        assert plan2 is None
+        _assert_member13_refusal(failure2, "INPUT_UNREADABLE")
+        assert _snapshot_tree(task) == before_denied
+    finally:
+        (task / "input" / "data.csv").chmod(0o644)
+    assert _snapshot_tree(task) == before
+
+
+def test_leaf13_missing_input_dir_yields_empty_inventory_present_false(
+    tmp_path,
+):
+    auth = tmp_path / "auth"
+    task = auth / "task"
+    task.mkdir(parents=True)
+    (task / "TASK.md").write_text("task", encoding="utf-8")
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=["TASK.md"],
+        authorized_roots=[auth],
+        actor=_ACTOR13_FULL,
+    )
+    assert failure is None
+    assert plan is not None
+    assert plan["input_present"] is False
+    assert plan["input_inventory"] == {
+        "retained_in_place": True,
+        "no_input_content_copied": True,
+        "lstat_entries": [],
+    }
+
+
+def test_leaf13_input_dir_honors_custom_name_and_digests_off(tmp_path):
+    task, auth = _task13(tmp_path)
+    (task / "sources").mkdir()
+    (task / "sources" / "a.txt").write_text("a", encoding="utf-8")
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=["TASK.md"],
+        authorized_roots=[auth],
+        input_dir="sources",
+        input_digests=False,
+        actor=_ACTOR13_FULL,
+    )
+    assert failure is None
+    assert plan is not None
+    assert plan["input_present"] is True
+    entry = plan["input_inventory"]["lstat_entries"][0]
+    assert entry["path"] == "sources/a.txt"
+    assert "digest" not in entry
+    assert entry["digest_allowed"] is False
+
+
+def test_leaf13_input_dir_reserved_area_refuses(tmp_path):
+    task, auth = _task13(tmp_path)
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=["TASK.md"],
+        authorized_roots=[auth],
+        input_dir="upgrade-source",
+        actor=_ACTOR13_FULL,
+    )
+    assert plan is None
+    _assert_plan13_refusal(failure, "PREFLIGHT_PLAN_INCONSISTENT")
+
+
+def test_leaf13_input_dir_escape_refuses_path_escape(tmp_path):
+    task, auth = _task13(tmp_path)
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=["TASK.md"],
+        authorized_roots=[auth],
+        input_dir="../outside",
+        actor=_ACTOR13_FULL,
+    )
+    assert plan is None
+    _assert_plan13_refusal(failure, "PATH_ESCAPE")
+    assert failure["context"]["input_dir"] == "../outside"
+
+
+def test_leaf13_excluded_path_escape_refuses_path_escape(tmp_path):
+    task, auth = _task13(tmp_path)
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=["TASK.md"],
+        excluded_paths=["../escape"],
+        authorized_roots=[auth],
+        actor=_ACTOR13_FULL,
+    )
+    assert plan is None
+    _assert_plan13_refusal(failure, "PATH_ESCAPE")
+    assert failure["context"]["path"] == "../escape"
+
+
+def test_leaf13_reason_code_family_is_closed():
+    assert legacy_upgrade._PREFLIGHT_FAILURE_CODES == frozenset(
+        {
+            "PREFLIGHT_ACTOR_INCOMPLETE",
+            "PREFLIGHT_PLAN_INCONSISTENT",
+            "PREFLIGHT_STORED_PATH_COLLISION",
+        }
+    )
+    assert legacy_upgrade.PREFLIGHT_ACTOR_INCOMPLETE == (
+        "PREFLIGHT_ACTOR_INCOMPLETE"
+    )
+    assert legacy_upgrade.PREFLIGHT_PLAN_INCONSISTENT == (
+        "PREFLIGHT_PLAN_INCONSISTENT"
+    )
+    assert legacy_upgrade.PREFLIGHT_STORED_PATH_COLLISION == (
+        "PREFLIGHT_STORED_PATH_COLLISION"
+    )
+    # Record-data reason codes stay in the Step 01 closed set.
+    assert legacy_upgrade._EXCLUDED_REASON_CODES == frozenset(
+        {"UNREFERENCED", "SECRET_REDACTED"}
+    )
+    assert (
+        legacy_upgrade.UNREFERENCED
+        not in legacy_upgrade._PREFLIGHT_FAILURE_CODES
+    )
+
+
+def test_leaf13_member_codes_are_never_translated():
+    """Preflight composes; it never rewrites a member leaf's code."""
+    member_codes = {
+        "ROOT_MISSING",
+        "ROOT_UNREADABLE",
+        "ROOT_IS_SYMLINK",
+        "ROOT_NOT_DIRECTORY",
+        "ROOT_SYMLINK_ANCESTOR",
+        "ROOT_AUTHORIZATION_MISSING",
+        "ROOT_OUTSIDE_AUTHORIZED",
+        "INVALID_SOURCE_SPEC",
+        "PATH_ESCAPE",
+        "SECRET_REDACTED",
+        "INPUT_UNREADABLE",
+        "SOURCE_MISSING",
+        "SOURCE_UNREADABLE",
+        "SOURCE_NOT_REGULAR",
+        "SOURCE_SYMLINK_ANCESTOR",
+    }
+    assert not (member_codes & _PLAN13_CODES)
+
+
+def test_leaf13_module_key_set_constants_match_contracts():
+    assert legacy_upgrade._PLAN_KEYS == _PLAN13_KEYS
+    assert legacy_upgrade._ROUTED_ITEM_KEYS == frozenset(("spec", "kind"))
+    assert legacy_upgrade._EXCLUDED_RECORD_KEYS == frozenset(
+        ("path", "reason_code", "marker")
+    )
+
+
+def test_leaf13_only_one_public_function_added():
+    """Leaf 13 adds exactly preflight_capture_plan as its public unit."""
+    public = {
+        name
+        for name in dir(legacy_upgrade)
+        if not name.startswith("_")
+        and callable(getattr(legacy_upgrade, name))
+        and getattr(legacy_upgrade, name).__module__
+        == legacy_upgrade.__name__
+    }
+    expected = {
+        "normalize_relative_path",
+        "resolve_authorized_task_root",
+        "validate_source_spec",
+        "classify_secret_like_source",
+        "allocate_generation_directory",
+        "scan_input_lstat",
+        "precheck_regular_source",
+        "capture_regular_source_file",
+        "build_regular_manifest_entry",
+        "serialize_manifest_and_path_map",
+        "relocate_source_symlink",
+        "build_symlink_manifest_entry",
+        "preflight_capture_plan",
+    }
+    assert public == expected
+
+
+def test_leaf13_stored_tails_match_leaf08_envelope_convention(tmp_path):
+    task, auth = _task13(tmp_path)
+    (task / "output").mkdir()
+    (task / "output" / "manifest.json").write_text("{}", encoding="utf-8")
+    plan, failure = preflight_capture_plan(
+        task,
+        source_files=[
+            "TASK.md",
+            {"path": "output/manifest.json", "category": "output-manifest"},
+        ],
+        authorized_roots=[auth],
+        actor=_ACTOR13_FULL,
+    )
+    assert failure is None
+    assert plan is not None
+    assert plan["stored_tails"] == {
+        "task-documents/TASK.md": "TASK.md",
+        "output-manifests/manifest.json": "output/manifest.json",
+    }
+    # Each stored tail maps to exactly one original path.
+    assert len(plan["stored_tails"]) == len(plan["specs"])
+    assert set(plan["stored_tails"].values()) == {
+        spec["path"] for spec in plan["specs"]
+    }
