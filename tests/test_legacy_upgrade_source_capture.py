@@ -1,13 +1,14 @@
 """Leaf tests for the legacy upgrade source-capture function split.
 
 Each leaf of the source-capture design owns one section of this file.
-This commit carries the Leaf 01 through Leaf 10 sections.
+This commit carries the Leaf 01 through Leaf 11 sections.
 """
 from __future__ import annotations
 
 import importlib.util
 import json
 import os
+import posixpath
 import re
 import stat
 import sys
@@ -4195,6 +4196,7 @@ def test_leaf10_only_one_public_function_added():
         "capture_regular_source_file",
         "build_regular_manifest_entry",
         "serialize_manifest_and_path_map",
+        "relocate_source_symlink",
     }
     assert public == expected
 
@@ -4246,3 +4248,711 @@ def test_leaf10_works_with_leaf05_generation_and_leaf09_entries(tmp_path):
         "task-documents",
         "task-documents/TASK.md",
     }
+
+
+# Leaf 11 — relocate_source_symlink
+
+_SYMLINK_CODES = frozenset({"SYMLINK_REFUSED"})
+
+relocate_source_symlink = legacy_upgrade.relocate_source_symlink
+
+_GENERATION_REL_11 = "upgrade-source/20261202-110917"
+
+
+def _gen11(tmp_path: Path) -> str:
+    """Create (or reuse) the Leaf 11 generation envelope in tmp_path."""
+    (tmp_path / Path(_GENERATION_REL_11)).mkdir(parents=True, exist_ok=True)
+    return _GENERATION_REL_11
+
+
+def _link_spec(path: str, category: str = "task-document") -> dict:
+    """One minimal validated SourceSpec whose source is a symlink."""
+    return {
+        "path": path,
+        "category": category,
+        "reason": None,
+        "secret_like": None,
+    }
+
+
+def _assert_symlink_failure(failure, code: str = "SYMLINK_REFUSED") -> None:
+    assert isinstance(failure, dict)
+    assert set(failure) == {"code", "message", "context"}
+    assert failure["code"] == code
+    assert code in _SYMLINK_CODES
+    assert isinstance(failure["message"], str) and failure["message"]
+    assert failure["context"] is None or isinstance(failure["context"], dict)
+
+
+def _make_source_link(
+    tmp_path: Path, rel: str, text: str, create_target: bool = True
+) -> Path:
+    """Create one source symlink at ``rel`` with the literal link text.
+
+    The target is optionally created for lstat-readback convenience
+    only; the leaf never inspects it either way.  Parent directories of
+    the link (not of the target) are created as needed.
+    """
+    source = tmp_path / rel
+    source.parent.mkdir(parents=True, exist_ok=True)
+    if create_target:
+        target = (source.parent / text).resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.exists():
+            target.write_text("target", encoding="utf-8")
+    os.symlink(text, source)
+    return source
+
+
+def _watch_target_inspection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> dict[str, list[str]]:
+    """Record target-inspecting calls on the symlink's target path.
+
+    ``os.stat``/``os.lstat``/``os.open``/``os.readlink``/``os.getcwd`` are
+    guarded, not stubbed: lstat/readlink on the SOURCE LINK OBJECT (the
+    only permitted link-object probes) delegate to the real functions,
+    while every call naming anything else is recorded.  ``os.stat``,
+    ``Path.resolve``, and ``os.path.realpath`` are recorded unconditionally
+    — this leaf must never call them at all.
+    """
+    calls: dict[str, list[str]] = {
+        "stat": [],
+        "lstat": [],
+        "open": [],
+        "readlink": [],
+        "resolve": [],
+        "realpath": [],
+        "getcwd": [],
+    }
+    real_stat = os.stat
+    real_lstat = os.lstat
+    real_open = os.open
+    real_readlink = os.readlink
+    real_getcwd = os.getcwd
+
+    def guarded_stat(path, *args, **kwargs):
+        calls["stat"].append(os.fspath(path))
+        return real_stat(path, *args, **kwargs)
+
+    def guarded_lstat(path, *args, **kwargs):
+        calls["lstat"].append(os.fspath(path))
+        return real_lstat(path, *args, **kwargs)
+
+    def guarded_open(path, *args, **kwargs):
+        calls["open"].append(os.fspath(path))
+        return real_open(path, *args, **kwargs)
+
+    def guarded_readlink(path, *args, **kwargs):
+        calls["readlink"].append(os.fspath(path))
+        return real_readlink(path, *args, **kwargs)
+
+    def guarded_resolve(self, strict=False):
+        calls["resolve"].append(os.fspath(self))
+        return real_getcwd()  # never used: recorded only
+
+    def guarded_realpath(path, *args, **kwargs):
+        calls["realpath"].append(os.fspath(path))
+        return real_getcwd()
+
+    monkeypatch.setattr(os, "stat", guarded_stat)
+    monkeypatch.setattr(os, "lstat", guarded_lstat)
+    monkeypatch.setattr(os, "open", guarded_open)
+    monkeypatch.setattr(os, "readlink", guarded_readlink)
+    monkeypatch.setattr(os, "getcwd", lambda: calls["getcwd"].append("x") or "")
+    monkeypatch.setattr("pathlib.Path.resolve", guarded_resolve)
+    monkeypatch.setattr(os.path, "realpath", guarded_realpath)
+    return calls
+
+
+def test_leaf11_relative_link_relocates_relative_same_target(tmp_path):
+    gen = _gen11(tmp_path)
+    _make_source_link(tmp_path, "docs/TASK.md", "../real.md")
+    (tmp_path / "real.md").write_text("real", encoding="utf-8")
+    record, failure = relocate_source_symlink(
+        tmp_path, _link_spec("docs/TASK.md"), gen
+    )
+    assert failure is None
+    assert record is not None
+    # Exactly the six closed keys, all strings.
+    assert set(record) == {
+        "path",
+        "category",
+        "original_link_text",
+        "relocated_link_text",
+        "link_kind",
+        "stored_rel",
+    }
+    assert record["path"] == "docs/TASK.md"
+    assert record["category"] == "task-document"
+    assert record["original_link_text"] == "../real.md"
+    assert record["link_kind"] == "relative"
+    assert (
+        record["stored_rel"] == f"{gen}/task-documents/TASK.md"
+    )
+    stored = tmp_path / record["stored_rel"]
+    # The stored object is a real symlink on disk with the recomputed
+    # relative text — not a copy, not a regular file.
+    assert stat.S_ISLNK(os.lstat(stored).st_mode)
+    # Lexical identity: from the stored directory, the recomputed text
+    # names the same target path the original text named from its
+    # original parent (both under the authorized root).
+    stored_dir = posixpath.dirname(record["stored_rel"])
+    original_dir = posixpath.dirname(record["path"])
+    original_named = posixpath.normpath(
+        posixpath.join(original_dir, record["original_link_text"])
+    )
+    relocated_named = posixpath.normpath(
+        posixpath.join(stored_dir, record["relocated_link_text"])
+    )
+    assert relocated_named == original_named
+    # The recomputed text is genuinely relative (never absolute).
+    assert not os.path.isabs(record["relocated_link_text"])
+    # The stored link, from its own directory, really names real.md.
+    assert (stored.parent / record["relocated_link_text"]).resolve() == (
+        tmp_path / "real.md"
+    )
+
+
+def test_leaf11_absolute_link_text_preserved_verbatim(tmp_path):
+    gen = _gen11(tmp_path)
+    # An absolute link to a path that does not exist at all: the text
+    # is still preserved verbatim and the target is never inspected.
+    literal = "/definitely/not/a/real/target.md"
+    _make_source_link(tmp_path, "docs/abs.md", literal, create_target=False)
+    record, failure = relocate_source_symlink(
+        tmp_path, _link_spec("docs/abs.md"), gen
+    )
+    assert failure is None
+    assert record is not None
+    assert record["link_kind"] == "absolute"
+    assert record["original_link_text"] == literal
+    assert record["relocated_link_text"] == literal
+    stored = tmp_path / record["stored_rel"]
+    assert stat.S_ISLNK(os.lstat(stored).st_mode)
+    assert os.readlink(stored) == literal
+    assert (stored.parent / literal).is_absolute()
+
+
+def test_leaf11_dangling_relative_link_preserved_target_unchecked(tmp_path):
+    gen = _gen11(tmp_path)
+    # The named target does not exist and is never probed: the link is
+    # still relocated (dangling links are preserved).
+    _make_source_link(tmp_path, "docs/dangling.md", "../no-such-target.md", create_target=False)
+    record, failure = relocate_source_symlink(
+        tmp_path, _link_spec("docs/dangling.md"), gen
+    )
+    assert failure is None
+    assert record is not None
+    assert record["link_kind"] == "relative"
+    assert record["relocated_link_text"] == "../../../no-such-target.md"
+    stored = tmp_path / record["stored_rel"]
+    assert stat.S_ISLNK(os.lstat(stored).st_mode)
+    assert not (tmp_path / "no-such-target.md").exists()
+
+
+def test_leaf11_dangling_absolute_link_preserved_target_unchecked(tmp_path):
+    gen = _gen11(tmp_path)
+    literal = "/nonexistent/absolute/target.md"
+    _make_source_link(tmp_path, "docs/absent.md", literal, create_target=False)
+    record, failure = relocate_source_symlink(
+        tmp_path, _link_spec("docs/absent.md"), gen
+    )
+    assert failure is None
+    assert record is not None
+    assert record["link_kind"] == "absolute"
+    assert record["relocated_link_text"] == literal
+    assert not Path(literal).exists()
+
+
+def test_leaf11_original_link_unchanged(tmp_path):
+    gen = _gen11(tmp_path)
+    _make_source_link(tmp_path, "docs/TASK.md", "../real.md")
+    (tmp_path / "real.md").write_text("real", encoding="utf-8")
+    source = tmp_path / "docs" / "TASK.md"
+    before_lstat = os.lstat(source)
+    before_text = os.readlink(source)
+    before_mode = stat.S_IMODE(before_lstat.st_mode)
+    record, failure = relocate_source_symlink(
+        tmp_path, _link_spec("docs/TASK.md"), gen
+    )
+    assert failure is None
+    after_lstat = os.lstat(source)
+    assert stat.S_ISLNK(after_lstat.st_mode)
+    assert os.readlink(source) == before_text == "../real.md"
+    assert stat.S_IMODE(after_lstat.st_mode) == before_mode
+    assert after_lstat.st_size == before_lstat.st_size
+    assert (tmp_path / "real.md").read_text(encoding="utf-8") == "real"
+
+
+def test_leaf11_stored_object_is_real_symlink_with_matching_text(tmp_path):
+    gen = _gen11(tmp_path)
+    _make_source_link(tmp_path, "TASK.md", "real.md")
+    (tmp_path / "real.md").write_text("real", encoding="utf-8")
+    record, failure = relocate_source_symlink(
+        tmp_path, _link_spec("TASK.md"), gen
+    )
+    assert failure is None
+    stored = tmp_path / record["stored_rel"]
+    stored_lstat = os.lstat(stored)
+    assert stat.S_ISLNK(stored_lstat.st_mode)
+    assert not stat.S_ISREG(stored_lstat.st_mode)
+    assert os.readlink(stored) == record["relocated_link_text"]
+    # The stored link resolves (lexically, from its directory) to the
+    # same target the source link names from the root.
+    assert (stored.parent / os.readlink(stored)).resolve() == (
+        tmp_path / "real.md"
+    )
+    # Only one link object exists under the envelope: no extra copies.
+    gen_dir = tmp_path / gen
+    links = [p for p in gen_dir.rglob("*") if p.is_symlink()]
+    assert [p.relative_to(gen_dir).as_posix() for p in links] == [
+        "task-documents/TASK.md"
+    ]
+
+
+def test_leaf11_top_level_relative_link_and_dot_target(tmp_path):
+    gen = _gen11(tmp_path)
+    # A link whose text is "." (the directory itself) from a top-level
+    # link: source dir ".", target ".", stored dir
+    # <gen>/task-documents — the relocated text climbs back to the root.
+    os.symlink(".", tmp_path / "self.md")
+    record, failure = relocate_source_symlink(
+        tmp_path, _link_spec("self.md"), gen
+    )
+    assert failure is None
+    assert record is not None
+    assert record["link_kind"] == "relative"
+    assert record["relocated_link_text"] == "../../.."
+    stored = tmp_path / record["stored_rel"]
+    # From the stored directory, "../../.." is exactly the task root.
+    assert (stored.parent / record["relocated_link_text"]).resolve() == tmp_path
+
+
+def test_leaf11_unsafe_escaping_relative_link_refused_no_partial(tmp_path):
+    gen = _gen11(tmp_path)
+    # The original text already escapes the root from the source
+    # directory; no safe relocated text exists, so the leaf refuses
+    # before writing anything.
+    _make_source_link(tmp_path, "docs/escape.md", "../../outside.md", create_target=False)
+    record, failure = relocate_source_symlink(
+        tmp_path, _link_spec("docs/escape.md"), gen
+    )
+    assert record is None
+    _assert_symlink_failure(failure)
+    context = failure["context"]
+    assert context["write_set"] == []
+    assert context["original_link_text"] == "../../outside.md"
+    # No partial stored link, no category directory, nothing written.
+    assert not (tmp_path / gen / "task-documents").exists()
+    assert _envelope_listing(tmp_path) == {gen.split("/")[-1]}
+    # The source link itself is untouched.
+    assert os.readlink(tmp_path / "docs" / "escape.md") == "../../outside.md"
+
+
+def test_leaf11_unsafe_escaping_link_target_exists_still_refused(tmp_path):
+    gen = _gen11(tmp_path)
+    # The escaping target path exists on disk: still refused.  Target
+    # existence must never turn an unsafe relocation into a success
+    # (and is never checked).
+    outside = tmp_path / "outside.md"
+    outside.write_text("outside", encoding="utf-8")
+    root_rel_escape = tmp_path / "docs" / "escape.md"
+    root_rel_escape.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink("../../outside.md", root_rel_escape)
+    record, failure = relocate_source_symlink(
+        tmp_path, _link_spec("docs/escape.md"), gen
+    )
+    assert record is None
+    _assert_symlink_failure(failure)
+    assert failure["context"]["write_set"] == []
+    assert not (tmp_path / gen / "task-documents").exists()
+    assert outside.read_text(encoding="utf-8") == "outside"
+
+
+def test_leaf11_readlink_failure_refused_no_write(tmp_path):
+    gen = _gen11(tmp_path)
+    (tmp_path / "real.md").write_text("real", encoding="utf-8")
+    os.symlink("real.md", tmp_path / "TASK.md")
+    real_readlink = os.readlink
+    blocked = os.fspath(tmp_path / "TASK.md")
+
+    def failing_readlink(path, *args, **kwargs):
+        if os.fspath(path) == blocked:
+            raise OSError("simulated readlink failure")
+        return real_readlink(path, *args, **kwargs)
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(os, "readlink", failing_readlink)
+    try:
+        record, failure = relocate_source_symlink(
+            tmp_path, _link_spec("TASK.md"), gen
+        )
+    finally:
+        monkeypatch.undo()
+    assert record is None
+    _assert_symlink_failure(failure)
+    context = failure["context"]
+    assert context["path"] == "TASK.md"
+    assert context["write_set"] == []
+    # Nothing was written: no stored link, no category directory.
+    assert not (tmp_path / gen / "task-documents").exists()
+    assert _envelope_listing(tmp_path) == {gen.split("/")[-1]}
+    # The source link is untouched.
+    assert real_readlink(tmp_path / "TASK.md") == "real.md"
+
+
+def test_leaf11_missing_source_is_readlink_failure_no_write(tmp_path):
+    gen = _gen11(tmp_path)
+    # A missing source never enters the write path: readlink fails
+    # first, before any mkdir or symlink.
+    record, failure = relocate_source_symlink(
+        tmp_path, _link_spec("missing.md"), gen
+    )
+    assert record is None
+    _assert_symlink_failure(failure)
+    assert failure["context"]["write_set"] == []
+    assert not (tmp_path / gen / "task-documents").exists()
+
+
+def test_leaf11_regular_file_source_refused_not_followed(tmp_path):
+    gen = _gen11(tmp_path)
+    (tmp_path / "plain.md").write_text("body", encoding="utf-8")
+    record, failure = relocate_source_symlink(
+        tmp_path, _link_spec("plain.md"), gen
+    )
+    assert record is None
+    _assert_symlink_failure(failure)
+    assert failure["context"]["write_set"] == []
+    assert not (tmp_path / gen / "task-documents").exists()
+    # The regular file is untouched.
+    assert (tmp_path / "plain.md").read_text(encoding="utf-8") == "body"
+
+
+def test_leaf11_existing_stored_link_not_overwritten(tmp_path):
+    gen = _gen11(tmp_path)
+    _make_source_link(tmp_path, "TASK.md", "real.md")
+    (tmp_path / "real.md").write_text("real", encoding="utf-8")
+    stored = tmp_path / gen / "task-documents" / "TASK.md"
+    stored.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink("existing-evidence.md", stored)
+    before_text = os.readlink(stored)
+    before_lstat = os.lstat(stored)
+    record, failure = relocate_source_symlink(
+        tmp_path, _link_spec("TASK.md"), gen
+    )
+    assert record is None
+    _assert_symlink_failure(failure)
+    context = failure["context"]
+    assert context["write_set"] == [f"{gen}/task-documents/TASK.md"]
+    # The existing stored object is preserved byte-for-byte.
+    assert stat.S_ISLNK(os.lstat(stored).st_mode)
+    assert os.readlink(stored) == before_text
+    assert os.lstat(stored).st_ino == before_lstat.st_ino
+    # The source link is untouched too.
+    assert os.readlink(tmp_path / "TASK.md") == "real.md"
+
+
+def test_leaf11_symlink_write_failure_refused_with_exact_write_set(
+    tmp_path, monkeypatch
+):
+    gen = _gen11(tmp_path)
+    _make_source_link(tmp_path, "TASK.md", "real.md")
+    (tmp_path / "real.md").write_text("real", encoding="utf-8")
+    stored = tmp_path / gen / "task-documents" / "TASK.md"
+    real_symlink = os.symlink
+
+    def failing_symlink(text, path, *args, **kwargs):
+        if os.fspath(path) == os.fspath(stored):
+            raise OSError(28, "simulated no space left on device")
+        return real_symlink(text, path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "symlink", failing_symlink)
+    record, failure = relocate_source_symlink(
+        tmp_path, _link_spec("TASK.md"), gen
+    )
+    monkeypatch.undo()
+    assert record is None
+    _assert_symlink_failure(failure)
+    context = failure["context"]
+    # Once the stored object write was attempted, the write set is
+    # exactly the one stored_rel.
+    assert context["write_set"] == [f"{gen}/task-documents/TASK.md"]
+    # The parent directory was created; no stored link exists.
+    assert (tmp_path / gen / "task-documents").is_dir()
+    assert not stored.exists()
+    assert not stored.is_symlink()
+    # The source link is untouched.
+    assert os.readlink(tmp_path / "TASK.md") == "real.md"
+
+
+def test_leaf11_readback_text_mismatch_preserves_evidence(tmp_path, monkeypatch):
+    gen = _gen11(tmp_path)
+    _make_source_link(tmp_path, "TASK.md", "real.md")
+    (tmp_path / "real.md").write_text("real", encoding="utf-8")
+    stored = tmp_path / gen / "task-documents" / "TASK.md"
+
+    # Simulate a tampered write: the object lands on disk with the
+    # wrong link text, and the readback catches it.
+    real_symlink = os.symlink
+
+    def tampering(text, path, *args, **kwargs):
+        if os.fspath(path) == os.fspath(stored):
+            return real_symlink("tampered-evidence.md", path)
+        return real_symlink(text, path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "symlink", tampering)
+    record, failure = relocate_source_symlink(
+        tmp_path, _link_spec("TASK.md"), gen
+    )
+    monkeypatch.undo()
+    assert record is None
+    _assert_symlink_failure(failure)
+    context = failure["context"]
+    assert context["write_set"] == [f"{gen}/task-documents/TASK.md"]
+    assert context["relocated_link_text"] == "../../../real.md"
+    assert context["readback_link_text"] == "tampered-evidence.md"
+    # The evidence stays in place: never deleted, never replaced.
+    assert stat.S_ISLNK(os.lstat(stored).st_mode)
+    assert os.readlink(stored) == "tampered-evidence.md"
+    # The source link is untouched.
+    assert os.readlink(tmp_path / "TASK.md") == "real.md"
+
+
+def test_leaf11_target_never_inspected_or_followed(tmp_path, monkeypatch):
+    gen = _gen11(tmp_path)
+    _make_source_link(tmp_path, "docs/TASK.md", "../real.md")
+    (tmp_path / "real.md").write_text("real", encoding="utf-8")
+    target = os.fspath(tmp_path / "real.md")
+    source = os.fspath(tmp_path / "docs" / "TASK.md")
+    calls = _watch_target_inspection(monkeypatch)
+    record, failure = relocate_source_symlink(
+        tmp_path, _link_spec("docs/TASK.md"), gen
+    )
+    monkeypatch.undo()
+    assert failure is None
+    assert record is not None
+    stored = tmp_path / record["stored_rel"]
+    # os.stat and Path.resolve are never called at all.
+    assert calls["stat"] == []
+    assert calls["resolve"] == []
+    assert calls["realpath"] == []
+    assert calls["getcwd"] == []
+    # os.open is never called (no target bytes, no source bytes).
+    assert calls["open"] == []
+    # lstat/readlink touch only the two LINK OBJECTS: the source and
+    # the stored symlink — never the target path.
+    for probed in calls["lstat"] + calls["readlink"]:
+        assert probed in (source, os.fspath(stored))
+    assert target not in calls["lstat"]
+    assert target not in calls["readlink"]
+
+
+def test_leaf11_mkdir_failure_refused_empty_write_set(tmp_path, monkeypatch):
+    gen = _gen11(tmp_path)
+    _make_source_link(tmp_path, "TASK.md", "real.md")
+    (tmp_path / "real.md").write_text("real", encoding="utf-8")
+    real_mkdir = Path.mkdir
+
+    def failing_mkdir(self, parents=False, exist_ok=False):
+        if self == tmp_path / gen / "task-documents":
+            raise OSError(13, "simulated permission denied")
+        return real_mkdir(self, parents=parents, exist_ok=exist_ok)
+
+    monkeypatch.setattr(Path, "mkdir", failing_mkdir)
+    record, failure = relocate_source_symlink(
+        tmp_path, _link_spec("TASK.md"), gen
+    )
+    monkeypatch.undo()
+    assert record is None
+    _assert_symlink_failure(failure)
+    context = failure["context"]
+    assert context["write_set"] == []
+    assert context["stored_rel"] == f"{gen}/task-documents/TASK.md"
+    assert not (tmp_path / gen / "task-documents").exists()
+    assert os.readlink(tmp_path / "TASK.md") == "real.md"
+
+
+def test_leaf11_malformed_inputs_fail_closed_without_writes(tmp_path):
+    gen = _gen11(tmp_path)
+    (tmp_path / "TASK.md").write_text("body", encoding="utf-8")
+    os.symlink("real.md", tmp_path / "link.md")
+    (tmp_path / "real.md").write_text("real", encoding="utf-8")
+    bad_specs = (
+        _link_spec("../escape.md"),
+        _link_spec("./TASK.md"),
+        _link_spec("a//link.md"),
+        _link_spec("a/../link.md"),
+        _link_spec(""),
+        _link_spec("link.md", "unknown-category"),
+        {"path": None, "category": "task-document", "reason": None, "secret_like": None},
+        {"category": "task-document", "reason": None, "secret_like": None},
+        ["not", "a", "mapping"],
+        object(),
+    )
+    for spec in bad_specs:
+        record, failure = relocate_source_symlink(tmp_path, spec, gen)
+        assert record is None, spec
+        _assert_symlink_failure(failure)
+        context = failure["context"]
+        assert context is not None
+        assert context["write_set"] == []
+    # Malformed generation_rel values refuse without writes too.
+    bad_gens = (
+        "",
+        "   ",
+        "/absolute/gen",
+        "gen/../escape",
+        "gen//nested",
+        "./gen",
+        None,
+        12,
+    )
+    for bad_gen in bad_gens:
+        record, failure = relocate_source_symlink(
+            tmp_path, _link_spec("link.md"), bad_gen
+        )
+        assert record is None, bad_gen
+        _assert_symlink_failure(failure)
+        assert failure["context"]["write_set"] == []
+    # Non-path abs_root refuses without filesystem access.
+    for bad_root in (12, object()):
+        record, failure = relocate_source_symlink(
+            bad_root, _link_spec("link.md"), gen
+        )
+        assert record is None
+        _assert_symlink_failure(failure)
+        assert failure["context"]["write_set"] == []
+    # Nothing was ever created under the envelope.
+    assert _envelope_listing(tmp_path) == {gen.split("/")[-1]}
+    # The real source link is untouched.
+    assert os.readlink(tmp_path / "link.md") == "real.md"
+
+
+def test_leaf11_no_manifest_path_map_or_other_files_produced(tmp_path):
+    gen = _gen11(tmp_path)
+    _make_source_link(tmp_path, "TASK.md", "real.md")
+    (tmp_path / "real.md").write_text("real", encoding="utf-8")
+    record, failure = relocate_source_symlink(
+        tmp_path, _link_spec("TASK.md"), gen
+    )
+    assert failure is None
+    gen_id = gen.split("/")[-1]
+    # The envelope listing is exactly the one category directory and
+    # the one stored link object — nothing else.
+    assert _envelope_listing(tmp_path) == {
+        gen_id,
+        f"{gen_id}/task-documents",
+        f"{gen_id}/task-documents/TASK.md",
+    }
+    for forbidden in (
+        "source-manifest.json",
+        "path-map.json",
+        "task-summary.json",
+        "README.md",
+    ):
+        assert (tmp_path / gen / forbidden).exists() is False
+    # No regular-file bytes were produced under the envelope: every
+    # entry is a directory or a symlink, never a regular file.
+    for path in (tmp_path / gen).rglob("*"):
+        assert not stat.S_ISREG(os.lstat(path).st_mode), path
+
+
+def test_leaf11_source_tree_never_mutated(tmp_path):
+    gen = _gen11(tmp_path)
+    (tmp_path / "real.md").write_text("real", encoding="utf-8")
+    os.symlink("real.md", tmp_path / "TASK.md")
+    (tmp_path / "docs").mkdir()
+    os.symlink("../real.md", tmp_path / "docs" / "NESTED.md")
+    before = _snapshot_tree(tmp_path)
+    for rel in ("TASK.md", "docs/NESTED.md"):
+        record, failure = relocate_source_symlink(
+            tmp_path, _link_spec(rel), gen
+        )
+        assert failure is None
+    # Only additions under upgrade-source/ appeared; every pre-existing
+    # tree entry (mode, link-ness, size, type) is unchanged.
+    after = _snapshot_tree(tmp_path)
+    for path, snapshot in before.items():
+        assert after[path] == snapshot, path
+
+
+def test_leaf11_reason_code_family_is_closed():
+    assert legacy_upgrade.SYMLINK_REFUSED == "SYMLINK_REFUSED"
+    assert legacy_upgrade._SYMLINK_FAILURE_CODES == _SYMLINK_CODES
+    assert legacy_upgrade.RelocatedLink is not None
+    # This leaf owns no other code, and no other leaf's family contains
+    # a SYMLINK_REFUSED member.
+    for codes in (
+        legacy_upgrade._ROOT_FAILURE_CODES,
+        legacy_upgrade._SOURCE_FAILURE_CODES,
+        legacy_upgrade._CAPTURE_FAILURE_CODES,
+        legacy_upgrade._SERIALIZE_FAILURE_CODES,
+    ):
+        assert "SYMLINK_REFUSED" not in codes
+    assert "SYMLINK_REFUSED" not in {
+        "INVALID_SOURCE_SPEC",
+        "SECRET_REDACTED",
+        "GENERATION_CREATE_FAILED",
+        "INPUT_UNREADABLE",
+        "PATH_ESCAPE",
+        "ENTRY_INVALID",
+    }
+
+
+def test_leaf11_module_link_kind_constants_match_design():
+    assert legacy_upgrade._LINK_KIND_RELATIVE == "relative"
+    assert legacy_upgrade._LINK_KIND_ABSOLUTE == "absolute"
+
+
+def test_leaf11_only_one_public_function_added():
+    """Leaf 11 adds exactly relocate_source_symlink as its public unit."""
+    public = {
+        name
+        for name in dir(legacy_upgrade)
+        if not name.startswith("_")
+        and callable(getattr(legacy_upgrade, name))
+        and getattr(legacy_upgrade, name).__module__
+        == legacy_upgrade.__name__
+    }
+    expected = {
+        "normalize_relative_path",
+        "resolve_authorized_task_root",
+        "validate_source_spec",
+        "classify_secret_like_source",
+        "allocate_generation_directory",
+        "scan_input_lstat",
+        "precheck_regular_source",
+        "capture_regular_source_file",
+        "build_regular_manifest_entry",
+        "serialize_manifest_and_path_map",
+        "relocate_source_symlink",
+    }
+    assert public == expected
+
+
+def test_leaf11_works_with_leaf05_generation_and_leaf07_routing(tmp_path):
+    """Integration within the leaf chain: real generation, real routing."""
+    allocation, failure = allocate_generation_directory(tmp_path, _MOMENT)
+    assert failure is None
+    assert allocation is not None
+    generation_rel = allocation["generation_rel"]
+    _make_source_link(tmp_path, "docs/TASK.md", "../real.md")
+    (tmp_path / "real.md").write_text("real", encoding="utf-8")
+    # Leaf 07 routes the source as "symlink" before relocation.
+    route, route_failure = precheck_regular_source(
+        tmp_path, _link_spec("docs/TASK.md")
+    )
+    assert route_failure is None
+    assert route == "symlink"
+    record, failure = relocate_source_symlink(
+        tmp_path, _link_spec("docs/TASK.md"), generation_rel
+    )
+    assert failure is None
+    assert record is not None
+    stored = tmp_path / record["stored_rel"]
+    assert record["stored_rel"].startswith(generation_rel + "/")
+    assert stat.S_ISLNK(os.lstat(stored).st_mode)
+    assert (stored.parent / record["relocated_link_text"]).resolve() == (
+        tmp_path / "real.md"
+    )

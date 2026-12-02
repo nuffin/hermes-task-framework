@@ -2,7 +2,7 @@
 
 This module implements the function-level split of the legacy upgrade
 source-capture pipeline.  Each leaf of the design adds exactly one function
-to this module; this commit carries Leaf 01 through Leaf 10.
+to this module; this commit carries Leaf 01 through Leaf 11.
 
 Leaf 01 — ``normalize_relative_path``
     Pure normalization of exactly one caller-supplied path value into a
@@ -120,6 +120,23 @@ Leaf 10 — ``serialize_manifest_and_path_map``
     projection is ever written; ``source_envelope_digest`` and
     ``manifest_readback_ok`` are owned by other leaves and are neither
     computed nor rewritten here.
+
+Leaf 11 — ``relocate_source_symlink``
+    Link-object-only relocation of exactly one source symlink, already
+    routed ``"symlink"`` by Leaf 07, into an existing generation envelope
+    under ``<generation_rel>/<category-dir>/<stored-tail>``.  The link
+    text is read exactly once with ``os.readlink``; an absolute link
+    text is preserved verbatim, while a relative link text is
+    recomputed with lexical path arithmetic from the link object's new
+    directory so it names the same target path the original text named
+    from its original parent.  Exactly one stored symlink object is
+    created with ``os.symlink`` (an existing stored link is never
+    overwritten) and read back with ``os.lstat`` + ``os.readlink``; the
+    original source link must still be an S_ISLNK with its unchanged
+    literal link text.  The target is never followed, opened, read,
+    resolved, stat'ed, lstat'ed, verified, or repaired — dangling links
+    are preserved — and the only reason code owned here is
+    ``SYMLINK_REFUSED``.
 """
 from __future__ import annotations
 
@@ -127,6 +144,7 @@ import errno
 import hashlib
 import json
 import os
+import posixpath
 import re
 import stat
 from collections.abc import Mapping, Sequence
@@ -422,6 +440,28 @@ _WRITE_EXCL_FLAGS = (
 _OPEN_READ_NOFOLLOW_FLAGS = (
     os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
 )
+
+# Closed ``RelocatedLink`` dict shape (design §2, Leaf 11): {"path": str,
+# "category": str, "original_link_text": str, "relocated_link_text": str,
+# "link_kind": "relative" | "absolute", "stored_rel": str}.  No manifest,
+# event, actor, or acceptance fields.
+RelocatedLink = dict[str, Any]
+
+# Leaf 11 owns the single-member ``SYMLINK_REFUSED`` reason code (design
+# §2, reason-code ownership rule): an ``os.readlink`` failure on the source
+# link, an unsafe relocation whose recomputed relative link text escapes
+# the authorized task root, a stored-link write or readback failure, or a
+# malformed input.  No other leaf defines or emits this code, and this
+# leaf defines no other reason-code family at all.
+SYMLINK_REFUSED = "SYMLINK_REFUSED"
+
+_SYMLINK_FAILURE_CODES: frozenset[str] = frozenset((SYMLINK_REFUSED,))
+
+# Closed link-kind values for the ``RelocatedLink`` record (design Leaf
+# 11): exactly "relative" or "absolute", determined from the literal link
+# text alone.
+_LINK_KIND_RELATIVE = "relative"
+_LINK_KIND_ABSOLUTE = "absolute"
 
 
 def _under_excluded_prefix(normalized: str) -> bool:
@@ -2471,6 +2511,410 @@ def serialize_manifest_and_path_map(
         {
             "manifest": manifest_summary,
             "path_map": path_map_summary,
+        },
+        None,
+    )
+
+
+def _lexical_relative_text(target_rel: str, start_rel: str) -> str:
+    """Return the relative text from ``start_rel`` to ``target_rel``.
+
+    Both arguments are already-normalized task-root-relative POSIX paths
+    (``"."`` means the root itself).  The result is computed purely from
+    path components — the longest common prefix, then one ``..`` per
+    remaining ``start_rel`` component, then the ``target_rel`` tail —
+    with no ``os.getcwd()`` consultation, no filesystem access, and no
+    symlink resolution of any kind.
+    """
+    target_parts: list[str] = [] if target_rel == "." else target_rel.split("/")
+    start_parts: list[str] = [] if start_rel == "." else start_rel.split("/")
+    common = 0
+    limit = min(len(target_parts), len(start_parts))
+    while common < limit and target_parts[common] == start_parts[common]:
+        common += 1
+    parts = [".."] * (len(start_parts) - common) + target_parts[common:]
+    if not parts:
+        return "."
+    return "/".join(parts)
+
+
+def _escapes_task_root(named_rel: str) -> bool:
+    """True when a normalized root-relative path leaves the task root.
+
+    ``named_rel`` is the lexical result of joining a link's directory
+    with its (relative) link text and collapsing the result with
+    ``posixpath.normpath``; it escapes when it becomes absolute, empty,
+    ``..`` itself, or any ``../…`` path.
+    """
+    return (
+        not named_rel
+        or named_rel == ".."
+        or named_rel.startswith("../")
+        or posixpath.isabs(named_rel)
+    )
+
+
+def relocate_source_symlink(
+    abs_root: Path,
+    spec: SourceSpec,
+    generation_rel: str,
+) -> tuple[RelocatedLink | None, Failure | None]:
+    """Relocate exactly one source symlink object into the envelope.
+
+    The source path is exactly ``abs_root / spec["path"]`` and the
+    stored path is exactly
+    ``abs_root / generation_rel / <category-dir> / <stored-tail>`` with
+    the stored tail = the source basename and the category directory
+    per the closed Step 01 schema envelope mapping.  The spec is already
+    validated and routed ``"symlink"`` by Leaf 07.
+
+    Semantics, in order:
+
+    * closed input validation (usable ``abs_root``, mapping spec with a
+      normalized relative path, normalized ``generation_rel``, allowlisted
+      category) — every malformed input fails closed with
+      ``SYMLINK_REFUSED`` and an empty ``write_set`` before any read or
+      write;
+    * the original link text is read exactly once with
+      ``os.readlink(source_abs)`` — a non-symlink or missing source
+      fails closed through the ``readlink`` error itself, and the target
+      is never followed, opened, read, stat'ed, lstat'ed, resolved,
+      verified, or repaired;
+    * the link kind comes from the literal link text alone: an absolute
+      text is preserved verbatim; a relative text is recomputed with
+      lexical path arithmetic (``posixpath`` component math only) from
+      the stored symlink's new directory so the relocated link names
+      the same target path the original text named from its original
+      parent — the recomputed text must remain relative;
+    * a relative relocation whose recomputed text would name a path
+      outside the authorized task root fails closed with
+      ``SYMLINK_REFUSED`` before any write; target existence or
+      readability is never a decision input, so dangling links are
+      preserved;
+    * exactly one write: the stored link's parent directory is created
+      with ``mkdir(parents=True, exist_ok=True)`` and exactly one stored
+      symlink object is created with ``os.symlink(relocated_text,
+      stored_abs)`` — an existing stored object is never silently
+      overwritten (the create fails closed) and evidence is left in
+      place on refusal;
+    * link-object readback: ``os.lstat(stored_abs)`` must be S_ISLNK and
+      ``os.readlink(stored_abs)`` must equal the relocated text exactly;
+    * source readback: the original source must still lstat S_ISLNK and
+      its literal link text must still equal the text read at the
+      start — the source link itself is never moved, deleted,
+      rewritten, or re-pointed.
+
+    On success the record is exactly the closed six-key
+    ``RelocatedLink``::
+
+        {"path": str, "category": str, "original_link_text": str,
+         "relocated_link_text": str, "link_kind": "relative" | "absolute",
+         "stored_rel": str}
+
+    On refusal the return is ``(None, Failure)`` with the single
+    member of this leaf's family, ``SYMLINK_REFUSED``: malformed
+    inputs, an ``os.readlink`` failure on the source, an unsafe
+    relative relocation escaping the authorized root, an existing
+    stored object, or any mkdir/symlink/readback ``OSError``.  Every
+    failure context carries ``write_set``: exactly ``[]`` before the
+    stored symlink write was attempted, and exactly ``[stored_rel]``
+    once it was.
+
+    The write boundary is closed: exactly one stored link object plus
+    its parent directory may be created — never a target copy, target
+    verification, manifest or path-map entry, YAML view, event,
+    receipt, projection, journal, or recovery marker.
+    """
+    # 0. Closed input validation before any filesystem access: the two
+    #    absolute paths this leaf may touch stay under abs_root.
+    try:
+        root = Path(os.fspath(abs_root))
+    except (TypeError, ValueError):
+        return None, _failure(
+            SYMLINK_REFUSED,
+            "abs_root is not a usable path value",
+            {"abs_root_type": type(abs_root).__name__, "write_set": []},
+        )
+    try:
+        root_text = os.fspath(root)
+    except (TypeError, ValueError):  # pragma: no cover - Path is str-based
+        return None, _failure(
+            SYMLINK_REFUSED,
+            "abs_root is not a usable path value",
+            {"abs_root_type": type(abs_root).__name__, "write_set": []},
+        )
+    if isinstance(root_text, str) and _NUL in root_text:
+        return None, _failure(
+            SYMLINK_REFUSED,
+            "abs_root contains a NUL byte",
+            {"write_set": []},
+        )
+
+    # The spec is already validated and routed "symlink" by Leaf 07;
+    # its path is a plain normalized task-root-relative string.
+    if not isinstance(spec, Mapping):
+        return None, _failure(
+            SYMLINK_REFUSED,
+            "source spec is not a mapping",
+            {"spec_type": type(spec).__name__, "write_set": []},
+        )
+    rel = spec.get("path")
+    if not isinstance(rel, str) or not rel:
+        return None, _failure(
+            SYMLINK_REFUSED,
+            "source spec does not carry a usable relative path",
+            {"path": rel if isinstance(rel, str) else None, "write_set": []},
+        )
+    parts = rel.split("/")
+    if any(part in ("", ".", "..") for part in parts) or _NUL in rel:
+        return None, _failure(
+            SYMLINK_REFUSED,
+            "source spec path is not a normalized relative path",
+            {"path": rel, "write_set": []},
+        )
+
+    # ``generation_rel`` must be a usable normalized relative path that
+    # the stored link can safely live under; the design routes this in
+    # from Leaf 05 as e.g. "upgrade-source/20261202-024013".
+    if not isinstance(generation_rel, str) or not generation_rel.strip():
+        return None, _failure(
+            SYMLINK_REFUSED,
+            "generation_rel is not a usable relative path value",
+            {"generation_rel_type": type(generation_rel).__name__, "write_set": []},
+        )
+    gen_parts = generation_rel.strip().split("/")
+    if any(
+        part in ("", ".", "..") or part.startswith("\\") or _NUL in part
+        for part in gen_parts
+    ):
+        return None, _failure(
+            SYMLINK_REFUSED,
+            "generation_rel is not a normalized relative path",
+            {"generation_rel": generation_rel, "write_set": []},
+        )
+
+    # 1. Category directory: one closed mapping from the spec's
+    #    (already allowlisted) category to its envelope directory name.
+    category = spec.get("category")
+    if not isinstance(category, str) or category not in _CATEGORY_DIRECTORY_NAMES:
+        return None, _failure(
+            SYMLINK_REFUSED,
+            "source spec category has no category directory",
+            {"category": category if isinstance(category, str) else None, "write_set": []},
+        )
+    stored_tail = parts[-1]
+    stored_rel = "/".join(
+        gen_parts + [_CATEGORY_DIRECTORY_NAMES[category], stored_tail]
+    )
+    stored_dir_rel = "/".join(gen_parts + [_CATEGORY_DIRECTORY_NAMES[category]])
+    stored_abs = root / stored_rel
+    source_abs = root / rel
+
+    # 2. The one source link-text read.  A missing or non-symlink
+    #    source fails closed through the readlink error itself (never
+    #    through a target inspection), before any write happens (empty
+    #    write set: no stored path was attempted).
+    try:
+        original_link_text = os.readlink(source_abs)
+    except (OSError, ValueError) as original:
+        return None, _failure(
+            SYMLINK_REFUSED,
+            "source link text could not be read",
+            {"path": rel, "reason": str(original), "write_set": []},
+        )
+    if not isinstance(original_link_text, str) or not original_link_text:
+        return None, _failure(
+            SYMLINK_REFUSED,
+            "source link text is not usable text",
+            {"path": rel, "write_set": []},
+        )
+
+    # 3. Link kind from the literal link text alone.  Absolute text is
+    #    preserved verbatim (never contained, never inspected).  A
+    #    relative text is recomputed lexically from the stored link's
+    #    new directory so it names the same target path the original
+    #    text named from its original parent; a recomputed text that
+    #    would escape the authorized task root fails closed before any
+    #    write.
+    if os.path.isabs(original_link_text):
+        link_kind = _LINK_KIND_ABSOLUTE
+        relocated_link_text = original_link_text
+    else:
+        link_kind = _LINK_KIND_RELATIVE
+        source_dir_rel = posixpath.dirname(rel)
+        target_rel = posixpath.normpath(
+            posixpath.join(source_dir_rel, original_link_text)
+        )
+        relocated_link_text = _lexical_relative_text(target_rel, stored_dir_rel)
+        named_rel = posixpath.normpath(
+            posixpath.join(stored_dir_rel, relocated_link_text)
+        )
+        if _escapes_task_root(named_rel):
+            return None, _failure(
+                SYMLINK_REFUSED,
+                "relative link text cannot be relocated without escaping "
+                "the authorized task root",
+                {
+                    "path": rel,
+                    "category": category,
+                    "original_link_text": original_link_text,
+                    "relocated_link_text": relocated_link_text,
+                    "generation_rel": "/".join(gen_parts),
+                    "write_set": [],
+                },
+            )
+
+    # 4. Exactly one parent-directory creation, then exactly one
+    #    stored symlink write.  A mkdir failure happens before the
+    #    stored link write is attempted (empty write set); the symlink
+    #    create itself is no-overwrite — an existing stored object
+    #    refuses and its existing bytes are never replaced, and the
+    #    partial object of a failed write is preserved as evidence.
+    try:
+        stored_abs.parent.mkdir(parents=True, exist_ok=True)
+    except (OSError, ValueError) as original:
+        return None, _failure(
+            SYMLINK_REFUSED,
+            "stored symlink parent directory could not be created",
+            {
+                "path": rel,
+                "stored_rel": stored_rel,
+                "reason": str(original),
+                "write_set": [],
+            },
+        )
+    try:
+        os.symlink(relocated_link_text, stored_abs)
+    except (OSError, ValueError) as original:
+        return None, _failure(
+            SYMLINK_REFUSED,
+            "stored symlink could not be written",
+            {
+                "path": rel,
+                "stored_rel": stored_rel,
+                "reason": str(original),
+                "write_set": [stored_rel],
+            },
+        )
+
+    # 5. Link-object readback: the stored object must lstat S_ISLNK and
+    #    its readback text must equal the relocated text exactly.  A
+    #    mismatch (including a simulated tampered write) refuses with
+    #    the evidence left in place — never deleted, never replaced.
+    try:
+        stored_lstat = os.lstat(stored_abs)
+    except (OSError, ValueError) as original:
+        return None, _failure(
+            SYMLINK_REFUSED,
+            "stored link cannot be inspected after write",
+            {
+                "path": rel,
+                "stored_rel": stored_rel,
+                "reason": str(original),
+                "write_set": [stored_rel],
+            },
+        )
+    if not stat.S_ISLNK(stored_lstat.st_mode):
+        return None, _failure(
+            SYMLINK_REFUSED,
+            "stored object is not a symbolic link",
+            {
+                "path": rel,
+                "stored_rel": stored_rel,
+                "mode_type": stat.S_IFMT(stored_lstat.st_mode),
+                "write_set": [stored_rel],
+            },
+        )
+    try:
+        stored_link_text = os.readlink(stored_abs)
+    except (OSError, ValueError) as original:
+        return None, _failure(
+            SYMLINK_REFUSED,
+            "stored link text could not be read back",
+            {
+                "path": rel,
+                "stored_rel": stored_rel,
+                "reason": str(original),
+                "write_set": [stored_rel],
+            },
+        )
+    if stored_link_text != relocated_link_text:
+        return None, _failure(
+            SYMLINK_REFUSED,
+            "stored link text does not equal the relocated link text",
+            {
+                "path": rel,
+                "stored_rel": stored_rel,
+                "relocated_link_text": relocated_link_text,
+                "readback_link_text": stored_link_text,
+                "write_set": [stored_rel],
+            },
+        )
+
+    # 6. Source readback: the original link object must still lstat
+    #    S_ISLNK and its literal link text must still equal the text
+    #    read at step 2.  A source mutated concurrently refuses rather
+    #    than reporting success.  Only the link OBJECT is inspected —
+    #    never the target it names.
+    try:
+        post_source_lstat = os.lstat(source_abs)
+    except (OSError, ValueError) as original:
+        return None, _failure(
+            SYMLINK_REFUSED,
+            "source link cannot be inspected after relocation",
+            {
+                "path": rel,
+                "stored_rel": stored_rel,
+                "reason": str(original),
+                "write_set": [stored_rel],
+            },
+        )
+    if not stat.S_ISLNK(post_source_lstat.st_mode):
+        return None, _failure(
+            SYMLINK_REFUSED,
+            "source is no longer a symbolic link",
+            {
+                "path": rel,
+                "stored_rel": stored_rel,
+                "mode_type": stat.S_IFMT(post_source_lstat.st_mode),
+                "write_set": [stored_rel],
+            },
+        )
+    try:
+        unchanged_link_text = os.readlink(source_abs)
+    except (OSError, ValueError) as original:
+        return None, _failure(
+            SYMLINK_REFUSED,
+            "source link text could not be re-read",
+            {
+                "path": rel,
+                "stored_rel": stored_rel,
+                "reason": str(original),
+                "write_set": [stored_rel],
+            },
+        )
+    if unchanged_link_text != original_link_text:
+        return None, _failure(
+            SYMLINK_REFUSED,
+            "source link text changed during relocation",
+            {
+                "path": rel,
+                "stored_rel": stored_rel,
+                "original_link_text": original_link_text,
+                "readback_link_text": unchanged_link_text,
+                "write_set": [stored_rel],
+            },
+        )
+
+    # 7. Closed success record: exactly the six RelocatedLink keys.
+    return (
+        {
+            "path": rel,
+            "category": category,
+            "original_link_text": original_link_text,
+            "relocated_link_text": relocated_link_text,
+            "link_kind": link_kind,
+            "stored_rel": stored_rel,
         },
         None,
     )
