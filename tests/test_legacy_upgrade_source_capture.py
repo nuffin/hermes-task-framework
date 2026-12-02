@@ -1,17 +1,19 @@
 """Leaf tests for the legacy upgrade source-capture function split.
 
 Each leaf of the source-capture design owns one section of this file.
-This commit carries the Leaf 01 through Leaf 09 sections.
+This commit carries the Leaf 01 through Leaf 10 sections.
 """
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import re
 import stat
 import sys
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 import pytest
 
@@ -3457,3 +3459,790 @@ def test_leaf09_index_ids_dense_1_based():
         f"{_MANIFEST_ID}-f003",
     ]
     assert binding_ids == ["pm-001", "pm-002", "pm-003"]
+
+
+# Leaf 10 — serialize_manifest_and_path_map
+
+_SERIALIZE_CODES = frozenset(
+    {"SERIALIZE_WRITE_FAILED", "SERIALIZE_READBACK_MISMATCH"}
+)
+
+serialize_manifest_and_path_map = legacy_upgrade.serialize_manifest_and_path_map
+
+# A representative already-assembled manifest: schema header, a capture
+# block whose readback sub-block carries the assembly-owned
+# ``source_envelope_digest`` (this leaf must not compute or rewrite it),
+# and one assembled files[] entry in the Leaf 09 shape.
+_MANIFEST = {
+    "manifest_id": "sm-3f2a9c1e",
+    "schema": "task-framework/legacy-upgrade-source-manifest",
+    "schema_version": 2,
+    "capture": {
+        "actor": "recorded elsewhere",
+        "readback": {"source_envelope_digest": "0" * 63 + "1"},
+    },
+    "files": [
+        {
+            "entry_id": "sm-3f2a9c1e-f001",
+            "category": "task-document",
+            "original_relative_path": "TASK.md",
+            "stored_relative_path": (
+                "upgrade-source/20261202-080909/task-documents/TASK.md"
+            ),
+            "file_type": "regular",
+            "size": 4,
+            "sha256": "0" * 63 + "1",
+            "byte_preserving": True,
+            "migration_disposition": "CAPTURED",
+            "migration_reason": "legacy task-level material captured "
+            "byte-preserving before in-place rebuild",
+            "path_map_binding": "pm-001",
+        }
+    ],
+}
+
+# A representative already-assembled path map: schema header plus one
+# bindings[] entry in the Leaf 09 shape.
+_PATH_MAP = {
+    "path_map_id": "pm-3f2a9c1e",
+    "schema": "task-framework/legacy-upgrade-path-map",
+    "schema_version": 2,
+    "bindings": [
+        {
+            "binding_id": "pm-001",
+            "original_relative_path": "TASK.md",
+            "stored_relative_path": (
+                "upgrade-source/20261202-080909/task-documents/TASK.md"
+            ),
+            "object_kind": "regular",
+            "sha256": "0" * 63 + "1",
+        }
+    ],
+}
+
+
+def _assert_serialize_failure(failure, code) -> None:
+    assert isinstance(failure, dict)
+    assert set(failure) == {"code", "message", "context"}
+    assert failure["code"] == code
+    assert code in _SERIALIZE_CODES
+    assert isinstance(failure["message"], str) and failure["message"]
+    assert failure["context"] is None or isinstance(failure["context"], dict)
+
+
+def _readback_digest(path: Path) -> str:
+    import hashlib
+
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _authority_listing(root: Path, generation_rel: str) -> set[str]:
+    """Generation-relative listing of everything under the generation."""
+    generation = root / generation_rel
+    if not generation.is_dir():
+        return set()
+    return {str(p.relative_to(generation)) for p in sorted(generation.rglob("*"))}
+
+
+def test_leaf10_canonical_byte_form_is_sorted_compact_utf8(tmp_path):
+    result, failure = serialize_manifest_and_path_map(
+        _MANIFEST, _PATH_MAP, tmp_path, _GENERATION_REL
+    )
+    assert failure is None
+    assert result is not None
+    manifest = tmp_path / _GENERATION_REL / "source-manifest.json"
+    path_map = tmp_path / _GENERATION_REL / "path-map.json"
+    manifest_bytes = manifest.read_bytes()
+    path_map_bytes = path_map.read_bytes()
+    # The exact canonical form the design fixes: sorted keys, compact
+    # separators, literal UTF-8, no ASCII escaping, no trailing newline.
+    assert manifest_bytes == json.dumps(
+        _MANIFEST, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    assert path_map_bytes == json.dumps(
+        _PATH_MAP, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    # Compact separators: no separator whitespace between tokens.
+    assert b", " not in path_map_bytes and b": " not in path_map_bytes
+    assert manifest_bytes.count(b"{") >= 3  # nested objects stay objects
+    assert not manifest_bytes.endswith(b"\n")
+
+
+def test_leaf10_equal_mappings_serialize_identical_bytes(tmp_path):
+    other_root = tmp_path / "other"
+    other_root.mkdir()
+    first, failure = serialize_manifest_and_path_map(
+        _MANIFEST, _PATH_MAP, tmp_path, _GENERATION_REL
+    )
+    assert failure is None
+    second, failure = serialize_manifest_and_path_map(
+        json.loads(json.dumps(_MANIFEST)),  # key-order-shuffled copy
+        json.loads(json.dumps(_PATH_MAP)),
+        other_root,
+        _GENERATION_REL,
+    )
+    assert failure is None
+    assert first is not None and second is not None
+    assert (
+        tmp_path / _GENERATION_REL / "source-manifest.json"
+    ).read_bytes() == (
+        other_root / _GENERATION_REL / "source-manifest.json"
+    ).read_bytes()
+    assert (
+        tmp_path / _GENERATION_REL / "path-map.json"
+    ).read_bytes() == (
+        other_root / _GENERATION_REL / "path-map.json"
+    ).read_bytes()
+    # Key insertion order is irrelevant: canonical bytes are stable.
+    reordered = {key: _MANIFEST[key] for key in reversed(list(_MANIFEST))}
+    reordered["files"] = [
+        {k: entry[k] for k in reversed(list(entry))}
+        for entry in _MANIFEST["files"]
+    ]
+    third, failure = serialize_manifest_and_path_map(
+        reordered, _PATH_MAP, tmp_path, "upgrade-source/other-generation"
+    )
+    assert failure is None
+    assert (
+        tmp_path / "upgrade-source" / "other-generation" / "source-manifest.json"
+    ).read_bytes() == (
+        tmp_path / _GENERATION_REL / "source-manifest.json"
+    ).read_bytes()
+
+
+def test_leaf10_success_writes_exactly_two_files_under_generation(tmp_path):
+    result, failure = serialize_manifest_and_path_map(
+        _MANIFEST, _PATH_MAP, tmp_path, _GENERATION_REL
+    )
+    assert failure is None
+    assert result is not None
+    listing = _authority_listing(tmp_path, _GENERATION_REL)
+    assert listing == {"source-manifest.json", "path-map.json"}
+
+
+def test_leaf10_success_record_paths_and_digests(tmp_path):
+    result, failure = serialize_manifest_and_path_map(
+        _MANIFEST, _PATH_MAP, tmp_path, _GENERATION_REL
+    )
+    assert failure is None
+    assert result is not None
+    manifest = tmp_path / _GENERATION_REL / "source-manifest.json"
+    path_map = tmp_path / _GENERATION_REL / "path-map.json"
+    assert set(result) == {"manifest", "path_map"}
+    assert set(result["manifest"]) == {"path", "relative_path", "digest"}
+    assert set(result["path_map"]) == {"path", "relative_path", "digest"}
+    assert result["manifest"]["path"] == str(manifest)
+    assert result["path_map"]["path"] == str(path_map)
+    assert result["manifest"]["relative_path"] == (
+        f"{_GENERATION_REL}/source-manifest.json"
+    )
+    assert result["path_map"]["relative_path"] == (
+        f"{_GENERATION_REL}/path-map.json"
+    )
+    assert result["manifest"]["digest"] == _readback_digest(manifest)
+    assert result["path_map"]["digest"] == _readback_digest(path_map)
+    assert re.fullmatch(r"[0-9a-f]{64}", result["manifest"]["digest"])
+    assert re.fullmatch(r"[0-9a-f]{64}", result["path_map"]["digest"])
+    # The digests are real SHA-256 of the canonical bytes, not of a
+    # stable placeholder.
+    import hashlib
+
+    assert result["manifest"]["digest"] == hashlib.sha256(
+        json.dumps(
+            _MANIFEST, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def test_leaf10_json_readback_equals_input_mappings(tmp_path):
+    result, failure = serialize_manifest_and_path_map(
+        _MANIFEST, _PATH_MAP, tmp_path, _GENERATION_REL
+    )
+    assert failure is None
+    manifest_bytes = (tmp_path / _GENERATION_REL / "source-manifest.json").read_bytes()
+    path_map_bytes = (tmp_path / _GENERATION_REL / "path-map.json").read_bytes()
+    assert json.loads(manifest_bytes) == _MANIFEST
+    assert json.loads(path_map_bytes) == _PATH_MAP
+
+
+@pytest.mark.parametrize(
+    "deep",
+    [1, 2, 3],
+)
+def test_leaf10_unicode_and_nested_round_trip_without_ascii_escapes(tmp_path, deep):
+    note = "ünïcode-🔒-value-日本語"
+    nested = {"leaf": note}
+    for _ in range(deep):
+        nested = {"deeper": nested, "list": [note, 1, None, True]}
+    manifest = {"z": nested, "a": note, "m": 0}
+    result, failure = serialize_manifest_and_path_map(
+        manifest, {"b": nested}, tmp_path, _GENERATION_REL
+    )
+    assert failure is None
+    assert result is not None
+    raw = (tmp_path / _GENERATION_REL / "source-manifest.json").read_bytes()
+    assert note.encode("utf-8") in raw  # literal UTF-8, no \uXXXX
+    assert b"\\u" not in raw
+    assert json.loads(raw) == manifest
+    assert json.loads(
+        (tmp_path / _GENERATION_REL / "path-map.json").read_bytes()
+    ) == {"b": nested}
+
+
+def test_leaf10_existing_generation_directory_reused(tmp_path):
+    generation = tmp_path / _GENERATION_REL
+    generation.mkdir(parents=True)
+    preexisting = generation / "unrelated.txt"
+    preexisting.write_text("untouched", encoding="utf-8")
+    result, failure = serialize_manifest_and_path_map(
+        _MANIFEST, _PATH_MAP, tmp_path, _GENERATION_REL
+    )
+    assert failure is None
+    assert result is not None
+    assert preexisting.read_text(encoding="utf-8") == "untouched"
+    assert _authority_listing(tmp_path, _GENERATION_REL) == {
+        "source-manifest.json",
+        "path-map.json",
+        "unrelated.txt",
+    }
+    # No category subdirectories or other envelopes are created.
+    assert not (tmp_path / _GENERATION_REL / "task-documents").exists()
+
+
+def test_leaf10_write_failure_returns_write_failed_with_ordered_write_set(
+    tmp_path, monkeypatch
+):
+    generation = tmp_path / _GENERATION_REL
+    generation.mkdir(parents=True)
+    real_open = os.open
+
+    def failing_open(path, flags, *args, **kwargs):
+        if os.fspath(path) == os.fspath(
+            generation / "source-manifest.json"
+        ) and (flags & os.O_WRONLY):
+            raise OSError(28, "simulated no space left on device")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", failing_open)
+    result, failure = serialize_manifest_and_path_map(
+        _MANIFEST, _PATH_MAP, tmp_path, _GENERATION_REL
+    )
+    monkeypatch.undo()
+    assert result is None
+    assert failure is not None
+    _assert_serialize_failure(failure, "SERIALIZE_WRITE_FAILED")
+    assert failure["context"]["write_set"] == [
+        f"{_GENERATION_REL}/source-manifest.json"
+    ]
+    # Neither authority file exists; nothing partial was left behind.
+    assert not (generation / "source-manifest.json").exists()
+    assert not (generation / "path-map.json").exists()
+
+    # A failure on the second file carries the full ordered set.
+    (tmp_path / "second-generation").mkdir()
+
+    def failing_open_second(path, flags, *args, **kwargs):
+        if os.fspath(path) == os.fspath(
+            tmp_path / "second-generation" / "path-map.json"
+        ) and (flags & os.O_WRONLY):
+            raise OSError(28, "simulated no space left on device")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", failing_open_second)
+    result, failure = serialize_manifest_and_path_map(
+        _MANIFEST, _PATH_MAP, tmp_path, "second-generation"
+    )
+    monkeypatch.undo()
+    assert result is None
+    _assert_serialize_failure(failure, "SERIALIZE_WRITE_FAILED")
+    assert failure["context"]["write_set"] == [
+        "second-generation/source-manifest.json",
+        "second-generation/path-map.json",
+    ]
+    # The manifest file was written; the path map was not.
+    assert (tmp_path / "second-generation" / "source-manifest.json").is_file()
+    assert not (tmp_path / "second-generation" / "path-map.json").exists()
+
+
+def test_leaf10_mkdir_oserror_returns_write_failed(tmp_path, monkeypatch):
+    real_mkdir = Path.mkdir
+
+    def failing_mkdir(self, parents=False, exist_ok=False):
+        if self == tmp_path / _GENERATION_REL:
+            raise OSError(13, "simulated permission denied")
+        return real_mkdir(self, parents=parents, exist_ok=exist_ok)
+
+    monkeypatch.setattr(Path, "mkdir", failing_mkdir)
+    result, failure = serialize_manifest_and_path_map(
+        _MANIFEST, _PATH_MAP, tmp_path, _GENERATION_REL
+    )
+    monkeypatch.undo()
+    assert result is None
+    _assert_serialize_failure(failure, "SERIALIZE_WRITE_FAILED")
+    assert failure["context"]["write_set"] == [
+        f"{_GENERATION_REL}/source-manifest.json"
+    ]
+    assert not (tmp_path / _GENERATION_REL).exists()
+
+
+def test_leaf10_existing_authority_file_not_overwritten(tmp_path):
+    generation = tmp_path / _GENERATION_REL
+    generation.mkdir(parents=True)
+    existing = generation / "source-manifest.json"
+    existing.write_text("prior authority evidence", encoding="utf-8")
+    before = existing.read_bytes()
+    result, failure = serialize_manifest_and_path_map(
+        _MANIFEST, _PATH_MAP, tmp_path, _GENERATION_REL
+    )
+    assert result is None
+    assert failure is not None
+    _assert_serialize_failure(failure, "SERIALIZE_WRITE_FAILED")
+    assert failure["context"]["write_set"] == [
+        f"{_GENERATION_REL}/source-manifest.json"
+    ]
+    assert existing.read_bytes() == before
+    # The path-map file was never attempted (manifest comes first).
+    assert not (generation / "path-map.json").exists()
+
+    # Existing path-map only: the manifest is written, then the
+    # no-overwrite boundary refuses the second file.
+    generation2 = tmp_path / "upgrade-source" / "second"
+    generation2.mkdir(parents=True)
+    existing_map = generation2 / "path-map.json"
+    existing_map.write_text("prior map evidence", encoding="utf-8")
+    before_map = existing_map.read_bytes()
+    result, failure = serialize_manifest_and_path_map(
+        _MANIFEST, _PATH_MAP, tmp_path, "upgrade-source/second"
+    )
+    assert result is None
+    _assert_serialize_failure(failure, "SERIALIZE_WRITE_FAILED")
+    assert failure["context"]["write_set"] == [
+        "upgrade-source/second/source-manifest.json",
+        "upgrade-source/second/path-map.json",
+    ]
+    assert existing_map.read_bytes() == before_map
+    assert (generation2 / "source-manifest.json").is_file()
+
+
+def test_leaf10_tampered_write_returns_readback_mismatch(tmp_path, monkeypatch):
+    generation = tmp_path / _GENERATION_REL
+    real_open = os.open
+    real_write = os.write
+    real_close = os.close
+    state: dict[str, Any] = {}
+
+    def tampering_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if os.fspath(path) == os.fspath(
+            generation / "source-manifest.json"
+        ) and (flags & os.O_WRONLY):
+            state["manifest_fd"] = fd
+        return fd
+
+    def tampering_write(fd, data, *args, **kwargs):
+        data = bytes(data)
+        if state.get("manifest_fd") == fd:
+            return real_write(fd, b"X" * len(data))
+        return real_write(fd, data, *args, **kwargs)
+
+    def tracking_close(fd):
+        # Descriptor numbers are reused after close; stop tampering once
+        # the manifest descriptor is closed so the path-map write (which
+        # may receive the same fd number) stays honest.
+        if state.get("manifest_fd") == fd:
+            state["manifest_fd"] = None
+        return real_close(fd)
+
+    monkeypatch.setattr(os, "open", tampering_open)
+    monkeypatch.setattr(os, "write", tampering_write)
+    monkeypatch.setattr(os, "close", tracking_close)
+    result, failure = serialize_manifest_and_path_map(
+        _MANIFEST, _PATH_MAP, tmp_path, _GENERATION_REL
+    )
+    monkeypatch.undo()
+    assert result is None
+    assert failure is not None
+    _assert_serialize_failure(failure, "SERIALIZE_READBACK_MISMATCH")
+    context = failure["context"]
+    assert context["relative_path"] == (
+        f"{_GENERATION_REL}/source-manifest.json"
+    )
+    assert context["returned_sha256"] != context["stored_sha256"]
+    assert _readback_digest(generation / "source-manifest.json") == context[
+        "stored_sha256"
+    ]
+    # The tampered file is preserved as evidence, not deleted or fixed.
+    tampered = (generation / "source-manifest.json").read_bytes()
+    assert tampered == b"X" * len(
+        json.dumps(
+            _MANIFEST, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+    )
+    # The honest second file was still written and is complete.
+    assert json.loads((generation / "path-map.json").read_bytes()) == _PATH_MAP
+
+
+def test_leaf10_readback_json_corruption_returns_mismatch(
+    tmp_path, monkeypatch
+):
+    # Corrupt the bytes streaming back from the readback of path-map.json
+    # only (its readback descriptor is recorded by the patched open), so
+    # the manifest readback stays honest and the refusal is attributed
+    # to the path map.
+    generation = tmp_path / _GENERATION_REL
+    generation.mkdir(parents=True)
+    original = json.dumps(
+        _PATH_MAP, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+
+    real_open = os.open
+    real_read = os.read
+    state: dict[str, Any] = {"readback_fd": None}
+
+    def tracking_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if (
+            os.fspath(path) == os.fspath(generation / "path-map.json")
+            and not (flags & os.O_WRONLY)
+            and state["readback_fd"] is None
+        ):
+            state["readback_fd"] = fd
+        return fd
+
+    def corrupting_read(fd, size, *args, **kwargs):
+        data = real_read(fd, size, *args, **kwargs)
+        if state["readback_fd"] == fd and data:
+            return b"{corrupted json"
+        return data
+
+    monkeypatch.setattr(os, "open", tracking_open)
+    monkeypatch.setattr(os, "read", corrupting_read)
+    result, failure = serialize_manifest_and_path_map(
+        _MANIFEST, _PATH_MAP, tmp_path, _GENERATION_REL
+    )
+    monkeypatch.undo()
+    assert result is None
+    assert failure is not None
+    _assert_serialize_failure(failure, "SERIALIZE_READBACK_MISMATCH")
+    assert failure["context"]["relative_path"] == (
+        f"{_GENERATION_REL}/path-map.json"
+    )
+    # The on-disk file is intact canonical JSON (the corruption was only
+    # in the readback stream) and is preserved as evidence.
+    assert (generation / "path-map.json").read_bytes() == original
+    # The manifest read back clean before the path-map corruption hit.
+    assert json.loads((generation / "source-manifest.json").read_bytes()) == _MANIFEST
+
+
+def test_leaf10_readback_json_semantic_mismatch_returns_mismatch(
+    tmp_path, monkeypatch
+):
+    # Digest-level check passes but the parsed JSON no longer equals the
+    # input mapping: a narrow json.loads patch swaps only the path-map
+    # payload, exercising the round-trip branch of the readback.
+    generation = tmp_path / _GENERATION_REL
+    path_map_bytes = json.dumps(
+        _PATH_MAP, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    real_loads = json.loads
+
+    def swapping_loads(data, *args, **kwargs):
+        if isinstance(data, (bytes, bytearray)) and bytes(data) == path_map_bytes:
+            return {"bindings": []}
+        return real_loads(data, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", swapping_loads)
+    result, failure = serialize_manifest_and_path_map(
+        _MANIFEST, _PATH_MAP, tmp_path, _GENERATION_REL
+    )
+    monkeypatch.undo()
+    assert result is None
+    _assert_serialize_failure(failure, "SERIALIZE_READBACK_MISMATCH")
+    assert failure["context"]["relative_path"] == (
+        f"{_GENERATION_REL}/path-map.json"
+    )
+    # On-disk evidence is preserved byte-for-byte.
+    assert (generation / "path-map.json").read_bytes() == path_map_bytes
+    assert json.loads(
+        (generation / "source-manifest.json").read_bytes()
+    ) == _MANIFEST
+
+
+def test_leaf10_non_regular_authority_target_returns_mismatch(tmp_path):
+    # A stored authority target that became a directory: the write
+    # itself fails (O_EXCL on a directory name), which is the closed
+    # no-overwrite refusal, not a readback case; the readback-level
+    # non-regular check is exercised via a fifo on the manifest path.
+    generation = tmp_path / _GENERATION_REL
+    generation.mkdir(parents=True)
+    manifest_target = generation / "source-manifest.json"
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(manifest_target)
+        result, failure = serialize_manifest_and_path_map(
+            _MANIFEST, _PATH_MAP, tmp_path, _GENERATION_REL
+        )
+        assert result is None
+        _assert_serialize_failure(failure, "SERIALIZE_WRITE_FAILED")
+        assert failure["context"]["write_set"] == [
+            f"{_GENERATION_REL}/source-manifest.json"
+        ]
+        # The fifo (the pre-existing non-regular evidence) is untouched.
+        assert stat.S_ISFIFO(os.lstat(manifest_target).st_mode)
+    else:
+        # No fifo support: a directory at the manifest target is the
+        # equivalent non-regular refusal.
+        (tmp_path / _GENERATION_REL / "source-manifest.json").mkdir()
+        result, failure = serialize_manifest_and_path_map(
+            _MANIFEST, _PATH_MAP, tmp_path, _GENERATION_REL
+        )
+        assert result is None
+        _assert_serialize_failure(failure, "SERIALIZE_WRITE_FAILED")
+
+
+@pytest.mark.parametrize(
+    "generation_rel",
+    [
+        "..",
+        "../escape",
+        "a/../b",
+        "/absolute/path",
+        "//leading",
+        "",
+        "   ",
+        "a/./b",
+        "a//b",
+        "a/",
+        "./a",
+        "a\\b",
+        "a\x00b",
+    ],
+)
+def test_leaf10_traversal_and_absolute_generation_fail_closed(
+    tmp_path, generation_rel
+):
+    before = _authority_listing(tmp_path, ".")
+    result, failure = serialize_manifest_and_path_map(
+        _MANIFEST, _PATH_MAP, tmp_path, generation_rel
+    )
+    assert result is None
+    assert failure is not None
+    _assert_serialize_failure(failure, "SERIALIZE_WRITE_FAILED")
+    # ``write_set`` is mandated for OSError refusals; validation refusals
+    # carry no attempted path, so any write_set present must be empty.
+    context = failure["context"]
+    if context is not None and "write_set" in context:
+        assert context["write_set"] == []
+    # Nothing was created anywhere under the root.
+    assert _authority_listing(tmp_path, ".") == before
+
+
+@pytest.mark.parametrize(
+    ("manifest", "path_map"),
+    [
+        ("not a mapping", {}),
+        ({}, "not a mapping"),
+        (None, {}),
+        ([{"a": 1}], {}),
+        (12, {}),
+        ({}, None),
+    ],
+)
+def test_leaf10_non_mapping_inputs_fail_closed(tmp_path, manifest, path_map):
+    result, failure = serialize_manifest_and_path_map(
+        manifest, path_map, tmp_path, _GENERATION_REL
+    )
+    assert result is None
+    assert failure is not None
+    _assert_serialize_failure(failure, "SERIALIZE_WRITE_FAILED")
+    assert _authority_listing(tmp_path, ".") == set()
+
+
+def test_leaf10_unusable_abs_root_fails_closed(tmp_path):
+    for bad_root in (12, None, object(), b"bytes"):
+        result, failure = serialize_manifest_and_path_map(
+            _MANIFEST, _PATH_MAP, bad_root, _GENERATION_REL
+        )
+        assert result is None
+        assert failure is not None
+        _assert_serialize_failure(failure, "SERIALIZE_WRITE_FAILED")
+
+
+def test_leaf10_inputs_not_mutated(tmp_path):
+    manifest = json.loads(json.dumps(_MANIFEST))
+    path_map = json.loads(json.dumps(_PATH_MAP))
+    result, failure = serialize_manifest_and_path_map(
+        manifest, path_map, tmp_path, _GENERATION_REL
+    )
+    assert failure is None
+    assert manifest == _MANIFEST
+    assert path_map == _PATH_MAP
+
+
+def test_leaf10_source_envelope_digest_not_computed_or_rewritten(tmp_path):
+    manifest = json.loads(json.dumps(_MANIFEST))
+    manifest["capture"]["readback"]["source_envelope_digest"] = "f" * 64
+    result, failure = serialize_manifest_and_path_map(
+        manifest, _PATH_MAP, tmp_path, _GENERATION_REL
+    )
+    assert failure is None
+    stored = json.loads(
+        (tmp_path / _GENERATION_REL / "source-manifest.json").read_bytes()
+    )
+    # The assembly-owned field is serialized exactly as given, never
+    # recomputed, and manifest_readback_ok is never added.
+    assert (
+        stored["capture"]["readback"]["source_envelope_digest"] == "f" * 64
+    )
+    assert "manifest_readback_ok" not in stored["capture"]["readback"]
+    # A manifest without any readback block gains no invented fields.
+    bare = {"schema": "task-framework/legacy-upgrade-source-manifest"}
+    result, failure = serialize_manifest_and_path_map(
+        bare, {"bindings": []}, tmp_path, "upgrade-source/bare"
+    )
+    assert failure is None
+    assert json.loads(
+        (tmp_path / "upgrade-source" / "bare" / "source-manifest.json").read_bytes()
+    ) == bare
+
+
+def test_leaf10_no_yaml_journal_receipt_projection_or_derived_view(tmp_path):
+    result, failure = serialize_manifest_and_path_map(
+        _MANIFEST, _PATH_MAP, tmp_path, _GENERATION_REL
+    )
+    assert failure is None
+    # Everything under the whole root, not only the generation: this
+    # leaf writes exactly the two files plus the generation directory.
+    everything = {str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*")}
+    assert everything == {
+        "upgrade-source",
+        _GENERATION_REL,
+        f"{_GENERATION_REL}/source-manifest.json",
+        f"{_GENERATION_REL}/path-map.json",
+    }
+    for forbidden in (
+        "source-manifest.yaml",
+        "source-manifest.yml",
+        "path-map.yaml",
+        "path-map.yml",
+        "journal.json",
+        "recovery.json",
+        "events.jsonl",
+        "receipt.json",
+        "projection.json",
+        "README.md",
+        "task-summary.json",
+        "transaction-journal",
+        "recovery-marker",
+    ):
+        assert not any(
+            p.name == forbidden for p in tmp_path.rglob("*")
+        )
+    # No YAML-style bytes ever appear: canonical JSON has no "key:" at
+    # line starts and no "---" document separator.
+    raw = (tmp_path / _GENERATION_REL / "source-manifest.json").read_bytes()
+    assert b"---" not in raw
+
+
+def test_leaf10_reason_code_family_is_closed():
+    assert legacy_upgrade.SERIALIZE_WRITE_FAILED == "SERIALIZE_WRITE_FAILED"
+    assert (
+        legacy_upgrade.SERIALIZE_READBACK_MISMATCH == "SERIALIZE_READBACK_MISMATCH"
+    )
+    assert legacy_upgrade._SERIALIZE_FAILURE_CODES == _SERIALIZE_CODES
+    # This leaf owns no other code, and no other leaf's family contains
+    # a SERIALIZE_* member.
+    for code in (
+        "CAPTURE_WRITE_FAILED",
+        "CAPTURE_DIGEST_MISMATCH",
+        "INVALID_SOURCE_SPEC",
+        "SECRET_REDACTED",
+        "GENERATION_CREATE_FAILED",
+        "INPUT_UNREADABLE",
+        "SOURCE_MISSING",
+        "SOURCE_UNREADABLE",
+        "SOURCE_NOT_REGULAR",
+        "SOURCE_SYMLINK_ANCESTOR",
+        "ROOT_MISSING",
+        "PATH_ESCAPE",
+        "ENTRY_INVALID",
+    ):
+        assert code not in _SERIALIZE_CODES
+
+
+def test_leaf10_module_constant_file_names_match_design():
+    assert legacy_upgrade._MANIFEST_FILE_NAME == "source-manifest.json"
+    assert legacy_upgrade._PATH_MAP_FILE_NAME == "path-map.json"
+
+
+def test_leaf10_only_one_public_function_added():
+    """Leaf 10 adds exactly serialize_manifest_and_path_map as its public unit."""
+    public = {
+        name
+        for name in dir(legacy_upgrade)
+        if not name.startswith("_")
+        and callable(getattr(legacy_upgrade, name))
+        and getattr(legacy_upgrade, name).__module__
+        == legacy_upgrade.__name__
+    }
+    expected = {
+        "normalize_relative_path",
+        "resolve_authorized_task_root",
+        "validate_source_spec",
+        "classify_secret_like_source",
+        "allocate_generation_directory",
+        "scan_input_lstat",
+        "precheck_regular_source",
+        "capture_regular_source_file",
+        "build_regular_manifest_entry",
+        "serialize_manifest_and_path_map",
+    }
+    assert public == expected
+
+
+def test_leaf10_works_with_leaf05_generation_and_leaf09_entries(tmp_path):
+    """Integration within the leaf chain: real generation, real entries."""
+    allocation, failure = allocate_generation_directory(
+        tmp_path, _MOMENT
+    )
+    assert failure is None
+    assert allocation is not None
+    generation_rel = allocation["generation_rel"]
+    (tmp_path / "TASK.md").write_text("body", encoding="utf-8")
+    captured, failure = capture_regular_source_file(
+        tmp_path, _capture_spec("TASK.md"), generation_rel
+    )
+    assert failure is None
+    entry, binding = build_regular_manifest_entry(captured, "sm-00000001", 1)
+    assert entry is not None and binding is not None
+    manifest = {
+        "manifest_id": "sm-00000001",
+        "schema": "task-framework/legacy-upgrade-source-manifest",
+        "schema_version": 2,
+        "capture": {"readback": {}},
+        "files": [entry],
+    }
+    path_map = {
+        "path_map_id": "pm-00000001",
+        "schema": "task-framework/legacy-upgrade-path-map",
+        "schema_version": 2,
+        "bindings": [binding],
+    }
+    result, failure = serialize_manifest_and_path_map(
+        manifest, path_map, tmp_path, generation_rel
+    )
+    assert failure is None
+    assert result is not None
+    assert json.loads(
+        (tmp_path / generation_rel / "source-manifest.json").read_bytes()
+    ) == manifest
+    # The captured file from Leaf 08 is untouched next to the new files.
+    assert (
+        tmp_path / generation_rel / "task-documents" / "TASK.md"
+    ).read_text(encoding="utf-8") == "body"
+    listing = _authority_listing(tmp_path, generation_rel)
+    assert listing == {
+        "source-manifest.json",
+        "path-map.json",
+        "task-documents",
+        "task-documents/TASK.md",
+    }

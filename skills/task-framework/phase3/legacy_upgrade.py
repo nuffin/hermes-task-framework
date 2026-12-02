@@ -2,7 +2,7 @@
 
 This module implements the function-level split of the legacy upgrade
 source-capture pipeline.  Each leaf of the design adds exactly one function
-to this module; this commit carries Leaf 01 through Leaf 09.
+to this module; this commit carries Leaf 01 through Leaf 10.
 
 Leaf 01 — ``normalize_relative_path``
     Pure normalization of exactly one caller-supplied path value into a
@@ -101,11 +101,31 @@ Leaf 09 — ``build_regular_manifest_entry``
     disagreement with the captured record, non-positive index, or a
     malformed manifest id).  No filesystem access, no serialization, no
     manifest assembly, no writes of any kind.
+
+Leaf 10 — ``serialize_manifest_and_path_map``
+    Canonical compact sorted UTF-8 JSON serialization of the two already
+    assembled authority mappings into exactly two files inside one
+    existing generation envelope — ``<generation_rel>/source-manifest.json``
+    and ``<generation_rel>/path-map.json`` — plus the one permitted
+    parent-directory creation.  Each file is written through one atomic
+    no-overwrite ``O_CREAT | O_EXCL`` open, so an existing authority file
+    is never silently overwritten and the partial file of a failed write
+    is preserved as evidence.  Both files are then read back from disk:
+    the on-disk SHA-256 digest must equal the returned digest and the
+    parsed JSON must equal the input mapping.  The only reason codes
+    owned here are ``SERIALIZE_WRITE_FAILED`` (any mkdir, open, write, or
+    readback-read ``OSError``) and ``SERIALIZE_READBACK_MISMATCH``
+    (digest, JSON round-trip, or stored-file-kind mismatch).  No manifest
+    assembly, YAML view, journal, recovery marker, event, receipt, or
+    projection is ever written; ``source_envelope_digest`` and
+    ``manifest_readback_ok`` are owned by other leaves and are neither
+    computed nor rewritten here.
 """
 from __future__ import annotations
 
 import errno
 import hashlib
+import json
 import os
 import re
 import stat
@@ -368,6 +388,40 @@ _MANIFEST_ID_PATTERN = re.compile(r"sm-[0-9a-f]{8}\Z")
 
 # SHA-256 lowercase-hex digest form (64 characters).
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
+
+# Leaf 10 owns the complete two-member ``SERIALIZE_*`` reason-code family
+# (design §2, reason-code ownership rule): a mkdir, write, or readback-read
+# ``OSError`` maps to ``SERIALIZE_WRITE_FAILED``; any post-write mismatch —
+# digest, JSON round-trip, or a non-regular stored authority file — maps to
+# ``SERIALIZE_READBACK_MISMATCH``.  No other leaf defines or emits these
+# codes, and this leaf defines no other reason-code family at all.
+SERIALIZE_WRITE_FAILED = "SERIALIZE_WRITE_FAILED"
+SERIALIZE_READBACK_MISMATCH = "SERIALIZE_READBACK_MISMATCH"
+
+_SERIALIZE_FAILURE_CODES: frozenset[str] = frozenset(
+    (SERIALIZE_WRITE_FAILED, SERIALIZE_READBACK_MISMATCH)
+)
+
+# The two generation-relative authority file names (design Leaf 10):
+# exactly ``<generation_rel>/source-manifest.json`` and
+# ``<generation_rel>/path-map.json`` — never YAML, events, receipts,
+# projections, a journal, a recovery marker, or any derived view.
+_MANIFEST_FILE_NAME = "source-manifest.json"
+_PATH_MAP_FILE_NAME = "path-map.json"
+
+# ``os.open`` flags for the two exclusive no-overwrite authority writes.
+# ``O_EXCL`` makes each open a single atomic create-or-fail syscall, so an
+# existing authority file is never silently overwritten; ``O_BINARY`` keeps
+# the write byte-exact on platforms that define it.
+_WRITE_EXCL_FLAGS = (
+    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+)
+
+# ``os.open`` flags for the readback reads (read-only, no-follow at the
+# final component where the platform supports it).
+_OPEN_READ_NOFOLLOW_FLAGS = (
+    os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+)
 
 
 def _under_excluded_prefix(normalized: str) -> bool:
@@ -1999,3 +2053,424 @@ def build_regular_manifest_entry(
         "sha256": sha256,
     }
     return entry, binding
+
+
+def _canonical_json_bytes(mapping: Mapping[str, Any]) -> bytes:
+    """Serialize one mapping to canonical compact sorted UTF-8 JSON bytes.
+
+    The byte form is exactly the one the design fixes for both authority
+    files: ``json.dumps(mapping, sort_keys=True, separators=(",", ":"),
+    ensure_ascii=False).encode("utf-8")`` — sorted keys, no separator
+    whitespace, and literal UTF-8 (never ``\\uXXXX`` ASCII escapes).
+    """
+    return json.dumps(
+        mapping,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+
+def _validate_authority_inputs(
+    manifest: Mapping[str, Any],
+    path_map: Mapping[str, Any],
+    abs_root: Path,
+    generation_rel: str,
+) -> tuple[Path | None, str | None, Failure | None]:
+    """Validate Leaf 10's arguments; return ``(abs_gen, None, None)`` or refuse.
+
+    Refusal reason is always ``SERIALIZE_WRITE_FAILED`` — the mapping and
+    path/generation arguments are part of the write contract, so malformed
+    values fail closed before any filesystem call is attempted.
+    """
+    if not isinstance(manifest, Mapping) or not isinstance(path_map, Mapping):
+        return None, None, _failure(
+            SERIALIZE_WRITE_FAILED,
+            "manifest and path_map must both be mappings",
+            {
+                "manifest_type": type(manifest).__name__,
+                "path_map_type": type(path_map).__name__,
+            },
+        )
+    try:
+        root = Path(os.fspath(abs_root))
+    except (TypeError, ValueError):
+        return None, None, _failure(
+            SERIALIZE_WRITE_FAILED,
+            "abs_root is not a usable path value",
+            {"abs_root_type": type(abs_root).__name__},
+        )
+    if not isinstance(generation_rel, str) or not generation_rel.strip():
+        return None, None, _failure(
+            SERIALIZE_WRITE_FAILED,
+            "generation_rel is not a usable relative path value",
+            {"generation_rel_type": type(generation_rel).__name__},
+        )
+    # Strict normalized-relative check on the raw string: a naive split
+    # keeps every ``.``/empty component visible (PurePosixPath would
+    # silently collapse them), so ``a/./b``, ``a//b``, and a leading
+    # separator all refuse instead of being silently normalized.
+    parts = generation_rel.split("/")
+    if (
+        generation_rel.startswith("/")
+        or _NUL in generation_rel
+        or not parts
+        or any(
+            part in ("", ".", "..") or "\\" in part for part in parts
+        )
+    ):
+        return None, None, _failure(
+            SERIALIZE_WRITE_FAILED,
+            "generation_rel is not a normalized relative path",
+            {"generation_rel": generation_rel},
+        )
+    root_text = os.fspath(root)
+    if _NUL in root_text:
+        return None, None, _failure(
+            SERIALIZE_WRITE_FAILED,
+            "abs_root contains a NUL byte",
+            {"abs_root_type": type(abs_root).__name__},
+        )
+    return root, "/".join(parts), None
+
+
+def _all_bytes(fd: int) -> bytes:
+    """Read one open descriptor to EOF in closed chunks (raises OSError)."""
+    chunks: list[bytes] = []
+    while True:
+        chunk = os.read(fd, _DIGEST_CHUNK_SIZE)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _write_authority_file(
+    target_abs: Path,
+    target_rel: str,
+    data: bytes,
+    directory: Path,
+    write_set: list[str],
+) -> str:
+    """Write one authority file exclusively; return its SHA-256 digest.
+
+    The generation directory (or a necessary missing parent) is created with
+    ``mkdir(parents=True, exist_ok=True)``, then the file is created with one
+    atomic no-overwrite ``O_CREAT | O_EXCL`` open.  Any ``OSError`` — or a
+    pre-existing target — raises, which the caller maps to exactly one
+    ``SERIALIZE_WRITE_FAILED`` failure with the ordered ``write_set``.
+    and never deleted: a failed partial write stays on disk as
+    evidence.
+    """
+    write_set.append(target_rel)
+    if directory != target_abs.parent:
+        raise OSError(errno.EINVAL, "unrelated write target", os.fspath(target_abs))
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError as original:
+        raise OSError(
+            original.errno,
+            f"generation directory could not be created: {original}",
+            os.fspath(directory),
+        ) from original
+    fd = os.open(target_abs, _WRITE_EXCL_FLAGS)
+    try:
+        digest = hashlib.sha256()
+        view = memoryview(data)
+        offset = 0
+        while offset < len(view):
+            written = os.write(fd, view[offset:])
+            if written <= 0:
+                raise OSError(
+                    errno.EIO, "authority write returned no progress", os.fspath(target_abs)
+                )
+            offset += written
+        digest.update(data)
+    finally:
+        os.close(fd)
+    return digest.hexdigest()
+
+
+def _readback_authority_file(
+    target_abs: Path,
+    target_rel: str,
+    expected_digest: str,
+    expected_mapping: Mapping[str, Any],
+) -> tuple[dict[str, Any] | None, Failure | None]:
+    """Read one authority file back and verify digest and JSON round-trip.
+
+    Returns ``(summary, None)`` when the stored file is a regular file whose
+    bytes hash to ``expected_digest`` and parse back to a mapping equal to
+    ``expected_mapping``; otherwise ``(None, Failure)`` with
+    ``SERIALIZE_READBACK_MISMATCH`` (or ``SERIALIZE_WRITE_FAILED`` when the
+    readback open/read itself fails with an ``OSError``).  The stored file is
+    never deleted or overwritten on mismatch.
+    """
+    try:
+        stored_lstat = os.lstat(target_abs)
+    except OSError as original:
+        return None, _failure(
+            SERIALIZE_WRITE_FAILED,
+            "authority file cannot be inspected after write",
+            {
+                "relative_path": target_rel,
+                "path": str(target_abs),
+                "reason": str(original),
+                "write_set": [target_rel],
+            },
+        )
+    if not stat.S_ISREG(stored_lstat.st_mode):
+        return None, _failure(
+            SERIALIZE_READBACK_MISMATCH,
+            "authority file is not a regular file",
+            {
+                "relative_path": target_rel,
+                "path": str(target_abs),
+                "mode_type": stat.S_IFMT(stored_lstat.st_mode),
+                "write_set": [target_rel],
+            },
+        )
+    try:
+        read_fd = os.open(target_abs, _OPEN_READ_NOFOLLOW_FLAGS)
+    except OSError as original:
+        return None, _failure(
+            SERIALIZE_WRITE_FAILED,
+            "authority file cannot be opened for readback",
+            {
+                "relative_path": target_rel,
+                "path": str(target_abs),
+                "reason": str(original),
+                "write_set": [target_rel],
+            },
+        )
+    try:
+        stored_bytes = _all_bytes(read_fd)
+    except OSError as original:
+        return None, _failure(
+            SERIALIZE_WRITE_FAILED,
+            "authority file could not be read back",
+            {
+                "relative_path": target_rel,
+                "path": str(target_abs),
+                "reason": str(original),
+                "write_set": [target_rel],
+            },
+        )
+    finally:
+        os.close(read_fd)
+    stored_digest = hashlib.sha256(stored_bytes).hexdigest()
+    if stored_digest != expected_digest:
+        return None, _failure(
+            SERIALIZE_READBACK_MISMATCH,
+            "readback digest does not equal the written digest",
+            {
+                "relative_path": target_rel,
+                "path": str(target_abs),
+                "returned_sha256": expected_digest,
+                "stored_sha256": stored_digest,
+                "write_set": [target_rel],
+            },
+        )
+    try:
+        parsed = json.loads(stored_bytes)
+    except (UnicodeDecodeError, ValueError) as original:
+        return None, _failure(
+            SERIALIZE_READBACK_MISMATCH,
+            "readback bytes are not parseable canonical JSON",
+            {
+                "relative_path": target_rel,
+                "path": str(target_abs),
+                "reason": str(original),
+                "write_set": [target_rel],
+            },
+        )
+    if not isinstance(parsed, Mapping) or not _mapping_equal(parsed, expected_mapping):
+        return None, _failure(
+            SERIALIZE_READBACK_MISMATCH,
+            "readback JSON does not equal the input mapping",
+            {
+                "relative_path": target_rel,
+                "path": str(target_abs),
+                "write_set": [target_rel],
+            },
+        )
+    return (
+        {
+            "path": str(target_abs),
+            "relative_path": target_rel,
+            "digest": stored_digest,
+        },
+        None,
+    )
+
+
+def _mapping_equal(parsed: Any, expected: Mapping[str, Any]) -> bool:
+    """Deep equality that allows the caller's non-``dict`` Mapping inputs.
+
+    ``json.loads`` always produces ``dict``/``list``/scalar trees, so this
+    recursively compares the parsed tree against the expected mapping and
+    treats any ``Mapping`` on the expected side as the dict it stands for.
+    """
+    if isinstance(expected, Mapping):
+        if not isinstance(parsed, Mapping):
+            return False
+        if set(parsed.keys()) != set(expected.keys()):
+            return False
+        return all(_mapping_equal(parsed[key], expected[key]) for key in expected)
+    if isinstance(expected, Sequence) and not isinstance(expected, (str, bytes)):
+        if not isinstance(parsed, Sequence) or isinstance(parsed, (str, bytes)):
+            return False
+        if len(parsed) != len(expected):
+            return False
+        return all(_mapping_equal(p, e) for p, e in zip(parsed, expected))
+    return parsed == expected
+
+
+def serialize_manifest_and_path_map(
+    manifest: Mapping[str, Any],
+    path_map: Mapping[str, Any],
+    abs_root: Path,
+    generation_rel: str,
+) -> tuple[dict[str, Any] | None, Failure | None]:
+    """Serialize the assembled manifest and path map to canonical JSON.
+
+    Input: the already assembled ``manifest`` and ``path_map`` mappings
+    (record assembly — leaf 09/12/13 work — is done elsewhere and is never
+    performed here), ``abs_root``, and one ``generation_rel`` naming an
+    existing generation envelope.  Exactly two authority files are written:
+
+    * ``<abs_root>/<generation_rel>/source-manifest.json``
+    * ``<abs_root>/<generation_rel>/path-map.json``
+
+    Each mapping is serialized independently with exactly the canonical
+    byte form ``json.dumps(mapping, sort_keys=True, separators=(",", ":"),
+    ensure_ascii=False).encode("utf-8")`` (sorted keys, compact separators,
+    literal UTF-8 with no ``\\uXXXX`` escaping), so the bytes on disk are a
+    deterministic function of the mapping alone.
+
+    Behavior, in order:
+
+    * non-mapping ``manifest``/``path_map`` values and malformed
+      ``abs_root``/``generation_rel`` values (absolute, empty, ``.``
+      components, ``..`` traversal, backslash or embedded-separator
+      components) fail closed with ``SERIALIZE_WRITE_FAILED`` before any
+      filesystem call — the two absolute paths always remain under
+      ``abs_root / generation_rel``;
+    * the generation directory (or a missing necessary parent) is created
+      with ``mkdir(parents=True, exist_ok=True)``; an existing directory is
+      reused as-is and no unrelated file inside it is touched;
+    * each file is written through one atomic no-overwrite
+      ``O_CREAT | O_EXCL`` open: a pre-existing authority file refuses with
+      ``SERIALIZE_WRITE_FAILED`` and its existing bytes are never replaced —
+      the partial file of a failed write is likewise preserved as evidence
+      and never silently deleted;
+    * both files are read back from disk and each readback must satisfy
+      both ``sha256(readback_bytes) == returned digest`` and
+      ``json.loads(readback_bytes) == input mapping``;
+    * the returned digests are real SHA-256 hex digests of the exact bytes
+      written, computed over the bytes actually handed to ``os.write``.
+
+    On success the return is the closed record::
+
+        {
+            "manifest": {"path": str, "relative_path": str, "digest": str},
+            "path_map":  {"path": str, "relative_path": str, "digest": str},
+        }
+
+    On refusal the return is ``(None, Failure)`` with exactly one of this
+    leaf's two reason codes:
+
+    * ``SERIALIZE_WRITE_FAILED`` — malformed inputs, or any mkdir, open,
+      write, or readback-read ``OSError``; ``context.write_set`` carries
+      exactly the attempted relative paths, in deterministic
+      manifest-then-path-map order;
+    * ``SERIALIZE_READBACK_MISMATCH`` — a digest mismatch, a JSON
+      round-trip mismatch, a non-regular stored authority file, or a
+      tampered write; the attempted paths are preserved in the context.
+
+    The write boundary is closed: exactly the two JSON authority files (plus
+    the generation directory's necessary parents) may be created — never
+    YAML views, events, receipts, projections, a transaction journal, a
+    recovery marker, or any derived view.  The input mappings are never
+    mutated, and ``manifest["capture"]["readback"]
+    ["source_envelope_digest"]`` / ``manifest_readback_ok`` are owned by
+    other leaves: this function neither computes nor rewrites them.
+    """
+    # 0. Closed input validation before any filesystem access.
+    root, generation, input_failure = _validate_authority_inputs(
+        manifest, path_map, abs_root, generation_rel
+    )
+    if input_failure is not None or root is None or generation is None:
+        return None, input_failure
+
+    manifest_rel = f"{generation}/{_MANIFEST_FILE_NAME}"
+    path_map_rel = f"{generation}/{_PATH_MAP_FILE_NAME}"
+    manifest_abs = root / manifest_rel
+    path_map_abs = root / path_map_rel
+    write_set: list[str] = []
+
+    # 1. Serialize each mapping independently to canonical bytes.  A
+    #    non-JSON-serializable value fails closed as a write failure
+    #    before anything touches the filesystem.
+    try:
+        manifest_bytes = _canonical_json_bytes(manifest)
+        path_map_bytes = _canonical_json_bytes(path_map)
+    except (TypeError, ValueError) as original:
+        return None, _failure(
+            SERIALIZE_WRITE_FAILED,
+            "mapping is not JSON-serializable",
+            {"reason": str(original), "write_set": []},
+        )
+
+    # 2. Exactly two exclusive authority writes.  Any mkdir/open/write
+    #    OSError — including the no-overwrite refusal on an existing
+    #    authority file — returns SERIALIZE_WRITE_FAILED with the ordered
+    #    attempted relative paths and never deletes a partial file.
+    try:
+        manifest_digest = _write_authority_file(
+            manifest_abs,
+            manifest_rel,
+            manifest_bytes,
+            root / generation,
+            write_set,
+        )
+        path_map_digest = _write_authority_file(
+            path_map_abs,
+            path_map_rel,
+            path_map_bytes,
+            root / generation,
+            write_set,
+        )
+    except OSError as original:
+        return None, _failure(
+            SERIALIZE_WRITE_FAILED,
+            "authority file could not be written",
+            {
+                "reason": str(original),
+                "write_set": list(write_set),
+            },
+        )
+
+    # 3. Byte/digest/JSON readback of both files from disk.  A mismatch
+    #    or non-regular stored file returns SERIALIZE_READBACK_MISMATCH
+    #    with the attempted paths preserved in the context; the stored
+    #    bytes are never silently replaced.
+    manifest_summary, manifest_readback_failure = _readback_authority_file(
+        manifest_abs, manifest_rel, manifest_digest, manifest
+    )
+    if manifest_readback_failure is not None:
+        return None, manifest_readback_failure
+    path_map_summary, path_map_readback_failure = _readback_authority_file(
+        path_map_abs, path_map_rel, path_map_digest, path_map
+    )
+    if path_map_readback_failure is not None:
+        return None, path_map_readback_failure
+
+    # 4. Closed success record: exactly the two three-key summaries.
+    return (
+        {
+            "manifest": manifest_summary,
+            "path_map": path_map_summary,
+        },
+        None,
+    )
