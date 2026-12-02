@@ -1,12 +1,13 @@
 """Leaf tests for the legacy upgrade source-capture function split.
 
 Each leaf of the source-capture design owns one section of this file.
-This commit carries the Leaf 01, Leaf 02, and Leaf 03 sections.
+This commit carries the Leaf 01, Leaf 02, Leaf 03, and Leaf 04 sections.
 """
 from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import stat
 import sys
 from pathlib import Path, PurePosixPath
@@ -31,6 +32,7 @@ legacy_upgrade = load_legacy_upgrade()
 normalize_relative_path = legacy_upgrade.normalize_relative_path
 resolve_authorized_task_root = legacy_upgrade.resolve_authorized_task_root
 validate_source_spec = legacy_upgrade.validate_source_spec
+classify_secret_like_source = legacy_upgrade.classify_secret_like_source
 
 
 # Leaf 01 — normalize_relative_path
@@ -820,4 +822,388 @@ def test_leaf03_performs_no_filesystem_access(monkeypatch):
     for case in cases:
         specs, failure = validate_source_spec(case)
         assert (specs is None) == (failure is not None)
+    assert calls == []
+
+
+# Leaf 04 — classify_secret_like_source
+
+
+_SECRET_CODE = "SECRET_REDACTED"
+
+# The closed path-name marker list (design Leaf 04), verbatim.
+_CLOSED_MARKERS = (
+    "credentials",
+    "credential",
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "apikey",
+    "api_key",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "htpasswd",
+    "private_key",
+    ".pem",
+    ".p12",
+    ".pfx",
+    ".keytab",
+    "connectionstring",
+    "connection_string",
+)
+
+_PLAIN_NAMES = (
+    "docs/README.md",
+    "TASK.md",
+    "briefs/leaf-04.md",
+    "src/main.py",
+    "notes.txt",
+    "a/b/c.md",
+)
+
+# A 64-hex-char digest shape that must never appear in a classification.
+_HEX64 = re.compile(r"\b[0-9a-fA-F]{64}\b")
+
+# Fake secret-value shapes that must never leak into a classification.
+_KNOWN_VALUE_STYLES = (
+    "hunter2",
+    "sk-12345",
+    "AKIA1234567890",
+    "-----BEGIN",
+    "password=hunter2",
+)
+
+
+def _assert_secret_record(record) -> None:
+    assert isinstance(record, dict)
+    assert set(record) == {"secret_like", "markers", "refusal"}
+    assert record["secret_like"] is True
+    assert isinstance(record["markers"], tuple)
+    assert all(isinstance(marker, str) for marker in record["markers"])
+    refusal = record["refusal"]
+    assert isinstance(refusal, dict)
+    assert set(refusal) == {"code", "message", "context"}
+    assert refusal["code"] == _SECRET_CODE
+    assert isinstance(refusal["message"], str) and refusal["message"]
+    assert refusal["context"] == {"marker": "[REDACTED]"}
+
+
+def _assert_plain_record(record) -> None:
+    assert record == {"secret_like": False, "markers": (), "refusal": None}
+
+
+@pytest.mark.parametrize("path", [".env", "config/.env", "deep/nest/.env"])
+def test_leaf04_env_basename_classifies_secret_like(path):
+    record = classify_secret_like_source(path)
+    _assert_secret_record(record)
+    assert record["markers"] == ()
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".env.local",
+        "config/.env.local",
+        ".env.production",
+        "app/.env.staging",
+        "prod.env",
+        "settings/prod.env",
+        "CONFIG/.ENV.LOCAL",
+        "PROD.ENV",
+    ],
+)
+def test_leaf04_env_family_names_classify_secret_like(path):
+    record = classify_secret_like_source(path)
+    _assert_secret_record(record)
+
+
+@pytest.mark.parametrize(
+    ("path", "marker"),
+    [
+        ("aws/credentials.txt", "credentials"),
+        ("vault/credential.json", "credential"),
+        ("oauth/client_secret.txt", "secret"),
+        ("auth/token.txt", "token"),
+        ("db/password.cfg", "password"),
+        ("backup/my_passwd_file", "passwd"),
+        ("cloud/service_apikey.txt", "apikey"),
+        ("cloud/service_api_key.txt", "api_key"),
+        ("ssh/id_rsa", "id_rsa"),
+        ("ssh/id_ed25519", "id_ed25519"),
+        ("ssh/id_ecdsa", "id_ecdsa"),
+        ("web/basic_htpasswd", "htpasswd"),
+        ("tls/private_key", "private_key"),
+        ("tls/server.pem", ".pem"),
+        ("pki/cert.p12", ".p12"),
+        ("pki/bundle.pfx", ".pfx"),
+        ("kerberos/krb5.keytab", ".keytab"),
+        ("azure/blob_connectionstring.txt", "connectionstring"),
+        ("pg/connection_string.txt", "connection_string"),
+        ("deploy/secrets/token.bin", "token"),
+        ("creds.PEM", ".pem"),
+        ("ID_RSA", "id_rsa"),
+        ("MY.Password.File", "password"),
+        ("Server.KEYTAB", ".keytab"),
+        ("secrets/APIKEY.txt", "apikey"),
+    ],
+)
+def test_leaf04_marker_substring_classifies_secret_like(path, marker):
+    record = classify_secret_like_source(path)
+    _assert_secret_record(record)
+    assert marker in record["markers"]
+    assert all(m in _CLOSED_MARKERS for m in record["markers"])
+
+
+@pytest.mark.parametrize("path", _PLAIN_NAMES)
+def test_leaf04_plain_filename_classifies_non_secret(path):
+    _assert_plain_record(classify_secret_like_source(path))
+
+
+@pytest.mark.parametrize("path", ["xenvelope.txt", "notenv", "README.TXT"])
+def test_leaf04_unrelated_substrings_are_not_secret_like(path):
+    record = classify_secret_like_source(path)
+    _assert_plain_record(record)
+
+
+@pytest.mark.parametrize("path", _PLAIN_NAMES)
+def test_leaf04_override_true_takes_precedence_over_plain_name(path):
+    record = classify_secret_like_source(path, override=True)
+    _assert_secret_record(record)
+    assert record["markers"] == ()
+
+
+def test_leaf04_override_true_refusal_is_redacted_only():
+    record = classify_secret_like_source("docs/README.md", override=True)
+    _assert_secret_record(record)
+    refusal = record["refusal"]
+    # Only the stable redaction marker and non-secret metadata: no path,
+    # no basename, no content, no digest anywhere in the refusal.
+    assert refusal["context"] == {"marker": "[REDACTED]"}
+    assert "README.md" not in refusal["message"]
+    assert "docs" not in refusal["message"]
+    assert list(refusal["context"]) == ["marker"]
+
+
+def test_leaf04_override_true_preserves_matched_markers():
+    record = classify_secret_like_source("creds.pem", override=True)
+    _assert_secret_record(record)
+    assert record["markers"] == (".pem",)
+    record = classify_secret_like_source("db/password.cfg", override=True)
+    _assert_secret_record(record)
+    assert record["markers"] == ("password",)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".env",
+        "config/.env.local",
+        "prod.env",
+        "creds.pem",
+        "secrets/token.txt",
+        "ssh/id_rsa",
+        "azure/connectionstring.txt",
+    ],
+)
+def test_leaf04_override_false_takes_precedence_over_env_and_markers(path):
+    record = classify_secret_like_source(path, override=False)
+    _assert_plain_record(record)
+
+
+@pytest.mark.parametrize(
+    ("path", "expected_marker"),
+    [
+        ("CREDS.PEM", ".pem"),
+        ("ID_RSA", "id_rsa"),
+        ("Token.JSON", "token"),
+        ("My.Secret.Vault", "secret"),
+        ("CONFIG/.ENV.LOCAL", None),
+        ("PROD.ENV", None),
+        ("Server.P12", ".p12"),
+        ("AZURE/ConnectionString.txt", "connectionstring"),
+    ],
+)
+def test_leaf04_marker_matching_is_case_insensitive(path, expected_marker):
+    record = classify_secret_like_source(path)
+    _assert_secret_record(record)
+    if expected_marker is None:
+        assert record["markers"] == ()
+    else:
+        assert expected_marker in record["markers"]
+
+
+@pytest.mark.parametrize(
+    ("path", "override"),
+    [
+        (".env", None),
+        ("config/.env.local", None),
+        ("prod.env", None),
+        ("creds.pem", None),
+        ("secrets/token.txt", None),
+        ("docs/README.md", None),
+        ("docs/README.md", True),
+        ("creds.pem", True),
+        ("creds.pem", False),
+        (".env", False),
+        ("secrets/token.txt", False),
+        ("plain", None),
+        ("plain", True),
+        ("plain", False),
+    ],
+)
+def test_leaf04_output_keys_are_exactly_closed(path, override):
+    record = classify_secret_like_source(path, override=override)
+    assert isinstance(record, dict)
+    assert set(record) == {"secret_like", "markers", "refusal"}
+    assert isinstance(record["secret_like"], bool)
+    if record["secret_like"]:
+        _assert_secret_record(record)
+    else:
+        _assert_plain_record(record)
+
+
+def test_leaf04_markers_are_stable_tuple_in_closed_list_order():
+    # Multiple markers in one name keep the closed-list order.
+    record = classify_secret_like_source("credentials.pem")
+    _assert_secret_record(record)
+    assert record["markers"] == ("credentials", "credential", ".pem")
+    # Marker tuple contents always come from the closed list, verbatim.
+    assert set(record["markers"]) <= set(_CLOSED_MARKERS)
+    single = classify_secret_like_source("creds.pem")
+    assert single["markers"] == (".pem",)
+    assert isinstance(single["markers"], tuple)
+    assert all(isinstance(m, str) for m in single["markers"])
+
+
+def test_leaf04_non_secret_markers_are_empty_tuple_type():
+    record = classify_secret_like_source("docs/README.md")
+    assert record["markers"] == ()
+    assert isinstance(record["markers"], tuple)
+
+
+def test_leaf04_refusal_has_exactly_closed_failure_keys():
+    for path in ("creds.pem", ".env", "ssh/id_rsa"):
+        record = classify_secret_like_source(path)
+        refusal = record["refusal"]
+        assert set(refusal) == {"code", "message", "context"}
+        assert refusal["code"] == _SECRET_CODE
+        assert isinstance(refusal["message"], str) and refusal["message"]
+        assert refusal["context"] is not None
+        assert isinstance(refusal["context"], dict)
+        assert set(refusal["context"]) == {"marker"}
+        assert refusal["context"]["marker"] == "[REDACTED]"
+
+
+def test_leaf04_output_contains_no_secret_values_or_digests():
+    """No content bytes, digest, or secret value may appear anywhere."""
+    secret_named = (
+        "config/db_password.txt",
+        "secrets/api_token.txt",
+        "creds.pem",
+        "ssh/id_rsa",
+        ".env",
+    )
+    for path in secret_named:
+        record = classify_secret_like_source(path)
+
+        def walk(value):
+            if isinstance(value, dict):
+                for item in value.values():
+                    yield from walk(item)
+            elif isinstance(value, (list, tuple)):
+                for item in value:
+                    yield from walk(item)
+            else:
+                yield value
+
+        strings = [str(value) for value in walk(record)]
+        blob = "\n".join(strings)
+        # No digests, no hash labels, no hex-encoded content.
+        assert "sha256" not in blob
+        assert "digest" not in blob
+        assert "bytes" not in blob
+        for string in strings:
+            assert not _HEX64.search(string)
+        # No secret values: only closed markers and the redaction literal
+        # may appear; nothing else is secret-derived.
+        assert "[REDACTED]" in blob or record["secret_like"] is False
+        for string in strings:
+            if string in ("True", "False", "SECRET_REDACTED", "[REDACTED]"):
+                continue
+            assert string not in _KNOWN_VALUE_STYLES
+
+
+def test_leaf04_marker_tuple_is_exactly_the_closed_list():
+    assert legacy_upgrade._SECRET_NAME_MARKERS == _CLOSED_MARKERS
+    assert isinstance(legacy_upgrade._SECRET_NAME_MARKERS, tuple)
+    assert len(set(_CLOSED_MARKERS)) == len(_CLOSED_MARKERS)
+
+
+def test_leaf04_reason_code_family_is_closed():
+    assert legacy_upgrade.SECRET_REDACTED == "SECRET_REDACTED"
+
+
+def _watch_all_filesystem(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record every read or write capable filesystem call (incl. open)."""
+    calls: list[str] = []
+    for target in (
+        "os.stat",
+        "os.lstat",
+        "os.readlink",
+        "os.mkdir",
+        "os.makedirs",
+        "os.open",
+        "os.scandir",
+        "os.walk",
+        "os.path.exists",
+        "os.path.isfile",
+        "os.path.isdir",
+        "os.path.realpath",
+        "pathlib.Path.exists",
+        "pathlib.Path.is_file",
+        "pathlib.Path.is_dir",
+        "pathlib.Path.is_symlink",
+        "pathlib.Path.resolve",
+        "pathlib.Path.stat",
+        "pathlib.Path.lstat",
+        "pathlib.Path.read_bytes",
+        "pathlib.Path.open",
+        "builtins.open",
+        "io.open",
+    ):
+        monkeypatch.setattr(
+            target,
+            lambda *args, _target=target, **kwargs: calls.append(_target),
+            raising=False,
+        )
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("path", "override"),
+    [
+        (".env", None),
+        (".env", True),
+        (".env", False),
+        ("config/.env.local", None),
+        ("prod.env", None),
+        ("creds.pem", None),
+        ("creds.pem", False),
+        ("secrets/token.txt", None),
+        ("ssh/id_rsa", None),
+        ("azure/connectionstring.txt", None),
+        ("docs/README.md", None),
+        ("docs/README.md", True),
+        ("docs/README.md", False),
+        ("plain", True),
+        ("plain", False),
+        ("plain", None),
+    ],
+)
+def test_leaf04_performs_no_filesystem_access(path, override, monkeypatch):
+    calls = _watch_all_filesystem(monkeypatch)
+    record = classify_secret_like_source(path, override=override)
+    assert isinstance(record, dict)
+    assert set(record) == {"secret_like", "markers", "refusal"}
     assert calls == []

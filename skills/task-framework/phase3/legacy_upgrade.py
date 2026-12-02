@@ -2,7 +2,7 @@
 
 This module implements the function-level split of the legacy upgrade
 source-capture pipeline.  Each leaf of the design adds exactly one function
-to this module; this commit carries Leaf 01, Leaf 02, and Leaf 03.
+to this module; this commit carries Leaf 01, Leaf 02, Leaf 03, and Leaf 04.
 
 Leaf 01 — ``normalize_relative_path``
     Pure normalization of exactly one caller-supplied path value into a
@@ -24,6 +24,13 @@ Leaf 03 — ``validate_source_spec``
     Leaf 01, duplicate refusal, and ``input/``/``upgrade-source/``
     exclusion.  No filesystem access, no source bytes, no secret
     classification, no writes of any kind.
+
+Leaf 04 — ``classify_secret_like_source``
+    Pure name-only classification of exactly one already-normalized
+    relative path as secret-like, with exact override precedence, the
+    closed path-name marker list, and a ``SECRET_REDACTED`` refusal whose
+    context carries only the ``[REDACTED]`` marker.  No filesystem access,
+    no source bytes, no digests, no secret values, no writes of any kind.
 """
 from __future__ import annotations
 
@@ -97,6 +104,41 @@ _SOURCE_SPEC_KEYS: frozenset[str] = frozenset(
 # Task-root-relative prefixes that are never valid capture sources: the
 # live input area (lstat-only) and the historical capture area.
 _EXCLUDED_PREFIXES: tuple[str, ...] = ("input", "upgrade-source")
+
+# Leaf 04 owns the single-member ``SECRET_REDACTED`` reason code (design
+# §2, reason-code ownership rule).  No other leaf defines or emits it, and
+# Leaf 04 defines no other reason-code family at all.
+SECRET_REDACTED = "SECRET_REDACTED"
+
+# The only secret-derived value any Leaf 04 record may carry (design
+# Leaf 04): a stable literal marker, never a name, byte, or digest.
+_REDACTED_MARKER = "[REDACTED]"
+
+# Closed path-name marker list (design Leaf 04), kept verbatim.  A marker
+# matches as a case-insensitive substring of the lowercased basename.  The
+# tuple order is stable and fixes the order of matched markers; no marker
+# may be added, renamed, or inferred from file contents.
+_SECRET_NAME_MARKERS: tuple[str, ...] = (
+    "credentials",
+    "credential",
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "apikey",
+    "api_key",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "htpasswd",
+    "private_key",
+    ".pem",
+    ".p12",
+    ".pfx",
+    ".keytab",
+    "connectionstring",
+    "connection_string",
+)
 
 
 def _under_excluded_prefix(normalized: str) -> bool:
@@ -471,3 +513,89 @@ def validate_source_spec(
             }
         )
     return specs, None
+
+
+def _secret_like_record(markers: tuple[str, ...]) -> dict[str, Any]:
+    """Build the one closed secret-like classification record (Leaf 04)."""
+    return {
+        "secret_like": True,
+        "markers": markers,
+        "refusal": _failure(
+            SECRET_REDACTED,
+            "secret-like source excluded from capture; its value is never"
+            " read or recorded",
+            {"marker": _REDACTED_MARKER},
+        ),
+    }
+
+
+def classify_secret_like_source(
+    relative_path: str,
+    *,
+    override: bool | None = None,
+) -> dict[str, Any]:
+    """Classify one already-normalized relative path as secret-like by name only.
+
+    ``relative_path`` is a task-root-relative POSIX path already normalized
+    by Leaf 01's ``normalize_relative_path``.  This function never
+    re-normalizes, validates, or inspects it: no path policy, no
+    ``input/`` special-casing, no source-spec logic, no root authorization.
+
+    ``override`` precedence is exact and evaluated before any name work:
+
+    * ``override is True``  -> ``secret_like`` is ``True`` even for a
+      plain name;
+    * ``override is False`` -> ``secret_like`` is ``False`` even when the
+      name is ``.env``-family or contains a marker;
+    * ``override is None``  -> classification is by lowercased basename.
+
+    Name heuristic (design Leaf 04): the lowercased basename is
+    secret-like when it is an ``.env``-family name — exactly ``.env``, any
+    dotenv variant starting with ``.env`` (``.env.local``,
+    ``.env.production``), or any basename ending in ``.env``
+    (``prod.env``) — or when it contains one of the closed
+    ``_SECRET_NAME_MARKERS`` substrings.  Matching is case-insensitive
+    and applies to the basename only; nothing else about the path is
+    examined and no marker outside the closed list is ever considered.
+
+    Returns exactly one closed record — a dict, never a tuple:
+
+    * not secret-like::
+
+        {"secret_like": False, "markers": (), "refusal": None}
+
+    * secret-like::
+
+        {"secret_like": True, "markers": <matched markers>, "refusal": Failure}
+
+      where ``markers`` is the stable tuple of closed-list markers found
+      in the lowercased basename, in closed-list order (``()`` when the
+      ``.env`` name rule or an explicit ``override is True`` decided), and
+      ``refusal`` is the closed ``Failure`` shape with code
+      ``SECRET_REDACTED`` and context ``{"marker": "[REDACTED]"}``.
+
+    The function is strictly name-only: it performs no open, lstat, stat,
+    resolve, read, hash, or digest of any kind.  No secret value, path
+    content, file byte, or digest ever enters the record — only the
+    ``[REDACTED]`` marker and non-secret classification metadata.
+    """
+    # 1. Explicit override precedence (design Leaf 04).  Exact bool
+    #    identity: only real True/False booleans override, never truthy
+    #    lookalikes, and False refuses even marker and .env names.
+    if override is False:
+        return {"secret_like": False, "markers": (), "refusal": None}
+
+    # 2. Name-only heuristic on the lowercased basename.  The input is
+    #    already normalized, so the final component is the basename and
+    #    no filesystem or path-policy work is needed.  The .env family is
+    #    fail-closed: ``.env`` itself, any dotenv variant whose name
+    #    starts with ``.env`` (``.env.local``), and any name ending in
+    #    ``.env`` (``prod.env``).
+    lowered = relative_path.rsplit("/", 1)[-1].lower()
+    markers = tuple(
+        marker for marker in _SECRET_NAME_MARKERS if marker in lowered
+    )
+    env_named = lowered.startswith(".env") or lowered.endswith(".env")
+    if override is True or env_named or markers:
+        return _secret_like_record(markers)
+    return {"secret_like": False, "markers": (), "refusal": None}
