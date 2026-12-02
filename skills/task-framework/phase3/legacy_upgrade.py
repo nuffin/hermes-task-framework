@@ -59,6 +59,18 @@ Leaf 06 — ``scan_input_lstat``
     reason code owned here is ``INPUT_UNREADABLE`` for any
     ``scandir``/``lstat``/``readlink``/digest-read ``OSError`` during
     the walk.
+
+Leaf 07 — ``precheck_regular_source``
+    Read-only lstat/no-follow readiness precheck of exactly one
+    validated ``SourceSpec`` for capture: the final path component is
+    routed as ``"regular"`` (real regular file, readable) or
+    ``"symlink"`` (the source itself is a link — a routing result
+    owned by Leaf 11, not a refusal), and every refusal carries
+    exactly one closed ``SOURCE_*`` code.  Ancestor components are
+    verified one by one with lstat: every non-final component must be
+    an existing non-symlink directory (``SOURCE_SYMLINK_ANCESTOR``
+    otherwise).  No source byte is ever opened, read, or digested; no
+    link text is read; no symlink is relocated; nothing is written.
 """
 from __future__ import annotations
 
@@ -204,6 +216,31 @@ _SECRET_LIKE_SCAN_NOTE = (
 
 # Streaming chunk size for the permitted digest reads (64 KiB, read-only).
 _DIGEST_CHUNK_SIZE = 65536
+
+# Leaf 07 owns the complete ``SOURCE_*`` precheck reason-code family
+# (design §2, reason-code ownership rule): missing final source,
+# unreadable lstat/access probe, non-regular non-symlink final mode,
+# and a symlinked non-final path component.  No other leaf defines or
+# emits these codes.
+SOURCE_MISSING = "SOURCE_MISSING"
+SOURCE_UNREADABLE = "SOURCE_UNREADABLE"
+SOURCE_NOT_REGULAR = "SOURCE_NOT_REGULAR"
+SOURCE_SYMLINK_ANCESTOR = "SOURCE_SYMLINK_ANCESTOR"
+
+_SOURCE_FAILURE_CODES: frozenset[str] = frozenset(
+    (
+        SOURCE_MISSING,
+        SOURCE_UNREADABLE,
+        SOURCE_NOT_REGULAR,
+        SOURCE_SYMLINK_ANCESTOR,
+    )
+)
+
+# Routing results for the final path component (design Leaf 07).
+# ``"symlink"`` routes a source symlink to Leaf 11 relocation; it is
+# never a refusal.
+_SOURCE_ROUTE_REGULAR = "regular"
+_SOURCE_ROUTE_SYMLINK = "symlink"
 
 
 def _under_excluded_prefix(normalized: str) -> bool:
@@ -1098,3 +1135,161 @@ def scan_input_lstat(
         None,
         True,
     )
+
+
+def precheck_regular_source(
+    abs_root: Path,
+    spec: SourceSpec,
+) -> tuple[str | None, Failure | None]:
+    """Precheck exactly one validated source spec for capture readiness.
+
+    The source path is exactly ``abs_root / spec["path"]`` — never
+    resolved, never followed.  Semantics are strictly lstat/no-follow:
+
+    * ``("regular", None)`` — only when the source path exists, every
+      non-final path component is an existing non-symlink directory,
+      the final lstat mode is a regular file, and
+      ``os.access(source_path, os.R_OK)`` is true.
+    * ``("symlink", None)`` — when the source path itself is a
+      symlink.  This is a routing result for Leaf 11 relocation, not a
+      refusal; the link text is never read here.
+    * ``(None, Failure)`` — one closed refusal with exactly one
+      ``SOURCE_*`` code:
+
+      - ``SOURCE_MISSING`` — the final source does not exist;
+      - ``SOURCE_UNREADABLE`` — an lstat or access probe failed with
+        an ``OSError`` (permission or otherwise);
+      - ``SOURCE_NOT_REGULAR`` — the final path exists but is a
+        directory, FIFO, socket, device, or any other
+        non-regular/non-symlink mode;
+      - ``SOURCE_SYMLINK_ANCESTOR`` — a non-final path component is a
+        symlink (or an ancestor is missing or not a directory).
+
+    Ancestor components are checked one by one with lstat before the
+    final component is inspected, so a routed or accepted source is
+    reachable through real directories only.
+
+    The write boundary is none: only ``lstat`` and
+    ``os.access(R_OK)`` probes are performed.  No source byte is ever
+    opened or read, no digest is computed, no link text is read, no
+    symlink is relocated, and nothing is captured, generated, or
+    written.  Path resolution operations that follow symlinks
+    (``Path.resolve``, ``realpath``, ``stat``, ``Path.exists``) are
+    never used.
+    """
+    # 0. ``abs_root`` must be a usable path value; a non-path root can
+    #    never be probed, which fails closed as unreadable.
+    try:
+        root = Path(os.fspath(abs_root))
+    except (TypeError, ValueError):
+        return None, _failure(
+            SOURCE_UNREADABLE,
+            "abs_root is not a usable path value",
+            {"abs_root_type": type(abs_root).__name__},
+        )
+
+    # The spec is already validated by Leaf 03; its path is a plain
+    # normalized task-root-relative string.  Read it exactly once and
+    # fail closed when it is not a usable relative path string.
+    rel = spec.get("path") if isinstance(spec, Mapping) else None
+    if not isinstance(rel, str) or not rel:
+        return None, _failure(
+            SOURCE_UNREADABLE,
+            "source spec does not carry a usable relative path",
+            {"path": rel if isinstance(rel, str) else None},
+        )
+    parts = rel.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None, _failure(
+            SOURCE_UNREADABLE,
+            "source spec path is not a normalized relative path",
+            {"path": rel},
+        )
+
+    # 1. Ancestor precheck (lstat, no follow): every non-final
+    #    component must be an existing non-symlink directory.
+    current = root
+    for component in parts[:-1]:
+        current = current / component
+        try:
+            component_mode = os.lstat(current).st_mode
+        except FileNotFoundError:
+            return None, _failure(
+                SOURCE_MISSING,
+                "a parent directory of the source does not exist",
+                {"path": rel, "missing_parent": str(current)},
+            )
+        except (OSError, ValueError) as original:
+            return None, _failure(
+                SOURCE_UNREADABLE,
+                "a parent directory of the source cannot be inspected",
+                {
+                    "path": rel,
+                    "parent": str(current),
+                    "reason": str(original),
+                },
+            )
+        if stat.S_ISLNK(component_mode):
+            return None, _failure(
+                SOURCE_SYMLINK_ANCESTOR,
+                "a parent component of the source path is a symlink",
+                {"path": rel, "symlink_ancestor": str(current)},
+            )
+        if not stat.S_ISDIR(component_mode):
+            return None, _failure(
+                SOURCE_MISSING,
+                "a parent component of the source path is not a directory",
+                {"path": rel, "parent": str(current)},
+            )
+
+    # 2. Final lstat: exists, inspectable, and routed by mode.
+    source_path = current / parts[-1]
+    try:
+        source_mode = os.lstat(source_path).st_mode
+    except FileNotFoundError:
+        return None, _failure(
+            SOURCE_MISSING,
+            "source does not exist",
+            {"path": rel},
+        )
+    except (OSError, ValueError) as original:
+        return None, _failure(
+            SOURCE_UNREADABLE,
+            "source cannot be inspected",
+            {"path": rel, "reason": str(original)},
+        )
+
+    # 2a. A source symlink is a routing result, not a refusal.  The
+    #     link text is never read here (Leaf 11 owns relocation).
+    if stat.S_ISLNK(source_mode):
+        return _SOURCE_ROUTE_SYMLINK, None
+
+    # 2b. Anything that is neither regular nor a symlink refuses.
+    if not stat.S_ISREG(source_mode):
+        return None, _failure(
+            SOURCE_NOT_REGULAR,
+            "source is not a regular file",
+            {
+                "path": rel,
+                "mode_type": stat.S_IFMT(source_mode),
+            },
+        )
+
+    # 3. Readability probe (access, never open).  ``os.access`` can
+    #    only raise for a non-path argument; guard it anyway so the
+    #    failure stays closed.
+    try:
+        readable = os.access(source_path, os.R_OK)
+    except (OSError, ValueError, TypeError) as original:
+        return None, _failure(
+            SOURCE_UNREADABLE,
+            "source readability probe failed",
+            {"path": rel, "reason": str(original)},
+        )
+    if not readable:
+        return None, _failure(
+            SOURCE_UNREADABLE,
+            "source is not readable",
+            {"path": rel},
+        )
+    return _SOURCE_ROUTE_REGULAR, None

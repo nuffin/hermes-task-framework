@@ -1,7 +1,7 @@
 """Leaf tests for the legacy upgrade source-capture function split.
 
 Each leaf of the source-capture design owns one section of this file.
-This commit carries the Leaf 01 through Leaf 05 sections.
+This commit carries the Leaf 01 through Leaf 07 sections.
 """
 from __future__ import annotations
 
@@ -2033,3 +2033,418 @@ def test_leaf06_private_scan_error_is_closed_private_exception(tmp_path):
     assert isinstance(error.original, OSError)
     # Private, closed shape: exactly path and original attributes.
     assert vars(error) == {"path": inp / "f.txt", "original": error.original}
+
+
+# Leaf 07 — precheck_regular_source
+
+_SOURCE_CODES = frozenset(
+    {
+        "SOURCE_MISSING",
+        "SOURCE_UNREADABLE",
+        "SOURCE_NOT_REGULAR",
+        "SOURCE_SYMLINK_ANCESTOR",
+    }
+)
+
+precheck_regular_source = legacy_upgrade.precheck_regular_source
+
+
+def _spec(path: str) -> dict:
+    """One minimal validated SourceSpec for the given relative path."""
+    return {
+        "path": path,
+        "category": "task-document",
+        "reason": None,
+        "secret_like": None,
+    }
+
+
+def _assert_source_failure(failure, code: str) -> None:
+    assert isinstance(failure, dict)
+    assert set(failure) == {"code", "message", "context"}
+    assert failure["code"] == code
+    assert code in _SOURCE_CODES
+    assert isinstance(failure["message"], str) and failure["message"]
+    assert failure["context"] is None or isinstance(failure["context"], dict)
+
+
+def test_leaf07_readable_regular_source_returns_regular(tmp_path):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "TASK.md").write_text("body", encoding="utf-8")
+    route, failure = precheck_regular_source(tmp_path, _spec("docs/TASK.md"))
+    assert failure is None
+    assert route == "regular"
+
+
+def test_leaf07_top_level_regular_source_returns_regular(tmp_path):
+    (tmp_path / "TASK.md").write_text("body", encoding="utf-8")
+    route, failure = precheck_regular_source(tmp_path, _spec("TASK.md"))
+    assert failure is None
+    assert route == "regular"
+
+
+def test_leaf07_deeply_nested_regular_source_returns_regular(tmp_path):
+    nested = tmp_path / "a" / "b" / "c"
+    nested.mkdir(parents=True)
+    (nested / "leaf.md").write_text("leaf", encoding="utf-8")
+    route, failure = precheck_regular_source(
+        tmp_path, _spec("a/b/c/leaf.md")
+    )
+    assert failure is None
+    assert route == "regular"
+
+
+def test_leaf07_missing_source_refuses_source_missing(tmp_path):
+    (tmp_path / "docs").mkdir()
+    route, failure = precheck_regular_source(tmp_path, _spec("docs/nope.md"))
+    assert route is None
+    assert failure is not None
+    _assert_source_failure(failure, "SOURCE_MISSING")
+
+
+def test_leaf07_missing_parent_directory_refuses_source_missing(tmp_path):
+    route, failure = precheck_regular_source(tmp_path, _spec("no/such/file.md"))
+    assert route is None
+    assert failure is not None
+    _assert_source_failure(failure, "SOURCE_MISSING")
+
+
+def test_leaf07_directory_source_refuses_source_not_regular(tmp_path):
+    (tmp_path / "adir").mkdir()
+    route, failure = precheck_regular_source(tmp_path, _spec("adir"))
+    assert route is None
+    assert failure is not None
+    _assert_source_failure(failure, "SOURCE_NOT_REGULAR")
+
+
+def test_leaf07_fifo_source_refuses_source_not_regular(tmp_path):
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("platform cannot create a FIFO fixture for this precheck")
+    os.mkfifo(tmp_path / "pipe")
+    route, failure = precheck_regular_source(tmp_path, _spec("pipe"))
+    assert route is None
+    assert failure is not None
+    _assert_source_failure(failure, "SOURCE_NOT_REGULAR")
+
+
+def test_leaf07_non_regular_ancestor_file_refuses_source_missing(tmp_path):
+    # A file where a directory component should be: the final source
+    # cannot exist beneath it.
+    (tmp_path / "plain.txt").write_text("x", encoding="utf-8")
+    route, failure = precheck_regular_source(
+        tmp_path, _spec("plain.txt/below.md")
+    )
+    assert route is None
+    assert failure is not None
+    _assert_source_failure(failure, "SOURCE_MISSING")
+
+
+def test_leaf07_source_symlink_routes_symlink_without_refusal(tmp_path):
+    target = tmp_path / "real.md"
+    target.write_text("real", encoding="utf-8")
+    os.symlink("real.md", tmp_path / "link.md")
+    route, failure = precheck_regular_source(tmp_path, _spec("link.md"))
+    assert failure is None
+    assert route == "symlink"
+
+
+def test_leaf07_dangling_source_symlink_routes_symlink(tmp_path):
+    # The link itself is the source: routing happens without any
+    # resolution or existence check of the target.
+    os.symlink("does/not/exist", tmp_path / "dangling.md")
+    route, failure = precheck_regular_source(tmp_path, _spec("dangling.md"))
+    assert failure is None
+    assert route == "symlink"
+
+
+def test_leaf07_source_symlink_does_not_read_link_text(tmp_path, monkeypatch):
+    target = tmp_path / "real.md"
+    target.write_text("real", encoding="utf-8")
+    os.symlink("real.md", tmp_path / "link.md")
+    readlink_calls: list[str] = []
+    real_readlink = os.readlink
+
+    def watched_readlink(path, *args, **kwargs):
+        readlink_calls.append(os.fspath(path))
+        return real_readlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "readlink", watched_readlink)
+    route, failure = precheck_regular_source(tmp_path, _spec("link.md"))
+    assert failure is None
+    assert route == "symlink"
+    assert readlink_calls == []
+
+
+def test_leaf07_symlink_ancestor_refuses_source_symlink_ancestor(tmp_path):
+    real_dir = tmp_path / "real-dir"
+    (real_dir / "inner").mkdir(parents=True)
+    (real_dir / "inner" / "file.md").write_text("x", encoding="utf-8")
+    os.symlink(real_dir, tmp_path / "link-dir")
+    route, failure = precheck_regular_source(
+        tmp_path, _spec("link-dir/inner/file.md")
+    )
+    assert route is None
+    assert failure is not None
+    _assert_source_failure(failure, "SOURCE_SYMLINK_ANCESTOR")
+
+
+def test_leaf07_deep_symlink_ancestor_refuses(tmp_path):
+    real_dir = tmp_path / "real-tree"
+    (real_dir / "a" / "b").mkdir(parents=True)
+    os.symlink(real_dir / "a", tmp_path / "a-link")
+    route, failure = precheck_regular_source(
+        tmp_path, _spec("a-link/b/c.md")
+    )
+    assert route is None
+    assert failure is not None
+    _assert_source_failure(failure, "SOURCE_SYMLINK_ANCESTOR")
+
+
+def test_leaf07_symlink_ancestor_checked_before_final_component(tmp_path):
+    # Even a dangling final component under a symlinked parent must
+    # report the ancestor, not SOURCE_MISSING.
+    real_dir = tmp_path / "real-dir"
+    real_dir.mkdir(parents=True)
+    os.symlink(real_dir, tmp_path / "link-dir")
+    route, failure = precheck_regular_source(
+        tmp_path, _spec("link-dir/absent.md")
+    )
+    assert route is None
+    assert failure is not None
+    _assert_source_failure(failure, "SOURCE_SYMLINK_ANCESTOR")
+
+
+def test_leaf07_regular_under_real_directories_not_link_ancestors(tmp_path):
+    # A directory named like a link but real passes; only actual
+    # symlinked ancestors refuse.
+    (tmp_path / "pkg" / "nested").mkdir(parents=True)
+    (tmp_path / "pkg" / "nested" / "f.md").write_text("f", encoding="utf-8")
+    route, failure = precheck_regular_source(
+        tmp_path, _spec("pkg/nested/f.md")
+    )
+    assert failure is None
+    assert route == "regular"
+
+
+def test_leaf07_unreadable_lstat_probe_refuses_source_unreadable(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "f.md").write_text("x", encoding="utf-8")
+    real_lstat = os.lstat
+    blocked = os.fspath(tmp_path / "f.md")
+
+    def failing_lstat(path, *args, **kwargs):
+        if os.fspath(path) == blocked:
+            raise PermissionError("simulated lstat failure")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", failing_lstat)
+    route, failure = precheck_regular_source(tmp_path, _spec("f.md"))
+    assert route is None
+    assert failure is not None
+    _assert_source_failure(failure, "SOURCE_UNREADABLE")
+
+
+def test_leaf07_unreadable_parent_lstat_refuses_source_unreadable(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "d").mkdir()
+    (tmp_path / "d" / "f.md").write_text("x", encoding="utf-8")
+    real_lstat = os.lstat
+    blocked = os.fspath(tmp_path / "d")
+
+    def failing_lstat(path, *args, **kwargs):
+        if os.fspath(path) == blocked:
+            raise PermissionError("simulated parent lstat failure")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", failing_lstat)
+    route, failure = precheck_regular_source(tmp_path, _spec("d/f.md"))
+    assert route is None
+    assert failure is not None
+    _assert_source_failure(failure, "SOURCE_UNREADABLE")
+
+
+def test_leaf07_unreadable_access_probe_refuses_source_unreadable(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "f.md").write_text("x", encoding="utf-8")
+    monkeypatch.setattr(os, "access", lambda *a, **k: False)
+    route, failure = precheck_regular_source(tmp_path, _spec("f.md"))
+    assert route is None
+    assert failure is not None
+    _assert_source_failure(failure, "SOURCE_UNREADABLE")
+
+
+@pytest.mark.skipif(
+    os.name != "posix",
+    reason="POSIX permission bits are needed for a real unreadable fixture",
+)
+def test_leaf07_unreadable_permissions_refuse_source_unreadable(
+    tmp_path,
+):
+    if os.geteuid() == 0:
+        pytest.skip("root bypasses permission checks; simulated probe covers it")
+    secret_dir = tmp_path / "locked"
+    secret_dir.mkdir()
+    locked = secret_dir / "f.md"
+    locked.write_text("x", encoding="utf-8")
+    os.chmod(secret_dir, 0o000)
+    try:
+        # A source under a directory we cannot search: os.access fails.
+        route, failure = precheck_regular_source(tmp_path, _spec("locked/f.md"))
+        assert route is None
+        assert failure is not None
+        assert failure["code"] == "SOURCE_UNREADABLE"
+    finally:
+        os.chmod(secret_dir, 0o755)
+
+
+def test_leaf07_every_refusal_returns_no_route_and_closed_failure(tmp_path):
+    (tmp_path / "dirsrc").mkdir()
+    real_dir = tmp_path / "real-dir"
+    real_dir.mkdir()
+    os.symlink(real_dir, tmp_path / "link-dir")
+    (tmp_path / "gone.md").write_text("x", encoding="utf-8")
+    os.unlink(tmp_path / "gone.md")
+    refusals = (
+        ("missing.md", "SOURCE_MISSING"),
+        ("dirsrc", "SOURCE_NOT_REGULAR"),
+        ("link-dir/x.md", "SOURCE_SYMLINK_ANCESTOR"),
+    )
+    for path, code in refusals:
+        route, failure = precheck_regular_source(tmp_path, _spec(path))
+        assert route is None, f"{code}: expected no route"
+        assert failure is not None
+        _assert_source_failure(failure, code)
+    assert set(
+        failure["code"] for failure in (
+            precheck_regular_source(tmp_path, _spec(p))[1]
+            for p, _ in refusals
+        )
+    ) <= _SOURCE_CODES
+
+
+def test_leaf07_no_source_bytes_opened_or_read(tmp_path, monkeypatch):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "TASK.md").write_text("body", encoding="utf-8")
+    target = tmp_path / "real.md"
+    target.write_text("real", encoding="utf-8")
+    os.symlink("real.md", tmp_path / "link.md")
+    open_calls: list[str] = []
+    real_open = open
+
+    def guarded_open(file, mode="r", *args, **kwargs):
+        open_calls.append(os.fspath(file))
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", guarded_open)
+    for path in ("docs/TASK.md", "link.md"):
+        route, failure = precheck_regular_source(tmp_path, _spec(path))
+        assert failure is None
+    # Nothing was ever opened: no read, no digest, no link text.
+    assert open_calls == []
+    # Bytes of the source never entered any result.
+    route, failure = precheck_regular_source(tmp_path, _spec("docs/TASK.md"))
+    assert "body" not in repr(route)
+
+
+def test_leaf07_no_write_capable_operation_called(tmp_path, monkeypatch):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "TASK.md").write_text("body", encoding="utf-8")
+    os.symlink("real.md", tmp_path / "link.md")
+    (tmp_path / "dirsrc").mkdir()
+    calls: list[str] = []
+    for target in (
+        "os.mkdir",
+        "os.makedirs",
+        "os.rename",
+        "os.replace",
+        "os.symlink",
+        "os.link",
+        "os.unlink",
+        "os.remove",
+        "os.rmdir",
+        "os.chmod",
+        "os.chown",
+        "os.utime",
+        "os.truncate",
+        "os.path.realpath",
+        "pathlib.Path.resolve",
+        "pathlib.Path.chmod",
+        "pathlib.Path.write_text",
+        "pathlib.Path.write_bytes",
+        "pathlib.Path.unlink",
+        "pathlib.Path.rename",
+        "pathlib.Path.replace",
+        "pathlib.Path.touch",
+    ):
+        monkeypatch.setattr(
+            target,
+            lambda *args, _target=target, **kwargs: calls.append(_target),
+            raising=False,
+        )
+    real_open = open
+
+    def guarded_open(file, mode="r", *args, **kwargs):
+        if any(flag in str(mode) for flag in ("w", "a", "x", "+")):
+            calls.append("builtins.open:write")
+            raise AssertionError(f"write-mode open forbidden: {file}")
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", guarded_open)
+    cases = (
+        "docs/TASK.md",
+        "link.md",
+        "missing.md",
+        "dirsrc",
+    )
+    for path in cases:
+        route, failure = precheck_regular_source(tmp_path, _spec(path))
+        assert (route is None) != (failure is None)
+    assert calls == []
+
+
+def test_leaf07_symlink_source_tree_unchanged(tmp_path):
+    target = tmp_path / "real.md"
+    target.write_text("real", encoding="utf-8")
+    os.symlink("real.md", tmp_path / "link.md")
+    before = _snapshot_tree(tmp_path)
+    route, failure = precheck_regular_source(tmp_path, _spec("link.md"))
+    assert failure is None
+    assert route == "symlink"
+    assert _snapshot_tree(tmp_path) == before
+    # The link was not relocated or rewritten.
+    assert os.readlink(tmp_path / "link.md") == "real.md"
+
+
+def test_leaf07_unusable_abs_root_fails_closed(tmp_path):
+    for root in (12, object()):
+        route, failure = precheck_regular_source(root, _spec("f.md"))
+        assert route is None
+        assert failure is not None
+        _assert_source_failure(failure, "SOURCE_UNREADABLE")
+
+
+def test_leaf07_reason_code_family_is_closed():
+    assert legacy_upgrade.SOURCE_MISSING == "SOURCE_MISSING"
+    assert legacy_upgrade.SOURCE_UNREADABLE == "SOURCE_UNREADABLE"
+    assert legacy_upgrade.SOURCE_NOT_REGULAR == "SOURCE_NOT_REGULAR"
+    assert legacy_upgrade.SOURCE_SYMLINK_ANCESTOR == "SOURCE_SYMLINK_ANCESTOR"
+    assert legacy_upgrade._SOURCE_FAILURE_CODES == _SOURCE_CODES
+    assert legacy_upgrade._SOURCE_ROUTE_REGULAR == "regular"
+    assert legacy_upgrade._SOURCE_ROUTE_SYMLINK == "symlink"
+
+
+def test_leaf07_routing_values_are_exactly_regular_or_symlink(tmp_path):
+    (tmp_path / "a.md").write_text("a", encoding="utf-8")
+    os.symlink("a.md", tmp_path / "l.md")
+    (tmp_path / "d").mkdir()
+    results = [
+        precheck_regular_source(tmp_path, _spec(p))
+        for p in ("a.md", "l.md", "d", "nope.md")
+    ]
+    for route, failure in results:
+        assert (route is None) != (failure is None)
+        if route is not None:
+            assert route in ("regular", "symlink")
