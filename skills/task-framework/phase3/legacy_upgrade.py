@@ -2,7 +2,8 @@
 
 This module implements the function-level split of the legacy upgrade
 source-capture pipeline.  Each leaf of the design adds exactly one
-function to this module; this commit carries Leaf 01 through Leaf 13.
+function to this module; this commit carries Leaf 01 through Leaf 13
+plus Leaf 15 (the Leaf 14 composition lands last, per the design).
 
 Leaf 01 — ``normalize_relative_path``
     Pure normalization of exactly one caller-supplied path value into a
@@ -170,6 +171,24 @@ Leaf 13 — ``preflight_capture_plan``
     never constructed.  Every preflight refusal is a pre-generation
     refusal with an empty write set and no filesystem write of any
     kind; no generation directory is allocated here.
+
+Leaf 15 — ``readback_source_snapshot``
+    Strictly read-only verification of one completed source snapshot
+    against the closed ``SnapshotFacts`` record produced by Leaf 14:
+    manifest and path-map byte digests and JSON round-trips, every
+    captured regular file, every original source object (regular files
+    by size/digest, symlinks by literal link text), every relocated
+    stored symlink object, manifest/path-map binding coherence, and
+    ``input/`` retention in place.  The closed ``ReadbackReport``
+    carries exactly nine predicate booleans plus ``ok`` (their exact
+    conjunction).  The single reason code owned here is
+    ``READBACK_MISMATCH``: any read error, malformed facts, missing
+    object, digest or JSON mismatch, source mutation, link mismatch,
+    missing binding, or removed input refuses with the failing
+    predicate named in the failure context.  Object inspection is
+    no-follow throughout (``lstat``/``readlink`` plus no-follow digest
+    reads); no target is ever followed, resolved, or inspected, and no
+    file is ever written, repaired, recaptured, deleted, or overwritten.
 """
 from __future__ import annotations
 
@@ -663,6 +682,57 @@ _ACTOR_REQUIRED_KEYS: tuple[str, ...] = (
 # context, no ``sys.path`` requirement at import time).
 _IDENTITY_MODULE_NAME = "task_framework_phase3_identity"
 _IDENTITY_MODULE_PATH = Path(__file__).resolve().parent / "identity.py"
+
+# Leaf 15 owns the single-member ``READBACK_MISMATCH`` reason-code family
+# (design §2, reason-code ownership rule): any read error, malformed
+# facts, missing object, digest mismatch, JSON round-trip mismatch,
+# source mutation, link mismatch, missing binding, or removed input
+# during readback verification.  No other leaf defines or emits this
+# code, and this leaf defines no other reason-code family at all.
+READBACK_MISMATCH = "READBACK_MISMATCH"
+
+_READBACK_FAILURE_CODES: frozenset[str] = frozenset((READBACK_MISMATCH,))
+
+# Closed top-level key set of the ``SnapshotFacts`` record this leaf
+# consumes (design Leaf 15): the closed record produced by Leaf 14.  A
+# mapping with any other key set is malformed facts and refuses before
+# any filesystem access.
+_SNAPSHOT_FACTS_KEYS: frozenset[str] = frozenset(
+    (
+        "generation_rel",
+        "manifest",
+        "path_map",
+        "captured_files",
+        "relocated_links",
+        "manifest_file_entries",
+        "manifest_symlink_entries",
+        "path_map_bindings",
+        "input_rel",
+        "input_present",
+    )
+)
+
+# Closed key set of each authority-file summary inside ``facts``: the
+# three-key ``{"relative_path", "digest", "record"}`` form Leaf 14
+# carries verbatim from the Leaf 10 serialization result.
+_AUTHORITY_FACT_KEYS: frozenset[str] = frozenset(
+    ("relative_path", "digest", "record")
+)
+
+# Closed ``ReadbackReport`` key set (design Leaf 15): exactly the nine
+# predicate booleans plus ``ok``, which is exactly their conjunction.
+_READBACK_PREDICATE_KEYS: tuple[str, ...] = (
+    "manifest_digest_verified",
+    "manifest_roundtrip_verified",
+    "path_map_digest_verified",
+    "path_map_roundtrip_verified",
+    "captured_files_verified",
+    "source_files_unchanged",
+    "symlink_objects_verified",
+    "path_map_coherent",
+    "input_retained_in_place",
+    "ok",
+)
 
 
 def _under_excluded_prefix(normalized: str) -> bool:
@@ -3873,3 +3943,766 @@ def preflight_capture_plan(
         "moment": moment,
     }
     return plan, None
+
+
+# Leaf 15 — readback_source_snapshot
+
+
+def _readback_mismatch(
+    predicate: str | None,
+    message: str,
+    context: dict[str, Any] | None = None,
+) -> Failure:
+    """Build this leaf's one closed ``READBACK_MISMATCH`` failure.
+
+    ``predicate`` names the failing readback predicate — one of the
+    nine closed ``ReadbackReport`` predicate names — or ``None`` when
+    the refusal happened before any predicate could be evaluated (an
+    unusable root or malformed facts).  ``write_set`` is always the
+    empty list: this leaf performs no write of any kind, for success or
+    for refusal, so no failure context may ever imply one.
+    """
+    merged: dict[str, Any] = {"failing_predicate": predicate, "write_set": []}
+    if context:
+        merged.update(context)
+    return _failure(READBACK_MISMATCH, message, merged)
+
+
+def _readback_is_normalized_rel(value: Any) -> bool:
+    """True when ``value`` is a non-empty normalized relative POSIX path.
+
+    The same closed form every other leaf enforces — no leading
+    separator, no NUL byte, no backslash, and no empty, ``.`` or
+    ``..`` component — so every path joined under the task root stays
+    inside it by construction.
+    """
+    if not isinstance(value, str) or not value:
+        return False
+    if value.startswith("/") or _NUL in value or "\\" in value:
+        return False
+    return all(part not in ("", ".", "..") for part in value.split("/"))
+
+
+def _readback_is_hex_digest(value: Any) -> bool:
+    """True when ``value`` is a 64-character lowercase hex digest."""
+    return isinstance(value, str) and bool(_SHA256_PATTERN.fullmatch(value))
+
+
+def _readback_is_sequence(value: Any) -> bool:
+    """True when ``value`` is a sequence, never a bare string/bytes."""
+    return isinstance(value, Sequence) and not isinstance(value, (str, bytes))
+
+
+def _readback_is_nonempty_str(value: Any) -> bool:
+    """True when ``value`` is a non-empty string."""
+    return isinstance(value, str) and bool(value)
+
+
+def _validate_snapshot_facts(facts: Any) -> str | None:
+    """Validate the closed ``SnapshotFacts`` record, purely in memory.
+
+    Returns ``None`` when the record carries exactly the closed shape,
+    or one bounded error description when it does not; the caller then
+    refuses with ``READBACK_MISMATCH`` before any filesystem access,
+    and no fallback report is ever constructed from malformed facts.
+    """
+    if not isinstance(facts, Mapping):
+        return "facts is not a mapping"
+    if set(facts.keys()) != _SNAPSHOT_FACTS_KEYS:
+        return "facts does not carry exactly the SnapshotFacts keys"
+    if not _readback_is_normalized_rel(facts["generation_rel"]):
+        return "generation_rel is not a normalized relative path"
+    for name in ("manifest", "path_map"):
+        summary = facts[name]
+        if not isinstance(summary, Mapping):
+            return f"{name} summary is not a mapping"
+        if set(summary.keys()) != _AUTHORITY_FACT_KEYS:
+            return f"{name} summary does not carry exactly the closed keys"
+        if not _readback_is_normalized_rel(summary["relative_path"]):
+            return f"{name} relative_path is not a normalized relative path"
+        if not _readback_is_hex_digest(summary["digest"]):
+            return (
+                f"{name} digest is not a 64-character lowercase hex digest"
+            )
+        if not isinstance(summary["record"], Mapping):
+            return f"{name} record is not a mapping"
+    if not _readback_is_sequence(facts["captured_files"]):
+        return "captured_files is not a sequence"
+    for record in facts["captured_files"]:
+        if not isinstance(record, Mapping) or set(record.keys()) != (
+            _CAPTURED_FILE_KEYS
+        ):
+            return (
+                "a captured_files record does not carry exactly the "
+                "CapturedFile keys"
+            )
+        if not _readback_is_normalized_rel(record["path"]):
+            return "a captured_files path is not a normalized relative path"
+        if not _readback_is_normalized_rel(record["stored_rel"]):
+            return (
+                "a captured_files stored_rel is not a normalized relative "
+                "path"
+            )
+        if not _readback_is_hex_digest(record["sha256"]):
+            return (
+                "a captured_files sha256 is not a 64-character lowercase "
+                "hex digest"
+            )
+        if not _readback_is_nonempty_str(record["category"]):
+            return "a captured_files category is not a non-empty string"
+        if record["reason"] is not None and not isinstance(
+            record["reason"], str
+        ):
+            return "a captured_files reason is neither a string nor None"
+        size = record["size"]
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+            return "a captured_files size is not a non-negative int"
+    if not _readback_is_sequence(facts["relocated_links"]):
+        return "relocated_links is not a sequence"
+    for record in facts["relocated_links"]:
+        if not isinstance(record, Mapping) or set(record.keys()) != (
+            _RELOCATED_LINK_KEYS
+        ):
+            return (
+                "a relocated_links record does not carry exactly the "
+                "RelocatedLink keys"
+            )
+        fields = (
+            "path",
+            "category",
+            "original_link_text",
+            "relocated_link_text",
+            "stored_rel",
+        )
+        for field in fields:
+            if not _readback_is_nonempty_str(record[field]):
+                return f"a relocated_links {field} is not a non-empty string"
+        if record["link_kind"] not in (_LINK_KIND_RELATIVE, _LINK_KIND_ABSOLUTE):
+            return (
+                "a relocated_links link_kind is neither 'relative' nor "
+                "'absolute'"
+            )
+        if not _readback_is_normalized_rel(record["path"]):
+            return "a relocated_links path is not a normalized relative path"
+        if not _readback_is_normalized_rel(record["stored_rel"]):
+            return (
+                "a relocated_links stored_rel is not a normalized relative "
+                "path"
+            )
+    if not _readback_is_sequence(facts["manifest_file_entries"]):
+        return "manifest_file_entries is not a sequence"
+    for entry in facts["manifest_file_entries"]:
+        if not isinstance(entry, Mapping) or set(entry.keys()) != set(
+            _MANIFEST_FILE_ENTRY_KEYS
+        ):
+            return (
+                "a manifest_file_entries record does not carry exactly the "
+                "closed keys"
+            )
+        if not _readback_is_nonempty_str(entry["path_map_binding"]):
+            return (
+                "a manifest file entry path_map_binding is not a non-empty "
+                "string"
+            )
+        if not _readback_is_normalized_rel(entry["original_relative_path"]):
+            return (
+                "a manifest file entry original_relative_path is not a "
+                "normalized relative path"
+            )
+        if not _readback_is_normalized_rel(entry["stored_relative_path"]):
+            return (
+                "a manifest file entry stored_relative_path is not a "
+                "normalized relative path"
+            )
+        if not _readback_is_hex_digest(entry["sha256"]):
+            return (
+                "a manifest file entry sha256 is not a 64-character "
+                "lowercase hex digest"
+            )
+        if entry["file_type"] != "regular":
+            return "a manifest file entry file_type is not 'regular'"
+    if not _readback_is_sequence(facts["manifest_symlink_entries"]):
+        return "manifest_symlink_entries is not a sequence"
+    for entry in facts["manifest_symlink_entries"]:
+        if not isinstance(entry, Mapping) or set(entry.keys()) != set(
+            _SYMLINK_MANIFEST_ENTRY_KEYS
+        ):
+            return (
+                "a manifest_symlink_entries record does not carry exactly "
+                "the closed keys"
+            )
+        if not _readback_is_nonempty_str(entry["path_map_binding"]):
+            return (
+                "a manifest symlink entry path_map_binding is not a "
+                "non-empty string"
+            )
+        if not _readback_is_normalized_rel(entry["link_object_path"]):
+            return (
+                "a manifest symlink entry link_object_path is not a "
+                "normalized relative path"
+            )
+        if not _readback_is_normalized_rel(entry["stored_relative_path"]):
+            return (
+                "a manifest symlink entry stored_relative_path is not a "
+                "normalized relative path"
+            )
+        if not _readback_is_nonempty_str(entry["relocated_link_text"]):
+            return (
+                "a manifest symlink entry relocated_link_text is not a "
+                "non-empty string"
+            )
+        if entry["link_kind"] not in (_LINK_KIND_RELATIVE, _LINK_KIND_ABSOLUTE):
+            return (
+                "a manifest symlink entry link_kind is neither 'relative' "
+                "nor 'absolute'"
+            )
+    if not _readback_is_sequence(facts["path_map_bindings"]):
+        return "path_map_bindings is not a sequence"
+    for binding in facts["path_map_bindings"]:
+        if not isinstance(binding, Mapping):
+            return "a path_map_bindings record is not a mapping"
+        keys = set(binding.keys())
+        if keys == set(_PATH_MAP_BINDING_KEYS):
+            if binding["object_kind"] != "regular":
+                return "a regular path-map binding object_kind is not 'regular'"
+            if not _readback_is_hex_digest(binding["sha256"]):
+                return (
+                    "a regular path-map binding sha256 is not a "
+                    "64-character lowercase hex digest"
+                )
+        elif keys == set(_SYMLINK_PATH_MAP_BINDING_KEYS):
+            if binding["object_kind"] != "symlink":
+                return "a symlink path-map binding object_kind is not 'symlink'"
+            if not _readback_is_nonempty_str(binding["relocated_link_text"]):
+                return (
+                    "a symlink path-map binding relocated_link_text is not "
+                    "a non-empty string"
+                )
+        else:
+            return (
+                "a path_map_bindings record does not carry exactly a closed "
+                "binding key set"
+            )
+        if not _readback_is_nonempty_str(binding["binding_id"]):
+            return "a path_map_bindings binding_id is not a non-empty string"
+        if not _readback_is_normalized_rel(binding["original_relative_path"]):
+            return (
+                "a path_map_bindings original_relative_path is not a "
+                "normalized relative path"
+            )
+        if not _readback_is_normalized_rel(binding["stored_relative_path"]):
+            return (
+                "a path_map_bindings stored_relative_path is not a "
+                "normalized relative path"
+            )
+    if not _readback_is_normalized_rel(facts["input_rel"]):
+        return "input_rel is not a normalized relative path"
+    if not isinstance(facts["input_present"], bool):
+        return "input_present is not a bool"
+    return None
+
+
+def _readback_read_regular(path: Path) -> tuple[bytes | None, str | None]:
+    """Read one object's bytes as a regular file, strictly no-follow.
+
+    Returns ``(bytes, None)`` only when the object lstats as a regular
+    file, opens through a no-follow descriptor, and matches that same
+    lstat identity after opening; otherwise ``(None, reason)`` with a
+    bounded reason string.  Never writes, never follows a symlink final
+    component, and never opens a non-regular object (a symlink, FIFO,
+    or missing object fails at the lstat step before any open).
+    """
+    try:
+        inspected = os.lstat(path)
+    except (OSError, ValueError) as original:
+        return None, f"lstat: {original}"
+    if not stat.S_ISREG(inspected.st_mode):
+        return None, "object is not a regular file"
+    try:
+        fd = os.open(path, _OPEN_READ_NOFOLLOW_FLAGS)
+    except (OSError, ValueError) as original:
+        return None, f"open: {original}"
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode) or (
+            opened.st_dev,
+            opened.st_ino,
+        ) != (inspected.st_dev, inspected.st_ino):
+            return None, "opened object is not the inspected regular file"
+        return _all_bytes(fd), None
+    except OSError as original:
+        return None, f"read: {original}"
+    finally:
+        os.close(fd)
+
+
+def _readback_authority(
+    root: Path,
+    summary: Mapping[str, Any],
+    digest_predicate: str,
+    roundtrip_predicate: str,
+) -> tuple[bool, bool, Failure | None]:
+    """Verify one authority file's byte digest and JSON round-trip.
+
+    Reads the stored bytes no-follow, requires their SHA-256 to equal
+    ``summary["digest"]`` (the ``digest_predicate``), and requires
+    ``json.loads`` of those bytes to equal ``summary["record"]`` (the
+    ``roundtrip_predicate``).  Returns ``(True, True, None)`` when both
+    hold; any read error or digest mismatch fails the digest predicate,
+    and any parse failure or round-trip mismatch fails the round-trip
+    predicate.  Never repairs, rewrites, or deletes the stored file.
+    """
+    relative_path = summary["relative_path"]
+    stored_bytes, error = _readback_read_regular(root / relative_path)
+    if stored_bytes is None:
+        return False, False, _readback_mismatch(
+            digest_predicate,
+            f"readback predicate {digest_predicate} failed: "
+            f"authority bytes could not be read ({error})",
+            {"relative_path": relative_path, "reason": error},
+        )
+    stored_digest = hashlib.sha256(stored_bytes).hexdigest()
+    if stored_digest != summary["digest"]:
+        return False, False, _readback_mismatch(
+            digest_predicate,
+            f"readback predicate {digest_predicate} failed: "
+            "stored digest does not equal the recorded digest",
+            {
+                "relative_path": relative_path,
+                "recorded_sha256": summary["digest"],
+                "stored_sha256": stored_digest,
+            },
+        )
+    try:
+        parsed = json.loads(stored_bytes)
+    except (UnicodeDecodeError, ValueError) as original:
+        return True, False, _readback_mismatch(
+            roundtrip_predicate,
+            f"readback predicate {roundtrip_predicate} failed: "
+            f"stored bytes are not parseable JSON ({original})",
+            {"relative_path": relative_path, "reason": str(original)},
+        )
+    if not _mapping_equal(parsed, summary["record"]):
+        return True, False, _readback_mismatch(
+            roundtrip_predicate,
+            f"readback predicate {roundtrip_predicate} failed: "
+            "parsed JSON does not equal the recorded mapping",
+            {"relative_path": relative_path},
+        )
+    return True, True, None
+
+
+def readback_source_snapshot(
+    abs_root: Path,
+    facts: Mapping[str, Any],
+) -> tuple[dict[str, Any] | None, Failure | None]:
+    """Verify one completed source snapshot, strictly read-only.
+
+    Input: ``abs_root`` — the authorized task root the snapshot lives
+    under — and ``facts`` — the closed ``SnapshotFacts`` record produced
+    by Leaf 14: ``{"generation_rel": str, "manifest": {"relative_path":
+    str, "digest": str, "record": Mapping}, "path_map": {…same shape…},
+    "captured_files": Sequence[CapturedFile], "relocated_links":
+    Sequence[RelocatedLink], "manifest_file_entries":
+    Sequence[Mapping], "manifest_symlink_entries": Sequence[Mapping],
+    "path_map_bindings": Sequence[Mapping], "input_rel": str,
+    "input_present": bool}``.  Malformed facts (or an unusable root)
+    refuse before any filesystem access; no fallback report that
+    claims success is ever constructed.
+
+    On success the return is ``(report, None)`` where ``report`` is the
+    closed ``ReadbackReport`` with exactly these ten keys:
+    ``manifest_digest_verified``, ``manifest_roundtrip_verified``,
+    ``path_map_digest_verified``, ``path_map_roundtrip_verified``,
+    ``captured_files_verified``, ``source_files_unchanged``,
+    ``symlink_objects_verified``, ``path_map_coherent``,
+    ``input_retained_in_place``, and ``ok`` — where ``ok`` is exactly
+    the conjunction of the nine predicates, all ``True`` on success.
+
+    On refusal the return is ``(None, Failure)`` with exactly one code,
+    this leaf's single-member family ``READBACK_MISMATCH``: any read
+    error, missing object, digest mismatch, JSON round-trip mismatch,
+    source mutation, link-text mismatch, missing binding, or removed
+    input directory — with the failing predicate named in both the
+    message and ``context["failing_predicate"]``.  Nothing is ever
+    repaired, recaptured, deleted, overwritten, or written, and the
+    mismatch is never translated to another family.
+
+    The predicates, evaluated in this closed order:
+
+    1. ``manifest_digest_verified`` — the SHA-256 of the stored
+       ``source-manifest.json`` bytes equals the recorded digest;
+    2. ``manifest_roundtrip_verified`` — ``json.loads`` of those bytes
+       equals the recorded manifest mapping;
+    3. ``path_map_digest_verified`` and 4.
+       ``path_map_roundtrip_verified`` — the same two checks for
+       ``path-map.json``;
+    5. ``captured_files_verified`` — every ``CapturedFile`` stored path
+       lstats S_ISREG, its byte digest equals the captured digest, and
+       the corresponding manifest file entry agrees on digest and
+       stored path;
+    6. ``source_files_unchanged`` — every original regular source
+       remains regular with unchanged size/digest, and every original
+       symlink remains a symlink with unchanged literal link text;
+    7. ``symlink_objects_verified`` — every relocated stored link
+       lstats S_ISLNK and its ``readlink`` text equals the relocated
+       link text;
+    8. ``path_map_coherent`` — every manifest file/symlink entry's
+       ``path_map_binding`` resolves to exactly one binding with
+       matching stored path, digest or link text, and object kind;
+    9. ``input_retained_in_place`` — the input directory still exists
+       in place when the facts state an input was present.
+
+    The read/write boundary is closed.  Allowed reads: ``lstat`` on the
+    source, stored, authority, and input objects; ``readlink`` on the
+    source and stored symlink objects; bounded no-follow byte reads and
+    SHA-256 digest computation; JSON parsing of the two authority
+    files; in-memory comparison of facts, entries, and bindings.
+    Symlink targets are never followed, opened, stat'ed, resolved, or
+    inspected — every object is checked as the object it is.  The
+    input ``facts`` mapping is never mutated.
+    """
+    # 0. Closed input validation before any filesystem access.
+    try:
+        root = Path(os.fspath(abs_root))
+    except (TypeError, ValueError):
+        return None, _readback_mismatch(
+            None,
+            "abs_root is not a usable path value",
+            {"abs_root_type": type(abs_root).__name__},
+        )
+    root_text = os.fspath(root)
+    if _NUL in root_text:
+        return None, _readback_mismatch(None, "abs_root contains a NUL byte")
+    facts_error = _validate_snapshot_facts(facts)
+    if facts_error is not None:
+        return None, _readback_mismatch(
+            None,
+            f"snapshot facts are malformed: {facts_error}",
+            {"facts_error": facts_error},
+        )
+
+    # 1–2. Manifest byte digest and JSON round-trip.
+    (
+        manifest_digest_verified,
+        manifest_roundtrip_verified,
+        authority_failure,
+    ) = _readback_authority(
+        root,
+        facts["manifest"],
+        "manifest_digest_verified",
+        "manifest_roundtrip_verified",
+    )
+    if authority_failure is not None:
+        return None, authority_failure
+
+    # 3–4. Path-map byte digest and JSON round-trip.
+    (
+        path_map_digest_verified,
+        path_map_roundtrip_verified,
+        path_map_failure,
+    ) = _readback_authority(
+        root,
+        facts["path_map"],
+        "path_map_digest_verified",
+        "path_map_roundtrip_verified",
+    )
+    if path_map_failure is not None:
+        return None, path_map_failure
+
+    # 5. Captured regular files: stored objects are real regular files
+    #    whose digests equal both the captured record and its manifest
+    #    file entry.
+    file_entries = list(facts["manifest_file_entries"])
+    for captured_record in facts["captured_files"]:
+        original_rel = captured_record["path"]
+        matches = [
+            entry
+            for entry in file_entries
+            if entry["original_relative_path"] == original_rel
+        ]
+        if len(matches) != 1:
+            return None, _readback_mismatch(
+                "captured_files_verified",
+                "readback predicate captured_files_verified failed: "
+                "a captured file does not resolve to exactly one "
+                "manifest file entry",
+                {"path": original_rel, "matching_entries": len(matches)},
+            )
+        entry = matches[0]
+        if (
+            entry["sha256"] != captured_record["sha256"]
+            or entry["stored_relative_path"] != captured_record["stored_rel"]
+        ):
+            return None, _readback_mismatch(
+                "captured_files_verified",
+                "readback predicate captured_files_verified failed: "
+                "the manifest file entry disagrees with the captured "
+                "record",
+                {"path": original_rel},
+            )
+        stored_rel = captured_record["stored_rel"]
+        stored_bytes, stored_error = _readback_read_regular(root / stored_rel)
+        if stored_bytes is None:
+            return None, _readback_mismatch(
+                "captured_files_verified",
+                "readback predicate captured_files_verified failed: "
+                f"stored file could not be read ({stored_error})",
+                {
+                    "path": original_rel,
+                    "stored_rel": stored_rel,
+                    "reason": stored_error,
+                },
+            )
+        stored_digest = hashlib.sha256(stored_bytes).hexdigest()
+        if stored_digest != captured_record["sha256"]:
+            return None, _readback_mismatch(
+                "captured_files_verified",
+                "readback predicate captured_files_verified failed: "
+                "stored file digest does not equal the captured digest",
+                {
+                    "path": original_rel,
+                    "stored_rel": stored_rel,
+                    "recorded_sha256": captured_record["sha256"],
+                    "stored_sha256": stored_digest,
+                },
+            )
+    captured_files_verified = True
+
+    # 6. Original source objects: regular sources keep their size and
+    #    digest, symlink sources keep their literal link text.  Only the
+    #    objects are inspected — never any target they name.
+    for captured_record in facts["captured_files"]:
+        source_rel = captured_record["path"]
+        source_bytes, source_error = _readback_read_regular(
+            root / source_rel
+        )
+        if source_bytes is None:
+            return None, _readback_mismatch(
+                "source_files_unchanged",
+                "readback predicate source_files_unchanged failed: "
+                f"an original regular source could not be read "
+                f"({source_error})",
+                {"path": source_rel, "reason": source_error},
+            )
+        source_digest = hashlib.sha256(source_bytes).hexdigest()
+        if (
+            source_digest != captured_record["sha256"]
+            or len(source_bytes) != captured_record["size"]
+        ):
+            return None, _readback_mismatch(
+                "source_files_unchanged",
+                "readback predicate source_files_unchanged failed: "
+                "an original regular source changed after capture",
+                {
+                    "path": source_rel,
+                    "recorded_size": captured_record["size"],
+                    "readback_size": len(source_bytes),
+                    "recorded_sha256": captured_record["sha256"],
+                    "readback_sha256": source_digest,
+                },
+            )
+    for link_record in facts["relocated_links"]:
+        source_rel = link_record["path"]
+        source_abs = root / source_rel
+        try:
+            source_lstat = os.lstat(source_abs)
+        except (OSError, ValueError) as original:
+            return None, _readback_mismatch(
+                "source_files_unchanged",
+                "readback predicate source_files_unchanged failed: "
+                f"an original symlink could not be inspected ({original})",
+                {"path": source_rel, "reason": str(original)},
+            )
+        if not stat.S_ISLNK(source_lstat.st_mode):
+            return None, _readback_mismatch(
+                "source_files_unchanged",
+                "readback predicate source_files_unchanged failed: "
+                "an original source is no longer a symbolic link",
+                {
+                    "path": source_rel,
+                    "mode_type": stat.S_IFMT(source_lstat.st_mode),
+                },
+            )
+        try:
+            source_text = os.readlink(source_abs)
+        except (OSError, ValueError) as original:
+            return None, _readback_mismatch(
+                "source_files_unchanged",
+                "readback predicate source_files_unchanged failed: "
+                f"an original symlink text could not be read ({original})",
+                {"path": source_rel, "reason": str(original)},
+            )
+        if source_text != link_record["original_link_text"]:
+            return None, _readback_mismatch(
+                "source_files_unchanged",
+                "readback predicate source_files_unchanged failed: "
+                "an original symlink changed its literal link text",
+                {
+                    "path": source_rel,
+                    "recorded_link_text": link_record["original_link_text"],
+                    "readback_link_text": source_text,
+                },
+            )
+    source_files_unchanged = True
+
+    # 7. Relocated stored symlink objects: real links with the exact
+    #    relocated link text.
+    for link_record in facts["relocated_links"]:
+        stored_rel = link_record["stored_rel"]
+        stored_abs = root / stored_rel
+        try:
+            stored_lstat = os.lstat(stored_abs)
+        except (OSError, ValueError) as original:
+            return None, _readback_mismatch(
+                "symlink_objects_verified",
+                "readback predicate symlink_objects_verified failed: "
+                f"a stored link could not be inspected ({original})",
+                {"stored_rel": stored_rel, "reason": str(original)},
+            )
+        if not stat.S_ISLNK(stored_lstat.st_mode):
+            return None, _readback_mismatch(
+                "symlink_objects_verified",
+                "readback predicate symlink_objects_verified failed: "
+                "a stored link object is not a symbolic link",
+                {
+                    "stored_rel": stored_rel,
+                    "mode_type": stat.S_IFMT(stored_lstat.st_mode),
+                },
+            )
+        try:
+            stored_text = os.readlink(stored_abs)
+        except (OSError, ValueError) as original:
+            return None, _readback_mismatch(
+                "symlink_objects_verified",
+                "readback predicate symlink_objects_verified failed: "
+                f"a stored link text could not be read ({original})",
+                {"stored_rel": stored_rel, "reason": str(original)},
+            )
+        if stored_text != link_record["relocated_link_text"]:
+            return None, _readback_mismatch(
+                "symlink_objects_verified",
+                "readback predicate symlink_objects_verified failed: "
+                "a stored link text does not equal the relocated text",
+                {
+                    "stored_rel": stored_rel,
+                    "recorded_link_text": link_record["relocated_link_text"],
+                    "readback_link_text": stored_text,
+                },
+            )
+    symlink_objects_verified = True
+
+    # 8. Path-map coherence: every manifest entry's binding id resolves
+    #    to exactly one binding with matching stored path, digest or
+    #    link text, and object kind.
+    bindings_by_id: dict[str, list[Mapping[str, Any]]] = {}
+    for binding in facts["path_map_bindings"]:
+        bindings_by_id.setdefault(binding["binding_id"], []).append(binding)
+    for entry in file_entries:
+        binding_id = entry["path_map_binding"]
+        matches = bindings_by_id.get(binding_id, [])
+        if len(matches) != 1:
+            return None, _readback_mismatch(
+                "path_map_coherent",
+                "readback predicate path_map_coherent failed: "
+                "a manifest file entry's path_map_binding does not "
+                "resolve to exactly one path-map binding",
+                {
+                    "binding_id": binding_id,
+                    "matching_bindings": len(matches),
+                },
+            )
+        binding = matches[0]
+        if (
+            binding["object_kind"] != "regular"
+            or binding["stored_relative_path"] != entry["stored_relative_path"]
+            or binding["sha256"] != entry["sha256"]
+        ):
+            return None, _readback_mismatch(
+                "path_map_coherent",
+                "readback predicate path_map_coherent failed: "
+                "a path-map binding disagrees with its manifest file "
+                "entry",
+                {"binding_id": binding_id},
+            )
+    for entry in facts["manifest_symlink_entries"]:
+        binding_id = entry["path_map_binding"]
+        matches = bindings_by_id.get(binding_id, [])
+        if len(matches) != 1:
+            return None, _readback_mismatch(
+                "path_map_coherent",
+                "readback predicate path_map_coherent failed: "
+                "a manifest symlink entry's path_map_binding does not "
+                "resolve to exactly one path-map binding",
+                {
+                    "binding_id": binding_id,
+                    "matching_bindings": len(matches),
+                },
+            )
+        binding = matches[0]
+        if (
+            binding["object_kind"] != "symlink"
+            or binding["stored_relative_path"] != entry["stored_relative_path"]
+            or binding["relocated_link_text"] != entry["relocated_link_text"]
+        ):
+            return None, _readback_mismatch(
+                "path_map_coherent",
+                "readback predicate path_map_coherent failed: "
+                "a path-map binding disagrees with its manifest symlink "
+                "entry",
+                {"binding_id": binding_id},
+            )
+    path_map_coherent = True
+
+    # 9. Input retention: the input directory still exists in place
+    #    when the facts state an input was present; when the facts
+    #    state none was present, no retention expectation exists.
+    if facts["input_present"]:
+        input_abs = root / facts["input_rel"]
+        try:
+            input_lstat = os.lstat(input_abs)
+        except (OSError, ValueError) as original:
+            return None, _readback_mismatch(
+                "input_retained_in_place",
+                "readback predicate input_retained_in_place failed: "
+                f"the input directory could not be inspected ({original})",
+                {"input_rel": facts["input_rel"], "reason": str(original)},
+            )
+        if not stat.S_ISDIR(input_lstat.st_mode):
+            return None, _readback_mismatch(
+                "input_retained_in_place",
+                "readback predicate input_retained_in_place failed: "
+                "the input path is no longer a real directory",
+                {
+                    "input_rel": facts["input_rel"],
+                    "mode_type": stat.S_IFMT(input_lstat.st_mode),
+                },
+            )
+    input_retained_in_place = True
+
+    # 10. Closed success report: ok is exactly the conjunction of the
+    #     nine predicates (every false path already refused above).
+    ok = (
+        manifest_digest_verified
+        and manifest_roundtrip_verified
+        and path_map_digest_verified
+        and path_map_roundtrip_verified
+        and captured_files_verified
+        and source_files_unchanged
+        and symlink_objects_verified
+        and path_map_coherent
+        and input_retained_in_place
+    )
+    report: dict[str, Any] = {
+        "manifest_digest_verified": manifest_digest_verified,
+        "manifest_roundtrip_verified": manifest_roundtrip_verified,
+        "path_map_digest_verified": path_map_digest_verified,
+        "path_map_roundtrip_verified": path_map_roundtrip_verified,
+        "captured_files_verified": captured_files_verified,
+        "source_files_unchanged": source_files_unchanged,
+        "symlink_objects_verified": symlink_objects_verified,
+        "path_map_coherent": path_map_coherent,
+        "input_retained_in_place": input_retained_in_place,
+        "ok": ok,
+    }
+    return report, None

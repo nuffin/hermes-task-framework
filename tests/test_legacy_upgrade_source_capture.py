@@ -1,10 +1,12 @@
 """Leaf tests for the legacy upgrade source-capture function split.
 
 Each leaf of the source-capture design owns one section of this file.
-This commit carries the Leaf 01 through Leaf 13 sections.
+This commit carries the Leaf 01 through Leaf 13 sections plus the
+Leaf 15 section (the Leaf 14 composition lands last, per the design).
 """
 from __future__ import annotations
 
+import errno
 import importlib.util
 import json
 import os
@@ -4199,6 +4201,7 @@ def test_leaf10_only_one_public_function_added():
         "relocate_source_symlink",
         "build_symlink_manifest_entry",
         "preflight_capture_plan",
+        "readback_source_snapshot",
     }
     assert public == expected
 
@@ -4931,6 +4934,7 @@ def test_leaf11_only_one_public_function_added():
         "relocate_source_symlink",
         "build_symlink_manifest_entry",
         "preflight_capture_plan",
+        "readback_source_snapshot",
     }
     assert public == expected
 
@@ -5536,6 +5540,7 @@ def test_leaf12_only_one_public_function_added():
         "relocate_source_symlink",
         "build_symlink_manifest_entry",
         "preflight_capture_plan",
+        "readback_source_snapshot",
     }
     assert public == expected
 
@@ -6461,6 +6466,7 @@ def test_leaf13_only_one_public_function_added():
         "relocate_source_symlink",
         "build_symlink_manifest_entry",
         "preflight_capture_plan",
+        "readback_source_snapshot",
     }
     assert public == expected
 
@@ -6489,3 +6495,544 @@ def test_leaf13_stored_tails_match_leaf08_envelope_convention(tmp_path):
     assert set(plan["stored_tails"].values()) == {
         spec["path"] for spec in plan["specs"]
     }
+
+
+# Leaf 15 — readback_source_snapshot
+
+readback_source_snapshot = legacy_upgrade.readback_source_snapshot
+
+_GENERATION_REL_15 = "upgrade-source/20261202-150000"
+_INPUT_REL_15 = "input"
+
+
+def _digest_bytes(data: bytes) -> str:
+    import hashlib
+
+    return hashlib.sha256(data).hexdigest()
+
+
+def _assert_readback_failure(failure, predicate: str | None = None) -> dict:
+    """One closed READBACK_MISMATCH failure naming the failing predicate."""
+    assert isinstance(failure, dict)
+    assert set(failure) == {"code", "message", "context"}
+    assert failure["code"] == "READBACK_MISMATCH"
+    assert isinstance(failure["message"], str) and failure["message"]
+    assert isinstance(failure["context"], dict)
+    if predicate is not None:
+        assert failure["context"]["failing_predicate"] == predicate
+        assert predicate in failure["message"]
+    else:
+        assert failure["context"]["failing_predicate"] is None
+    # Read-only leaf: no failure may ever claim a write.
+    assert failure["context"]["write_set"] == []
+    return failure
+
+
+def _fixture15(tmp_path: Path) -> tuple[Path, dict[str, Any], dict[str, Path]]:
+    """Build one complete untampered snapshot fixture and its facts.
+
+    Uses the real Leaf 05/08/09/10/11/12 primitives so the facts carry
+    real bytes, real digests, and the exact closed record shapes Leaf
+    14 will one day assemble.  Returns ``(root, facts, objects)`` where
+    ``objects`` maps a few interesting paths for tampering in tests.
+    """
+    root = tmp_path
+    (root / _GENERATION_REL_15).mkdir(parents=True)
+    generation_rel = _GENERATION_REL_15
+
+    # Two regular sources (one nested) and one source symlink.
+    (root / "TASK.md").write_text("task body", encoding="utf-8")
+    (root / "docs").mkdir()
+    (root / "docs" / "brief.md").write_text("brief body", encoding="utf-8")
+    (root / "evidence").mkdir()
+    os.symlink("../TASK.md", root / "evidence" / "link.md")
+    # Input directory present in place.
+    (root / _INPUT_REL_15).mkdir()
+    (root / _INPUT_REL_15 / "data.csv").write_text("a,b\n", encoding="utf-8")
+
+    captured_files = []
+    file_entries = []
+    bindings = []
+    for index, (rel, category) in enumerate(
+        [("TASK.md", "task-document"), ("docs/brief.md", "step-brief")],
+        start=1,
+    ):
+        spec = {
+            "path": rel,
+            "category": category,
+            "reason": None,
+            "secret_like": None,
+        }
+        captured, failure = capture_regular_source_file(
+            root, spec, generation_rel
+        )
+        assert failure is None and captured is not None
+        entry, binding = build_regular_manifest_entry(
+            captured, "sm-00000001", index
+        )
+        assert entry is not None and binding is not None
+        captured_files.append(captured)
+        file_entries.append(entry)
+        bindings.append(binding)
+
+    relocated_links = []
+    symlink_entries = []
+    next_index = len(captured_files)
+    for offset, rel in enumerate(["evidence/link.md"]):
+        index = next_index + offset + 1
+        spec = {
+            "path": rel,
+            "category": "task-document",
+            "reason": None,
+            "secret_like": None,
+        }
+        link, failure = relocate_source_symlink(root, spec, generation_rel)
+        assert failure is None and link is not None
+        entry, binding = build_symlink_manifest_entry(
+            link, "sm-00000001", index
+        )
+        assert entry is not None and binding is not None
+        relocated_links.append(link)
+        symlink_entries.append(entry)
+        bindings.append(binding)
+
+    manifest = {
+        "manifest_id": "sm-00000001",
+        "schema": "task-framework/legacy-upgrade-source-manifest",
+        "schema_version": 2,
+        "capture": {"readback": {}},
+        "files": file_entries,
+        "symlinks": symlink_entries,
+    }
+    path_map = {
+        "path_map_id": "pm-00000001",
+        "schema": "task-framework/legacy-upgrade-path-map",
+        "schema_version": 2,
+        "bindings": bindings,
+    }
+    result, failure = serialize_manifest_and_path_map(
+        manifest, path_map, root, generation_rel
+    )
+    assert failure is None and result is not None
+
+    facts: dict[str, Any] = {
+        "generation_rel": generation_rel,
+        "manifest": {
+            "relative_path": f"{generation_rel}/source-manifest.json",
+            "digest": result["manifest"]["digest"],
+            "record": manifest,
+        },
+        "path_map": {
+            "relative_path": f"{generation_rel}/path-map.json",
+            "digest": result["path_map"]["digest"],
+            "record": path_map,
+        },
+        "captured_files": captured_files,
+        "relocated_links": relocated_links,
+        "manifest_file_entries": file_entries,
+        "manifest_symlink_entries": symlink_entries,
+        "path_map_bindings": bindings,
+        "input_rel": _INPUT_REL_15,
+        "input_present": True,
+    }
+    objects = {
+        "manifest": root / generation_rel / "source-manifest.json",
+        "path_map": root / generation_rel / "path-map.json",
+        "stored_file": root / captured_files[0]["stored_rel"],
+        "stored_link": root / relocated_links[0]["stored_rel"],
+        "source_file": root / "TASK.md",
+        "source_link": root / "evidence" / "link.md",
+        "input": root / _INPUT_REL_15,
+    }
+    return root, facts, objects
+
+
+def test_leaf15_all_predicates_true_on_untampered_snapshot(tmp_path):
+    root, facts, _objects = _fixture15(tmp_path)
+    report, failure = readback_source_snapshot(root, facts)
+    assert failure is None
+    assert report is not None
+    assert set(report) == set(legacy_upgrade._READBACK_PREDICATE_KEYS)
+    assert report["ok"] is True
+    for key in set(report) - {"ok"}:
+        assert report[key] is True, key
+
+
+def test_leaf15_tampered_stored_file_fails_captured_files(tmp_path):
+    root, facts, objects = _fixture15(tmp_path)
+    objects["stored_file"].write_bytes(b"tampered bytes")
+    before = _snapshot_tree(root)
+    report, failure = readback_source_snapshot(root, facts)
+    assert report is None
+    failure = _assert_readback_failure(failure, "captured_files_verified")
+    assert "stored_sha256" in failure["context"]
+    # The tampered evidence is left in place, never repaired.
+    assert _snapshot_tree(root) == before
+
+
+def test_leaf15_modified_original_source_fails_source_unchanged(tmp_path):
+    root, facts, objects = _fixture15(tmp_path)
+    objects["source_file"].write_text("mutated after capture", encoding="utf-8")
+    before = _snapshot_tree(root)
+    report, failure = readback_source_snapshot(root, facts)
+    assert report is None
+    failure = _assert_readback_failure(failure, "source_files_unchanged")
+    assert failure["context"]["readback_sha256"] != (
+        failure["context"]["recorded_sha256"]
+    )
+    assert _snapshot_tree(root) == before
+
+
+def test_leaf15_tampered_manifest_bytes_fail_manifest_digest(tmp_path):
+    root, facts, objects = _fixture15(tmp_path)
+    objects["manifest"].write_bytes(b'{"tampered": true}')
+    before = _snapshot_tree(root)
+    report, failure = readback_source_snapshot(root, facts)
+    assert report is None
+    _assert_readback_failure(failure, "manifest_digest_verified")
+    assert _snapshot_tree(root) == before
+
+
+def test_leaf15_changed_manifest_json_fails_roundtrip(tmp_path):
+    root, facts, objects = _fixture15(tmp_path)
+    # Same digest contract impossible: rewrite the record mapping with a
+    # semantic change and re-serialize so only the JSON content differs.
+    changed = dict(facts["manifest"]["record"])
+    changed["schema_version"] = 99
+    tampered_bytes = json.dumps(
+        changed, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    objects["manifest"].write_bytes(tampered_bytes)
+    facts["manifest"]["digest"] = _digest_bytes(tampered_bytes)
+    report, failure = readback_source_snapshot(root, facts)
+    assert report is None
+    _assert_readback_failure(failure, "manifest_roundtrip_verified")
+
+
+def test_leaf15_tampered_path_map_digest_fails_path_map(tmp_path):
+    root, facts, objects = _fixture15(tmp_path)
+    facts["path_map"]["digest"] = "0" * 64
+    report, failure = readback_source_snapshot(root, facts)
+    assert report is None
+    _assert_readback_failure(failure, "path_map_digest_verified")
+
+
+def test_leaf15_changed_path_map_json_fails_roundtrip(tmp_path):
+    root, facts, objects = _fixture15(tmp_path)
+    changed = dict(facts["path_map"]["record"])
+    changed["schema_version"] = 99
+    tampered_bytes = json.dumps(
+        changed, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    objects["path_map"].write_bytes(tampered_bytes)
+    facts["path_map"]["digest"] = _digest_bytes(tampered_bytes)
+    report, failure = readback_source_snapshot(root, facts)
+    assert report is None
+    _assert_readback_failure(failure, "path_map_roundtrip_verified")
+
+
+def test_leaf15_missing_binding_fails_path_map_coherent(tmp_path):
+    root, facts, _objects = _fixture15(tmp_path)
+    # Remove one binding id so a manifest entry's binding no longer
+    # resolves to exactly one binding.
+    facts["path_map_bindings"] = [
+        b for b in facts["path_map_bindings"]
+        if b["binding_id"] != facts["manifest_file_entries"][0]["path_map_binding"]
+    ]
+    report, failure = readback_source_snapshot(root, facts)
+    assert report is None
+    _assert_readback_failure(failure, "path_map_coherent")
+
+
+def test_leaf15_stored_link_text_mismatch_fails_symlink_objects(tmp_path):
+    root, facts, objects = _fixture15(tmp_path)
+    # Replace the stored link object with one pointing elsewhere.  The
+    # original on-disk object is replaced by the test itself (a write
+    # the leaf must never perform) to simulate tampering.
+    stored = objects["stored_link"]
+    stored.unlink()
+    os.symlink("elsewhere.md", stored)
+    report, failure = readback_source_snapshot(root, facts)
+    assert report is None
+    failure = _assert_readback_failure(failure, "symlink_objects_verified")
+    assert failure["context"]["readback_link_text"] == "elsewhere.md"
+
+
+def test_leaf15_source_link_text_mutation_fails_source_unchanged(tmp_path):
+    root, facts, objects = _fixture15(tmp_path)
+    source = objects["source_link"]
+    source.unlink()
+    os.symlink("../docs/brief.md", source)
+    report, failure = readback_source_snapshot(root, facts)
+    assert report is None
+    failure = _assert_readback_failure(failure, "source_files_unchanged")
+    assert failure["context"]["readback_link_text"] == "../docs/brief.md"
+
+
+def test_leaf15_removed_input_fails_input_retained(tmp_path):
+    root, facts, objects = _fixture15(tmp_path)
+    for child in objects["input"].iterdir():
+        child.unlink()
+    objects["input"].rmdir()
+    report, failure = readback_source_snapshot(root, facts)
+    assert report is None
+    _assert_readback_failure(failure, "input_retained_in_place")
+
+
+def test_leaf15_absent_input_when_facts_say_absent_is_true(tmp_path):
+    root, facts, _objects = _fixture15(tmp_path)
+    # No input-retention expectation exists when the facts state no
+    # input was present, even though an input directory physically
+    # exists (the predicate must rely on the facts, never on guessing).
+    facts["input_present"] = False
+    report, failure = readback_source_snapshot(root, facts)
+    assert failure is None
+    assert report is not None
+    assert report["input_retained_in_place"] is True
+    assert report["ok"] is True
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda f: f.pop("input_present"),
+        lambda f: f.update({"unexpected": 1}),
+        lambda f: f.update({"input_present": "yes"}),
+        lambda f: f.update({"generation_rel": "/absolute"}),
+        lambda f: f.update({"input_rel": "../escape"}),
+        lambda f: f.update({"captured_files": "TASK.md"}),
+        lambda f: f["manifest"].update({"digest": "not-a-digest"}),
+        lambda f: f["manifest"].update({"record": []}),
+        lambda f: f["path_map"].update({"relative_path": "a/../b"}),
+    ],
+)
+def test_leaf15_malformed_facts_refuse_before_filesystem(tmp_path, mutate):
+    root, facts, _objects = _fixture15(tmp_path)
+    mutate(facts)
+    report, failure = readback_source_snapshot(root, facts)
+    assert report is None
+    _assert_readback_failure(failure, None)
+
+
+def test_leaf15_non_mapping_facts_and_unusable_root_refuse(tmp_path):
+    root, _facts, _objects = _fixture15(tmp_path)
+    report, failure = readback_source_snapshot(root, [])
+    assert report is None
+    _assert_readback_failure(failure, None)
+    report, failure = readback_source_snapshot(None, {"x": 1})
+    assert report is None
+    _assert_readback_failure(failure, None)
+
+
+def test_leaf15_target_is_never_followed_or_inspected(tmp_path, monkeypatch):
+    root, facts, objects = _fixture15(tmp_path)
+    calls = _watch_target_inspection(monkeypatch)
+    report, failure = readback_source_snapshot(root, facts)
+    assert failure is None
+    assert report is not None and report["ok"] is True
+    # No target-resolution of any kind.
+    assert calls["resolve"] == []
+    assert calls["realpath"] == []
+    assert calls["getcwd"] == []
+    assert calls["stat"] == []
+    # os.stat is never called; only lstat/readlink/open on objects.
+    stored_link = os.fspath(objects["stored_link"])
+    source_link = os.fspath(objects["source_link"])
+    for path in calls["open"]:
+        assert Path(path).name not in ("TASK.md",) or path not in (
+            stored_link,
+            source_link,
+        )
+
+
+def test_leaf15_no_write_capable_operation_for_success_or_failure(
+    tmp_path, monkeypatch
+):
+    root, facts, objects = _fixture15(tmp_path)
+    calls = _watch_write_capable(monkeypatch)
+    before = _snapshot_tree(root)
+    report, failure = readback_source_snapshot(root, facts)
+    assert failure is None
+    assert report is not None and report["ok"] is True
+    assert calls == []
+    # A failing readback is equally write-free: one narrow monkeypatch
+    # makes the stored file unreadable without touching the filesystem.
+    stored = os.fspath(objects["stored_file"])
+    real_open = os.open
+
+    def denying_open(path, flags, *args, **kwargs):
+        if os.fspath(path) == stored:
+            raise PermissionError(errno.EACCES, "Permission denied", stored)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", denying_open)
+    report2, failure2 = readback_source_snapshot(root, facts)
+    assert report2 is None
+    failure2 = _assert_readback_failure(failure2, "captured_files_verified")
+    assert "Permission denied" in failure2["context"]["reason"]
+    assert calls == []
+    monkeypatch.setattr(os, "open", real_open)
+    assert _snapshot_tree(root) == before
+
+
+def test_leaf15_input_facts_are_not_mutated(tmp_path):
+    root, facts, _objects = _fixture15(tmp_path)
+    frozen = json.loads(json.dumps(facts, default=str))
+    report, failure = readback_source_snapshot(root, facts)
+    assert failure is None
+    assert report is not None
+    after = json.loads(json.dumps(facts, default=str))
+    assert after == frozen
+    # A refusal must not mutate the facts either.
+    tampered = dict(facts)
+    tampered["path_map"] = dict(facts["path_map"])
+    tampered["path_map"]["digest"] = "0" * 64
+    frozen_tampered = json.loads(json.dumps(tampered, default=str))
+    report2, failure2 = readback_source_snapshot(root, tampered)
+    assert report2 is None
+    assert json.loads(json.dumps(tampered, default=str)) == frozen_tampered
+
+
+def test_leaf15_filesystem_unchanged_for_success_and_failure(tmp_path):
+    root, facts, objects = _fixture15(tmp_path)
+    before = _snapshot_tree(root)
+    report, failure = readback_source_snapshot(root, facts)
+    assert failure is None
+    assert _snapshot_tree(root) == before
+    objects["stored_file"].write_bytes(b"tampered")
+    tampered_state = _snapshot_tree(root)
+    report2, failure2 = readback_source_snapshot(root, facts)
+    assert report2 is None
+    _assert_readback_failure(failure2, "captured_files_verified")
+    assert _snapshot_tree(root) == tampered_state
+
+
+def test_leaf15_reason_code_family_is_closed():
+    assert legacy_upgrade.READBACK_MISMATCH == "READBACK_MISMATCH"
+    assert legacy_upgrade._READBACK_FAILURE_CODES == frozenset(
+        {"READBACK_MISMATCH"}
+    )
+    assert legacy_upgrade._READBACK_PREDICATE_KEYS == (
+        "manifest_digest_verified",
+        "manifest_roundtrip_verified",
+        "path_map_digest_verified",
+        "path_map_roundtrip_verified",
+        "captured_files_verified",
+        "source_files_unchanged",
+        "symlink_objects_verified",
+        "path_map_coherent",
+        "input_retained_in_place",
+        "ok",
+    )
+    assert legacy_upgrade._SNAPSHOT_FACTS_KEYS == frozenset(
+        {
+            "generation_rel",
+            "manifest",
+            "path_map",
+            "captured_files",
+            "relocated_links",
+            "manifest_file_entries",
+            "manifest_symlink_entries",
+            "path_map_bindings",
+            "input_rel",
+            "input_present",
+        }
+    )
+
+
+def test_leaf15_empty_snapshot_with_absent_input_is_ok(tmp_path):
+    """A zero-object snapshot with no input present verifies cleanly."""
+    root = tmp_path
+    generation_rel = _GENERATION_REL_15
+    (root / generation_rel).mkdir(parents=True)
+    manifest = {
+        "manifest_id": "sm-00000002",
+        "schema": "task-framework/legacy-upgrade-source-manifest",
+        "schema_version": 2,
+        "capture": {"readback": {}},
+        "files": [],
+        "symlinks": [],
+    }
+    path_map = {
+        "path_map_id": "pm-00000002",
+        "schema": "task-framework/legacy-upgrade-path-map",
+        "schema_version": 2,
+        "bindings": [],
+    }
+    result, failure = serialize_manifest_and_path_map(
+        manifest, path_map, root, generation_rel
+    )
+    assert failure is None and result is not None
+    facts: dict[str, Any] = {
+        "generation_rel": generation_rel,
+        "manifest": {
+            "relative_path": f"{generation_rel}/source-manifest.json",
+            "digest": result["manifest"]["digest"],
+            "record": manifest,
+        },
+        "path_map": {
+            "relative_path": f"{generation_rel}/path-map.json",
+            "digest": result["path_map"]["digest"],
+            "record": path_map,
+        },
+        "captured_files": [],
+        "relocated_links": [],
+        "manifest_file_entries": [],
+        "manifest_symlink_entries": [],
+        "path_map_bindings": [],
+        "input_rel": _INPUT_REL_15,
+        "input_present": False,
+    }
+    report, failure = readback_source_snapshot(root, facts)
+    assert failure is None
+    assert report is not None
+    assert report["ok"] is True
+    assert report["input_retained_in_place"] is True
+
+
+def test_leaf15_stored_file_replaced_by_symlink_refuses(tmp_path):
+    """A stored regular file swapped for a symlink never gets followed."""
+    root, facts, objects = _fixture15(tmp_path)
+    stored = objects["stored_file"]
+    real_bytes = stored.read_bytes()
+    stored.unlink()
+    os.symlink(objects["source_file"], stored)
+    try:
+        report, failure = readback_source_snapshot(root, facts)
+        assert report is None
+        failure = _assert_readback_failure(
+            failure, "captured_files_verified"
+        )
+        assert "not a regular file" in failure["context"]["reason"]
+    finally:
+        stored.unlink()
+        stored.write_bytes(real_bytes)
+
+
+def test_leaf15_only_one_public_function_added():
+    """Leaf 15 adds exactly readback_source_snapshot as its public unit."""
+    public = {
+        name
+        for name in dir(legacy_upgrade)
+        if not name.startswith("_")
+        and callable(getattr(legacy_upgrade, name))
+        and getattr(legacy_upgrade, name).__module__
+        == legacy_upgrade.__name__
+    }
+    expected = {
+        "normalize_relative_path",
+        "resolve_authorized_task_root",
+        "validate_source_spec",
+        "classify_secret_like_source",
+        "allocate_generation_directory",
+        "scan_input_lstat",
+        "precheck_regular_source",
+        "capture_regular_source_file",
+        "build_regular_manifest_entry",
+        "serialize_manifest_and_path_map",
+        "relocate_source_symlink",
+        "build_symlink_manifest_entry",
+        "preflight_capture_plan",
+        "readback_source_snapshot",
+    }
+    assert public == expected
