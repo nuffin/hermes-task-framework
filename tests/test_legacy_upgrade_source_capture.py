@@ -1,7 +1,7 @@
 """Leaf tests for the legacy upgrade source-capture function split.
 
 Each leaf of the source-capture design owns one section of this file.
-This commit carries the Leaf 01, Leaf 02, Leaf 03, and Leaf 04 sections.
+This commit carries the Leaf 01 through Leaf 05 sections.
 """
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import os
 import re
 import stat
 import sys
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 import pytest
@@ -33,6 +34,7 @@ normalize_relative_path = legacy_upgrade.normalize_relative_path
 resolve_authorized_task_root = legacy_upgrade.resolve_authorized_task_root
 validate_source_spec = legacy_upgrade.validate_source_spec
 classify_secret_like_source = legacy_upgrade.classify_secret_like_source
+allocate_generation_directory = legacy_upgrade.allocate_generation_directory
 
 
 # Leaf 01 — normalize_relative_path
@@ -1207,3 +1209,319 @@ def test_leaf04_performs_no_filesystem_access(path, override, monkeypatch):
     assert isinstance(record, dict)
     assert set(record) == {"secret_like", "markers", "refusal"}
     assert calls == []
+
+
+# Leaf 05 — allocate_generation_directory
+
+
+_GENERATION_CODE = "GENERATION_CREATE_FAILED"
+
+_TIMESTAMP_FORMAT = re.compile(r"^\d{8}-\d{6}(-\d+)?$")
+
+_MOMENT = datetime(2026, 12, 2, 3, 4, 5, tzinfo=timezone.utc)
+
+# 1000 candidate attempts: the base name plus suffixes -1 .. -999.
+_MAX_ATTEMPTS = 1000
+
+
+def _assert_generation_failure(failure) -> None:
+    assert isinstance(failure, dict)
+    assert set(failure) == {"code", "message", "context"}
+    assert failure["code"] == _GENERATION_CODE
+    assert isinstance(failure["message"], str) and failure["message"]
+    assert failure["context"] is None or isinstance(failure["context"], dict)
+
+
+def _tree_snapshot(root: Path) -> dict[str, bytes]:
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+def test_leaf05_first_allocation_has_exact_timestamp_name(tmp_path):
+    record, failure = allocate_generation_directory(tmp_path, _MOMENT)
+    assert failure is None
+    assert record is not None
+    assert record["generation_id"] == "20261202-030405"
+    assert _TIMESTAMP_FORMAT.match(record["generation_id"])
+    assert record["directory"] == tmp_path / "upgrade-source" / "20261202-030405"
+    assert record["directory"].is_dir()
+
+
+def test_leaf05_naive_moment_is_localized(tmp_path):
+    # Naive input is localized via .astimezone() — same stamp shape.
+    naive = datetime(2026, 12, 2, 3, 4, 5)
+    record, failure = allocate_generation_directory(tmp_path, naive)
+    assert failure is None
+    assert record is not None
+    assert _TIMESTAMP_FORMAT.match(record["generation_id"])
+
+
+def test_leaf05_success_record_has_exactly_four_keys_and_correct_values(tmp_path):
+    record, failure = allocate_generation_directory(tmp_path, _MOMENT)
+    assert failure is None
+    assert record is not None
+    assert set(record) == {
+        "generation_id",
+        "directory",
+        "generation_rel",
+        "collision_suffix",
+    }
+    assert isinstance(record["generation_id"], str)
+    assert isinstance(record["directory"], Path)
+    assert isinstance(record["generation_rel"], str)
+    assert record["collision_suffix"] is None
+
+
+def test_leaf05_generation_rel_is_upgrade_source_prefixed(tmp_path):
+    record, failure = allocate_generation_directory(tmp_path, _MOMENT)
+    assert failure is None
+    assert record is not None
+    assert (
+        record["generation_rel"]
+        == f"upgrade-source/{record['generation_id']}"
+    )
+
+
+def test_leaf05_first_allocation_collision_suffix_is_none(tmp_path):
+    record, failure = allocate_generation_directory(tmp_path, _MOMENT)
+    assert failure is None
+    assert record is not None
+    assert record["collision_suffix"] is None
+
+
+def test_leaf05_same_second_collision_creates_minus_one(tmp_path):
+    first, failure = allocate_generation_directory(tmp_path, _MOMENT)
+    assert failure is None
+    first_snapshot = _tree_snapshot(tmp_path)
+    second, failure = allocate_generation_directory(tmp_path, _MOMENT)
+    assert failure is None
+    assert second is not None
+    assert second["generation_id"] == "20261202-030405-1"
+    assert second["collision_suffix"] == "-1"
+    assert second["directory"] != first["directory"]
+    # The pre-existing generation is untouched, byte-for-byte.
+    assert _tree_snapshot(tmp_path).keys() >= first_snapshot.keys()
+    assert (tmp_path / "upgrade-source" / "20261202-030405").is_dir()
+    assert (tmp_path / "upgrade-source" / "20261202-030405-1").is_dir()
+
+
+def test_leaf05_repeated_collisions_allocate_next_free_suffix(tmp_path):
+    ids = []
+    for _ in range(4):
+        record, failure = allocate_generation_directory(tmp_path, _MOMENT)
+        assert failure is None
+        assert record is not None
+        ids.append(record["generation_id"])
+    assert ids == [
+        "20261202-030405",
+        "20261202-030405-1",
+        "20261202-030405-2",
+        "20261202-030405-3",
+    ]
+    for expected in ids:
+        assert (tmp_path / "upgrade-source" / expected).is_dir()
+
+
+def test_leaf05_existing_generation_content_remains_unchanged(tmp_path):
+    record, failure = allocate_generation_directory(tmp_path, _MOMENT)
+    assert failure is None
+    existing = record["directory"]
+    (existing / "sentinel.md").write_text(
+        "# prior generation\n", encoding="utf-8"
+    )
+    before = _tree_snapshot(tmp_path)
+    before_stat = os.lstat(existing)
+    second, failure = allocate_generation_directory(tmp_path, _MOMENT)
+    assert failure is None
+    assert second is not None
+    assert _tree_snapshot(tmp_path) == before
+    after_stat = os.lstat(existing)
+    assert before_stat.st_mtime_ns == after_stat.st_mtime_ns
+    assert before_stat.st_mode == after_stat.st_mode
+
+
+def test_leaf05_only_two_directories_are_created(tmp_path):
+    record, failure = allocate_generation_directory(tmp_path, _MOMENT)
+    assert failure is None
+    assert record is not None
+    entries = sorted(
+        path.relative_to(tmp_path).as_posix()
+        for path in tmp_path.rglob("*")
+    )
+    assert entries == [
+        "upgrade-source",
+        f"upgrade-source/{record['generation_id']}",
+    ]
+
+
+def test_leaf05_no_files_or_category_subdirectories_created(tmp_path):
+    record, failure = allocate_generation_directory(tmp_path, _MOMENT)
+    assert failure is None
+    assert record is not None
+    generation = record["directory"]
+    assert list(generation.iterdir()) == []
+    for path in tmp_path.rglob("*"):
+        assert path.is_dir()
+        assert not path.is_symlink()
+
+
+def test_leaf05_readback_requires_real_directories_not_symlinks(tmp_path):
+    record, failure = allocate_generation_directory(tmp_path, _MOMENT)
+    assert failure is None
+    assert record is not None
+    parent = tmp_path / "upgrade-source"
+    for path in (parent, record["directory"]):
+        mode = os.lstat(path).st_mode
+        assert stat.S_ISDIR(mode)
+        assert not stat.S_ISLNK(mode)
+
+
+def test_leaf05_symlinked_parent_refuses(tmp_path):
+    # upgrade-source itself is a symlink: the parent readback must
+    # refuse it and nothing may be created through the link.
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    link_parent = tmp_path / "upgrade-source"
+    os.symlink(elsewhere, link_parent)
+    record, failure = allocate_generation_directory(tmp_path, _MOMENT)
+    assert record is None
+    assert failure is not None
+    _assert_generation_failure(failure)
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_leaf05_parent_is_regular_file_refuses(tmp_path):
+    plain = tmp_path / "upgrade-source"
+    plain.write_text("x", encoding="utf-8")
+    record, failure = allocate_generation_directory(tmp_path, _MOMENT)
+    assert record is None
+    assert failure is not None
+    _assert_generation_failure(failure)
+    assert plain.read_text(encoding="utf-8") == "x"
+
+
+def test_leaf05_mkdir_failure_returns_generation_create_failed(
+    tmp_path, monkeypatch
+):
+    root = tmp_path / "task"
+    root.mkdir()
+    # Parent creation succeeds, but every candidate mkdir fails with a
+    # plain OSError: the failure must be GENERATION_CREATE_FAILED and
+    # no success record may be returned.
+    real_mkdir = os.mkdir
+    parent_path = os.path.abspath(root / "upgrade-source")
+
+    def failing_mkdir(path, *args, **kwargs):
+        target = os.fspath(path)
+        if target == parent_path:
+            return real_mkdir(path, *args, **kwargs)
+        if target.startswith(parent_path + os.sep):
+            raise PermissionError("simulated candidate mkdir failure")
+        return real_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "mkdir", failing_mkdir)
+    record, failure = allocate_generation_directory(root, _MOMENT)
+    assert record is None
+    assert failure is not None
+    _assert_generation_failure(failure)
+    assert (root / "upgrade-source").is_dir()
+    assert list((root / "upgrade-source").iterdir()) == []
+
+
+def test_leaf05_collision_exhaustion_after_1000_attempts(tmp_path):
+    parent = tmp_path / "upgrade-source"
+    parent.mkdir()
+    stamp = _MOMENT.strftime("%Y%m%d-%H%M%S")
+    # Occupy the base name and suffixes -1 .. -999: 1000 candidates.
+    (parent / stamp).mkdir()
+    for n in range(1, _MAX_ATTEMPTS):
+        (parent / f"{stamp}-{n}").mkdir()
+    record, failure = allocate_generation_directory(tmp_path, _MOMENT)
+    assert record is None
+    assert failure is not None
+    _assert_generation_failure(failure)
+    # No existing candidate was overwritten or created beyond the set.
+    assert len(list(parent.iterdir())) == _MAX_ATTEMPTS
+    assert not (parent / f"{stamp}-{_MAX_ATTEMPTS}").exists()
+    # Every existing directory is still an empty real directory.
+    for path in parent.iterdir():
+        mode = os.lstat(path).st_mode
+        assert stat.S_ISDIR(mode) and not stat.S_ISLNK(mode)
+
+
+def test_leaf05_exhaustion_does_not_modify_existing_candidates(tmp_path):
+    parent = tmp_path / "upgrade-source"
+    parent.mkdir()
+    stamp = _MOMENT.strftime("%Y%m%d-%H%M%S")
+    (parent / stamp).mkdir()
+    (parent / stamp / "keep.md").write_text("keep", encoding="utf-8")
+    for n in range(1, _MAX_ATTEMPTS):
+        (parent / f"{stamp}-{n}").mkdir()
+    before = _tree_snapshot(tmp_path)
+    record, failure = allocate_generation_directory(tmp_path, _MOMENT)
+    assert record is None
+    assert failure is not None
+    _assert_generation_failure(failure)
+    assert _tree_snapshot(tmp_path) == before
+
+
+def test_leaf05_mkdir_oserror_on_all_candidates_refuses(tmp_path, monkeypatch):
+    root = tmp_path / "task"
+    root.mkdir()
+    real_mkdir = os.mkdir
+    parent_path = os.path.abspath(root / "upgrade-source")
+
+    def always_failing_mkdir(path, *args, **kwargs):
+        if os.fspath(path).startswith(parent_path):
+            raise PermissionError("simulated mkdir failure")
+        return real_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "mkdir", always_failing_mkdir)
+    record, failure = allocate_generation_directory(root, _MOMENT)
+    assert record is None
+    assert failure is not None
+    _assert_generation_failure(failure)
+    assert not (root / "upgrade-source").exists()
+
+
+def test_leaf05_unusable_moment_refuses(tmp_path):
+    for moment in (None, 5, "not-a-datetime", object()):
+        record, failure = allocate_generation_directory(tmp_path, moment)
+        assert record is None
+        assert failure is not None
+        _assert_generation_failure(failure)
+
+
+def test_leaf05_unusable_abs_root_refuses(tmp_path):
+    for root in (12, object()):
+        record, failure = allocate_generation_directory(root, _MOMENT)
+        assert record is None
+        assert failure is not None
+        _assert_generation_failure(failure)
+    # os.fspath accepts str; a 12-type root fails closed, not open.
+    assert not (tmp_path / "upgrade-source").exists()
+
+
+def test_leaf05_reason_code_family_is_closed():
+    assert legacy_upgrade.GENERATION_CREATE_FAILED == "GENERATION_CREATE_FAILED"
+    assert legacy_upgrade._GENERATION_PARENT_NAME == "upgrade-source"
+    assert legacy_upgrade._MAX_GENERATION_ATTEMPTS == 1000
+
+
+def test_leaf05_failure_contexts_stay_minimal_and_closed(tmp_path):
+    parent = tmp_path / "upgrade-source"
+    parent.mkdir()
+    stamp = _MOMENT.strftime("%Y%m%d-%H%M%S")
+    for n in range(0, _MAX_ATTEMPTS):
+        (parent / (stamp if n == 0 else f"{stamp}-{n}")).mkdir()
+    record, failure = allocate_generation_directory(tmp_path, _MOMENT)
+    assert record is None
+    assert failure is not None
+    _assert_generation_failure(failure)
+    # The exhaustion context carries only the base timestamp: no
+    # secrets, no contents, no unrelated metadata.
+    assert set(failure["context"]) == {"base_timestamp"}
+    assert failure["context"]["base_timestamp"] == stamp

@@ -2,7 +2,7 @@
 
 This module implements the function-level split of the legacy upgrade
 source-capture pipeline.  Each leaf of the design adds exactly one function
-to this module; this commit carries Leaf 01, Leaf 02, Leaf 03, and Leaf 04.
+to this module; this commit carries Leaf 01 through Leaf 05.
 
 Leaf 01 — ``normalize_relative_path``
     Pure normalization of exactly one caller-supplied path value into a
@@ -31,12 +31,27 @@ Leaf 04 — ``classify_secret_like_source``
     closed path-name marker list, and a ``SECRET_REDACTED`` refusal whose
     context carries only the ``[REDACTED]`` marker.  No filesystem access,
     no source bytes, no digests, no secret values, no writes of any kind.
+
+Leaf 05 — ``allocate_generation_directory``
+    Allocation of exactly one collision-safe generation directory
+    ``upgrade-source/YYYYMMDD-HHMMSS[-<n>]`` under the authorized task
+    root.  The base name is ``moment.strftime("%Y%m%d-%H%M%S")`` with a
+    naive ``moment`` localized via ``.astimezone()`` exactly as the
+    design specifies.  Creation is atomic no-overwrite (plain
+    ``os.mkdir``) and append-only: an occupied name tries ``-1``,
+    ``-2``, and so on, stopping after 1000 candidate attempts.  Both the
+    parent and the created generation directory are read back with
+    ``lstat`` as real non-symlink directories.  Existing generations are
+    never pruned, rewritten, or overwritten, and no files, category
+    subdirectories, manifests, symlinks, events, receipts, or
+    projections are ever created.
 """
 from __future__ import annotations
 
 import os
 import stat
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -139,6 +154,24 @@ _SECRET_NAME_MARKERS: tuple[str, ...] = (
     "connectionstring",
     "connection_string",
 )
+
+# Leaf 05 owns the single-member ``GENERATION_CREATE_FAILED`` reason code
+# (design §2, reason-code ownership rule): ``upgrade-source/`` mkdir
+# failure, candidate mkdir ``OSError``, or collision-suffix exhaustion
+# after 1000 attempts.  No other reason-code family is defined or
+# emitted by this leaf.
+GENERATION_CREATE_FAILED = "GENERATION_CREATE_FAILED"
+
+# Fixed generation name prefix (design Leaf 05): the target parent is
+# exactly ``<task-root>/upgrade-source`` and the created generation
+# directory is a single ``YYYYMMDD-HHMMSS[-<n>]`` child.
+_GENERATION_PARENT_NAME = "upgrade-source"
+
+# Maximum number of candidate generation names tried before
+# ``GENERATION_CREATE_FAILED`` (design Leaf 05): 1000 candidate
+# attempts in total — the base name plus suffixes ``-1`` through
+# ``-999``.
+_MAX_GENERATION_ATTEMPTS = 1000
 
 
 def _under_excluded_prefix(normalized: str) -> bool:
@@ -599,3 +632,163 @@ def classify_secret_like_source(
     if override is True or env_named or markers:
         return _secret_like_record(markers)
     return {"secret_like": False, "markers": (), "refusal": None}
+
+
+def _real_directory(path: Path) -> bool:
+    """lstat-only readback: ``path`` is a real directory, not a symlink."""
+    try:
+        mode = os.lstat(path).st_mode
+    except (OSError, ValueError):
+        return False
+    return stat.S_ISDIR(mode) and not stat.S_ISLNK(mode)
+
+
+def allocate_generation_directory(
+    abs_root: Path,
+    moment: datetime,
+) -> tuple[dict[str, Any] | None, Failure | None]:
+    """Allocate exactly one collision-safe generation directory.
+
+    The target parent is exactly ``abs_root / "upgrade-source"``,
+    created when absent.  The candidate generation name is derived from
+    ``moment.strftime("%Y%m%d-%H%M%S")``; a naive ``moment`` is localized
+    via ``.astimezone()`` exactly as the design specifies (no separate
+    timezone policy is invented).  When the base name is already taken,
+    the next free suffix ``-1``, ``-2``, … is tried instead — the first
+    free candidate wins and no attempt is ever retried.
+
+    Creation uses plain ``os.mkdir`` so each candidate is a single
+    atomic no-overwrite syscall: an existing name raises
+    ``FileExistsError`` (the collision signal) instead of clobbering
+    anything, so existing generations and their contents stay
+    byte-for-byte unchanged.  Allocation is strictly append-only; this
+    function never prunes, rewrites, deletes, or overwrites a
+    generation.
+
+    After a successful mkdir both directories are read back with lstat:
+    the parent and the created generation directory must be real
+    directories, not symlinks.  On any mkdir ``OSError``, a missing
+    parent, a symlinked or non-directory parent, a ``moment`` that
+    cannot yield a timestamp, or collision-suffix exhaustion after
+    1000 candidate attempts, the function returns
+    ``(None, Failure)`` with the single ``GENERATION_CREATE_FAILED``
+    code and no success record — and nothing it created is rolled back
+    into a deletion.
+
+    On success the returned record is exactly:
+
+    .. code-block:: python
+
+        {
+            "generation_id": "YYYYMMDD-HHMMSS[-<n>]",  # str
+            "directory": Path,                          # created dir
+            "generation_rel": "upgrade-source/<id>",    # str
+            "collision_suffix": "-1" | None,            # str | None
+        }
+
+    The write boundary is closed: exactly ``upgrade-source/`` (if
+    absent) and one generation directory may be created — never files,
+    category subdirectories, manifests, symlinks, events, receipts,
+    projections, or a timestamp written into any file.
+    """
+    # 1. Localize a naive moment exactly as the design specifies.
+    timestamp: Any = None
+    try:
+        if moment.tzinfo is None:
+            moment = moment.astimezone()
+        timestamp = moment.strftime("%Y%m%d-%H%M%S")
+    except (AttributeError, ValueError, OverflowError, OSError):
+        return None, _failure(
+            GENERATION_CREATE_FAILED,
+            "moment cannot be converted to a generation timestamp",
+            {"moment_type": type(moment).__name__},
+        )
+    if not timestamp or len(timestamp) != 15 or "-" not in timestamp:
+        return None, _failure(
+            GENERATION_CREATE_FAILED,
+            "moment did not yield a YYYYMMDD-HHMMSS timestamp",
+            {"timestamp": timestamp if isinstance(timestamp, str) else None},
+        )
+
+    # 2. The target parent is exactly abs_root / "upgrade-source".
+    try:
+        root = Path(os.fspath(abs_root))
+    except (TypeError, ValueError):
+        return None, _failure(
+            GENERATION_CREATE_FAILED,
+            "abs_root is not a usable path value",
+            {"abs_root_type": type(abs_root).__name__},
+        )
+    parent = root / _GENERATION_PARENT_NAME
+
+    # 3. Create the parent when absent, fail-closed otherwise.  This is
+    #    the first permitted envelope write (design Leaf 05).  Plain
+    #    os.mkdir is a single atomic no-overwrite syscall: an existing
+    #    parent raises FileExistsError instead of clobbering anything.
+    try:
+        os.mkdir(parent)
+    except FileNotFoundError:
+        return None, _failure(
+            GENERATION_CREATE_FAILED,
+            "upgrade-source parent could not be created: missing ancestor",
+            {"parent": str(parent)},
+        )
+    except OSError:
+        # Exists (real directory, symlink, or file) or unwritable.
+        if not _real_directory(parent):
+            return None, _failure(
+                GENERATION_CREATE_FAILED,
+                "upgrade-source exists but is not a real directory",
+                {"parent": str(parent)},
+            )
+    # Readback: the parent must be a real directory, never a symlink.
+    if not _real_directory(parent):
+        return None, _failure(
+            GENERATION_CREATE_FAILED,
+            "upgrade-source failed the real-directory readback",
+            {"parent": str(parent)},
+        )
+
+    # 4. Append-only, atomic no-overwrite candidate allocation.  Each
+    #    os.mkdir is a single no-overwrite syscall; FileExistsError is
+    #    the collision signal and never an overwrite.  Existing names
+    #    and their contents are untouched.
+    suffixes: list[str | None] = [None] + [
+        f"-{n}" for n in range(1, _MAX_GENERATION_ATTEMPTS)
+    ]
+    for suffix in suffixes:
+        generation_id = timestamp if suffix is None else f"{timestamp}{suffix}"
+        candidate = parent / generation_id
+        try:
+            os.mkdir(candidate)
+        except FileExistsError:
+            continue
+        except OSError:
+            return None, _failure(
+                GENERATION_CREATE_FAILED,
+                "generation directory could not be created",
+                {"candidate": str(candidate)},
+            )
+        # Readback: real directory, not a symlink (lstat only).
+        if not _real_directory(candidate):
+            return None, _failure(
+                GENERATION_CREATE_FAILED,
+                "generation directory failed the real-directory readback",
+                {"candidate": str(candidate)},
+            )
+        return (
+            {
+                "generation_id": generation_id,
+                "directory": candidate,
+                "generation_rel": f"{_GENERATION_PARENT_NAME}/{generation_id}",
+                "collision_suffix": suffix,
+            },
+            None,
+        )
+
+    # 5. Collision-suffix exhaustion after 1000 candidate attempts.
+    return None, _failure(
+        GENERATION_CREATE_FAILED,
+        "no free generation name after 1000 candidate attempts",
+        {"base_timestamp": timestamp},
+    )
