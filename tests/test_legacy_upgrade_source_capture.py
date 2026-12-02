@@ -1525,3 +1525,511 @@ def test_leaf05_failure_contexts_stay_minimal_and_closed(tmp_path):
     # secrets, no contents, no unrelated metadata.
     assert set(failure["context"]) == {"base_timestamp"}
     assert failure["context"]["base_timestamp"] == stamp
+
+
+# Leaf 06 — scan_input_lstat
+
+_INPUT_UNREADABLE = "INPUT_UNREADABLE"
+
+scan_input_lstat = legacy_upgrade.scan_input_lstat
+
+
+def _make_input(root: Path) -> Path:
+    inp = root / "input"
+    inp.mkdir()
+    return inp
+
+
+def _watch_write_capable(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record write-capable and symlink-following filesystem calls.
+
+    ``open`` is guarded, not stubbed: read-only modes delegate to the real
+    builtin so permitted digest reads keep working, while any write-mode
+    open is recorded and refused.
+    """
+    calls: list[str] = []
+    real_open = open
+
+    def guarded_open(file, mode="r", *args, **kwargs):
+        if any(flag in str(mode) for flag in ("w", "a", "x", "+")):
+            calls.append("builtins.open")
+            raise AssertionError(f"write-mode open forbidden: {file}")
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", guarded_open)
+    for target in (
+        "os.mkdir",
+        "os.makedirs",
+        "os.rename",
+        "os.replace",
+        "os.symlink",
+        "os.link",
+        "os.unlink",
+        "os.remove",
+        "os.rmdir",
+        "os.chmod",
+        "os.chown",
+        "os.utime",
+        "os.truncate",
+        "os.path.realpath",
+        "pathlib.Path.resolve",
+        "pathlib.Path.chmod",
+        "pathlib.Path.write_text",
+        "pathlib.Path.write_bytes",
+        "pathlib.Path.unlink",
+        "pathlib.Path.rename",
+        "pathlib.Path.replace",
+        "pathlib.Path.touch",
+    ):
+        monkeypatch.setattr(
+            target,
+            lambda *args, _target=target, **kwargs: calls.append(_target),
+            raising=False,
+        )
+    return calls
+
+
+def _snapshot_tree(root: Path) -> dict[str, tuple]:
+    """Map every path under root to (lstat mode, is_link, size)."""
+    snap: dict[str, tuple] = {}
+    for path in sorted(root.rglob("*")):
+        st = os.lstat(path)
+        snap[str(path.relative_to(root))] = (
+            stat.S_IMODE(st.st_mode),
+            stat.S_ISLNK(st.st_mode),
+            st.st_size,
+            stat.S_IFMT(st.st_mode),
+        )
+    return snap
+
+
+def _assert_input_unreadable(failure) -> None:
+    assert isinstance(failure, dict)
+    assert set(failure) == {"code", "message", "context"}
+    assert failure["code"] == _INPUT_UNREADABLE
+    assert isinstance(failure["message"], str) and failure["message"]
+    assert failure["context"] is None or isinstance(failure["context"], dict)
+
+
+def _walk_all_strings(value):
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from _walk_all_strings(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _walk_all_strings(item)
+    else:
+        yield value
+
+
+def test_leaf06_nested_directories_produce_sorted_entry_paths(tmp_path):
+    inp = _make_input(tmp_path)
+    (inp / "z").mkdir()
+    (inp / "z" / "alpha.txt").write_text("alpha", encoding="utf-8")
+    (inp / "a").mkdir()
+    (inp / "a" / "beta.md").write_text("beta", encoding="utf-8")
+    (inp / "m.txt").write_text("m", encoding="utf-8")
+    (inp / "a" / "nested").mkdir()
+    (inp / "a" / "nested" / "deep.txt").write_text("deep", encoding="utf-8")
+    record, failure, present = scan_input_lstat(tmp_path, "input")
+    assert failure is None
+    assert present is True
+    paths = [entry["path"] for entry in record["lstat_entries"]]
+    assert paths == sorted(paths)
+    assert paths == [
+        "input/a",
+        "input/a/beta.md",
+        "input/a/nested",
+        "input/a/nested/deep.txt",
+        "input/m.txt",
+        "input/z",
+        "input/z/alpha.txt",
+    ]
+    assert set(record) == {"retained_in_place", "no_input_content_copied", "lstat_entries"}
+    assert record["retained_in_place"] is True
+    assert record["no_input_content_copied"] is True
+
+
+def test_leaf06_regular_non_secret_file_has_digest_when_enabled(tmp_path):
+    inp = _make_input(tmp_path)
+    (inp / "data.csv").write_bytes(b"row1,row2\nrow3\n")
+    import hashlib as _hashlib
+
+    record, failure, present = scan_input_lstat(tmp_path, "input")
+    assert failure is None
+    assert present is True
+    (entry,) = [e for e in record["lstat_entries"] if e["path"] == "input/data.csv"]
+    assert entry["file_type"] == "regular"
+    assert entry["size"] == len(b"row1,row2\nrow3\n")
+    assert entry["digest"] == _hashlib.sha256(b"row1,row2\nrow3\n").hexdigest()
+    assert entry["digest_allowed"] is True
+    assert set(entry) == {"path", "file_type", "size", "digest", "digest_allowed"}
+
+
+def test_leaf06_regular_file_omits_digest_when_disabled(tmp_path):
+    inp = _make_input(tmp_path)
+    (inp / "data.csv").write_bytes(b"payload")
+    record, failure, present = scan_input_lstat(tmp_path, "input", digests_enabled=False)
+    assert failure is None
+    assert present is True
+    (entry,) = [e for e in record["lstat_entries"] if e["path"] == "input/data.csv"]
+    assert entry["file_type"] == "regular"
+    assert "digest" not in entry
+    assert entry["digest_allowed"] is False
+    assert set(entry) == {"path", "file_type", "size", "digest_allowed"}
+
+
+def test_leaf06_secret_like_file_has_no_digest_or_content(tmp_path):
+    inp = _make_input(tmp_path)
+    secret_value = "SUPERSECRET-hunter2-value"
+    (inp / "token.txt").write_text(secret_value, encoding="utf-8")
+    (inp / ".env").write_text("password=hunter2", encoding="utf-8")
+    (inp / "creds.pem").write_text("-----BEGIN PRIVATE KEY-----", encoding="utf-8")
+    record, failure, present = scan_input_lstat(tmp_path, "input")
+    assert failure is None
+    assert present is True
+    for name in ("token.txt", ".env", "creds.pem"):
+        (entry,) = [
+            e for e in record["lstat_entries"] if e["path"] == f"input/{name}"
+        ]
+        assert entry["file_type"] == "regular"
+        assert "digest" not in entry
+        assert entry["secret_like"] is True
+        assert entry["content_recorded"] is False
+        assert entry["digest_allowed"] is False
+        assert isinstance(entry["note"], str) and entry["note"]
+        assert set(entry) == {
+            "path",
+            "file_type",
+            "size",
+            "secret_like",
+            "content_recorded",
+            "note",
+            "digest_allowed",
+        }
+    # No content bytes, secret values, or digests anywhere in the record.
+    blob = repr(record)
+    assert secret_value not in blob
+    assert "hunter2" not in blob
+    assert "BEGIN PRIVATE" not in blob
+    for value in _walk_all_strings(record):
+        assert not re.match(r"^[0-9a-fA-F]{64}$", str(value))
+
+
+def test_leaf06_relative_symlink_records_text_without_following(tmp_path):
+    inp = _make_input(tmp_path)
+    (inp / "real.txt").write_text("real", encoding="utf-8")
+    os.symlink("../shared/linked.bin", inp / "linked.bin")
+    elsewhere = tmp_path / "shared" / "linked.bin"
+    elsewhere.parent.mkdir()
+    elsewhere.write_text("linked", encoding="utf-8")
+    record, failure, present = scan_input_lstat(tmp_path, "input")
+    assert failure is None
+    assert present is True
+    (entry,) = [e for e in record["lstat_entries"] if e["path"] == "input/linked.bin"]
+    assert entry["file_type"] == "symlink"
+    assert entry["link_text"] == "../shared/linked.bin"
+    assert entry["link_kind"] == "relative"
+    assert entry["followed"] is False
+    assert entry["target_resolved"] is None
+    assert isinstance(entry["size"], int)
+    assert set(entry) == {
+        "path",
+        "file_type",
+        "link_text",
+        "link_kind",
+        "size",
+        "followed",
+        "target_resolved",
+    }
+    # The dangling target was never followed: nothing was created there
+    # through the link and only real input entries were inventoried.
+    assert [e["path"] for e in record["lstat_entries"] if e["path"].endswith("linked.bin")] == [
+        "input/linked.bin"
+    ]
+
+
+def test_leaf06_absolute_symlink_records_absolute_kind(tmp_path):
+    inp = _make_input(tmp_path)
+    os.symlink("/absolute/target/that/does/not/exist", inp / "abs-link")
+    record, failure, present = scan_input_lstat(tmp_path, "input")
+    assert failure is None
+    assert present is True
+    (entry,) = [e for e in record["lstat_entries"] if e["path"] == "input/abs-link"]
+    assert entry["file_type"] == "symlink"
+    assert entry["link_text"] == "/absolute/target/that/does/not/exist"
+    assert entry["link_kind"] == "absolute"
+    assert entry["followed"] is False
+    assert entry["target_resolved"] is None
+
+
+def test_leaf06_symlink_directory_is_not_traversed(tmp_path):
+    inp = _make_input(tmp_path)
+    real_dir = tmp_path / "real-dir"
+    real_dir.mkdir()
+    (real_dir / "inside.txt").write_text("inside", encoding="utf-8")
+    os.symlink(real_dir, inp / "dir-link")
+    record, failure, present = scan_input_lstat(tmp_path, "input")
+    assert failure is None
+    assert present is True
+    paths = [e["path"] for e in record["lstat_entries"]]
+    assert paths == ["input/dir-link"]
+    (entry,) = record["lstat_entries"]
+    assert entry["file_type"] == "symlink"
+    assert entry["followed"] is False
+    assert entry["target_resolved"] is None
+
+
+def test_leaf06_directory_entry_has_closed_shape(tmp_path):
+    inp = _make_input(tmp_path)
+    (inp / "sub").mkdir()
+    (inp / "sub" / "f.txt").write_text("x", encoding="utf-8")
+    record, failure, present = scan_input_lstat(tmp_path, "input")
+    assert failure is None
+    (entry,) = [e for e in record["lstat_entries"] if e["path"] == "input/sub"]
+    assert entry == {"path": "input/sub", "file_type": "directory", "size": entry["size"]}
+    assert set(entry) == {"path", "file_type", "size"}
+    assert isinstance(entry["size"], int)
+
+
+def test_leaf06_other_file_type_entry_closed_shape(tmp_path):
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("platform cannot create a FIFO fixture for the other-file-type entry")
+    inp = _make_input(tmp_path)
+    os.mkfifo(inp / "pipe")
+    record, failure, present = scan_input_lstat(tmp_path, "input")
+    assert failure is None
+    assert present is True
+    (entry,) = [e for e in record["lstat_entries"] if e["path"] == "input/pipe"]
+    assert entry["file_type"] == "other"
+    assert set(entry) == {"path", "file_type", "size"}
+    assert isinstance(entry["size"], int)
+
+
+def test_leaf06_missing_input_returns_empty_inventory_not_error(tmp_path):
+    record, failure, present = scan_input_lstat(tmp_path, "input")
+    assert record == {
+        "retained_in_place": True,
+        "no_input_content_copied": True,
+        "lstat_entries": [],
+    }
+    assert failure is None
+    assert present is False
+
+
+def test_leaf06_input_rel_can_point_at_nested_input_dir(tmp_path):
+    deep = tmp_path / "tasks" / "t1"
+    deep.mkdir(parents=True)
+    (deep / "input" / "f.txt").parent.mkdir()
+    (deep / "input" / "f.txt").write_text("f", encoding="utf-8")
+    record, failure, present = scan_input_lstat(tmp_path, "tasks/t1/input")
+    assert failure is None
+    assert present is True
+    assert [e["path"] for e in record["lstat_entries"]] == ["tasks/t1/input/f.txt"]
+
+
+def test_leaf06_every_entry_path_under_input_rel_and_sorted(tmp_path):
+    inp = _make_input(tmp_path)
+    for rel in ("b", "a/c", "a/b", "z", "a"):
+        target = inp / rel
+        if rel in ("a", "a/c"):
+            target.mkdir(parents=True, exist_ok=True)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(rel, encoding="utf-8")
+    record, failure, present = scan_input_lstat(tmp_path, "input")
+    assert failure is None
+    paths = [e["path"] for e in record["lstat_entries"]]
+    assert paths == sorted(paths)
+    for path in paths:
+        assert path == "input" or path.startswith("input/")
+
+
+def test_leaf06_scandir_oserror_maps_to_input_unreadable(tmp_path, monkeypatch):
+    inp = _make_input(tmp_path)
+    (inp / "sub").mkdir()
+    (inp / "sub" / "f.txt").write_text("x", encoding="utf-8")
+    (inp / "g.txt").write_text("g", encoding="utf-8")
+    real_scandir = os.scandir
+    blocked = os.fspath(inp / "sub")
+
+    def failing_scandir(path, *args, **kwargs):
+        if os.fspath(path) == blocked:
+            raise PermissionError("simulated scandir failure")
+        return real_scandir(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "scandir", failing_scandir)
+    calls = _watch_write_capable(monkeypatch)
+    record, failure, present = scan_input_lstat(tmp_path, "input")
+    assert record is None
+    assert failure is not None
+    _assert_input_unreadable(failure)
+    assert present is True
+    assert calls == []
+
+
+def test_leaf06_lstat_oserror_maps_to_input_unreadable(tmp_path, monkeypatch):
+    inp = _make_input(tmp_path)
+    (inp / "f.txt").write_text("x", encoding="utf-8")
+    real_lstat = os.lstat
+    blocked = os.fspath(inp / "f.txt")
+
+    def failing_lstat(path, *args, **kwargs):
+        if os.fspath(path) == blocked:
+            raise PermissionError("simulated lstat failure")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", failing_lstat)
+    calls = _watch_write_capable(monkeypatch)
+    record, failure, present = scan_input_lstat(tmp_path, "input")
+    assert record is None
+    assert failure is not None
+    _assert_input_unreadable(failure)
+    assert present is True
+    assert calls == []
+
+
+def test_leaf06_readlink_oserror_maps_to_input_unreadable(tmp_path, monkeypatch):
+    inp = _make_input(tmp_path)
+    os.symlink("target", inp / "link")
+    real_readlink = os.readlink
+    blocked = os.fspath(inp / "link")
+
+    def failing_readlink(path, *args, **kwargs):
+        if os.fspath(path) == blocked:
+            raise OSError("simulated readlink failure")
+        return real_readlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "readlink", failing_readlink)
+    calls = _watch_write_capable(monkeypatch)
+    record, failure, present = scan_input_lstat(tmp_path, "input")
+    assert record is None
+    assert failure is not None
+    _assert_input_unreadable(failure)
+    assert present is True
+    assert calls == []
+
+
+def test_leaf06_digest_read_oserror_maps_to_input_unreadable(tmp_path, monkeypatch):
+    inp = _make_input(tmp_path)
+    (inp / "f.txt").write_text("x", encoding="utf-8")
+    real_open = open
+    blocked = os.fspath(inp / "f.txt")
+
+    def failing_open(file, mode="r", *args, **kwargs):
+        if os.fspath(file) == blocked:
+            raise PermissionError("simulated digest-read failure")
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", failing_open)
+    calls = _watch_write_capable(monkeypatch)
+    # _watch_write_capable re-patches open with the guarded delegating
+    # wrapper; layer the digest-read failure on top of it.
+    guarded = open
+
+    def failing_guarded(file, mode="r", *args, **kwargs):
+        if os.fspath(file) == blocked:
+            raise PermissionError("simulated digest-read failure")
+        return guarded(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", failing_guarded)
+    record, failure, present = scan_input_lstat(tmp_path, "input")
+    assert record is None
+    assert failure is not None
+    _assert_input_unreadable(failure)
+    assert present is True
+    assert calls == []
+
+
+def test_leaf06_no_write_capability_called(tmp_path, monkeypatch):
+    inp = _make_input(tmp_path)
+    (inp / "a.md").write_text("a", encoding="utf-8")
+    (inp / "sub").mkdir()
+    (inp / "sub" / "b.md").write_text("b", encoding="utf-8")
+    (inp / "token.txt").write_text("sec", encoding="utf-8")
+    os.symlink("a.md", inp / "link")
+    calls = _watch_write_capable(monkeypatch)
+    record, failure, present = scan_input_lstat(tmp_path, "input")
+    assert failure is None
+    assert present is True
+    assert calls == []
+
+
+def test_leaf06_no_writes_with_digests_disabled_or_missing(tmp_path, monkeypatch):
+    inp = _make_input(tmp_path)
+    (inp / "a.md").write_text("a", encoding="utf-8")
+    calls = _watch_write_capable(monkeypatch)
+    record, failure, present = scan_input_lstat(tmp_path, "input", digests_enabled=False)
+    assert failure is None
+    assert present is True
+    calls.clear()
+    record, failure, present = scan_input_lstat(tmp_path, "no-such-input")
+    assert failure is None
+    assert record is not None
+    assert present is False
+    assert calls == []
+
+
+def test_leaf06_input_tree_unchanged_after_scan(tmp_path):
+    inp = _make_input(tmp_path)
+    (inp / "sub").mkdir()
+    (inp / "sub" / "b.md").write_text("b", encoding="utf-8")
+    (inp / "a.md").write_text("a", encoding="utf-8")
+    (inp / "token.txt").write_text("sec", encoding="utf-8")
+    os.symlink("../shared", inp / "link")
+    before = _snapshot_tree(tmp_path)
+    record, failure, present = scan_input_lstat(tmp_path, "input")
+    assert failure is None
+    assert _snapshot_tree(tmp_path) == before
+
+
+def test_leaf06_symlinked_input_root_refuses_without_following(tmp_path):
+    elsewhere = tmp_path / "elsewhere-input"
+    elsewhere.mkdir()
+    (elsewhere / "f.txt").write_text("x", encoding="utf-8")
+    link_input = tmp_path / "input"
+    os.symlink(elsewhere, link_input)
+    before = _snapshot_tree(tmp_path)
+    record, failure, present = scan_input_lstat(tmp_path, "input")
+    assert record is None
+    assert failure is not None
+    _assert_input_unreadable(failure)
+    assert present is True
+    # The link was not followed and nothing was traversed or modified:
+    # the elsewhere tree is byte-identical and the link still points at it.
+    assert _snapshot_tree(tmp_path) == before
+    assert os.readlink(tmp_path / "input") == os.fspath(elsewhere)
+
+
+def test_leaf06_input_path_is_regular_file_refuses(tmp_path):
+    plain = tmp_path / "input"
+    plain.write_text("x", encoding="utf-8")
+    record, failure, present = scan_input_lstat(tmp_path, "input")
+    assert record is None
+    assert failure is not None
+    _assert_input_unreadable(failure)
+    assert present is True
+
+
+def test_leaf06_unusable_abs_root_refuses(tmp_path):
+    record, failure, present = scan_input_lstat(12, "input")
+    assert record is None
+    assert failure is not None
+    _assert_input_unreadable(failure)
+    assert present is False
+
+
+def test_leaf06_reason_code_family_is_closed():
+    assert legacy_upgrade.INPUT_UNREADABLE == "INPUT_UNREADABLE"
+    assert _INPUT_UNREADABLE == "INPUT_UNREADABLE"
+
+
+def test_leaf06_private_scan_error_is_closed_private_exception(tmp_path):
+    inp = _make_input(tmp_path)
+    (inp / "f.txt").write_text("x", encoding="utf-8")
+    error = legacy_upgrade._InputScanError(inp / "f.txt", OSError("boom"))
+    assert isinstance(error, Exception)
+    assert error.path == inp / "f.txt"
+    assert isinstance(error.original, OSError)
+    # Private, closed shape: exactly path and original attributes.
+    assert vars(error) == {"path": inp / "f.txt", "original": error.original}

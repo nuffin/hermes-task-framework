@@ -2,7 +2,7 @@
 
 This module implements the function-level split of the legacy upgrade
 source-capture pipeline.  Each leaf of the design adds exactly one function
-to this module; this commit carries Leaf 01 through Leaf 05.
+to this module; this commit carries Leaf 01 through Leaf 06.
 
 Leaf 01 — ``normalize_relative_path``
     Pure normalization of exactly one caller-supplied path value into a
@@ -45,9 +45,24 @@ Leaf 05 — ``allocate_generation_directory``
     never pruned, rewritten, or overwritten, and no files, category
     subdirectories, manifests, symlinks, events, receipts, or
     projections are ever created.
+
+Leaf 06 — ``scan_input_lstat``
+    Lstat-only, no-follow inventory of the live ``input/`` tree: one
+    public wrapper plus its inseparable private recursive scanner
+    ``_scan_input_entries``.  Regular non-secret files may carry a
+    SHA-256 digest read only from the source file itself; secret-like
+    names (Leaf 04 name-only classification) are never opened, read, or
+    digested; symlinks are recorded with their link text and never
+    followed; real directories recurse without crossing symlinked
+    directories; entries are sorted by path.  The input tree stays in
+    place — nothing is copied, written, or generated — and the only
+    reason code owned here is ``INPUT_UNREADABLE`` for any
+    ``scandir``/``lstat``/``readlink``/digest-read ``OSError`` during
+    the walk.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
 from collections.abc import Mapping, Sequence
@@ -172,6 +187,23 @@ _GENERATION_PARENT_NAME = "upgrade-source"
 # attempts in total — the base name plus suffixes ``-1`` through
 # ``-999``.
 _MAX_GENERATION_ATTEMPTS = 1000
+
+# Leaf 06 owns the single-member ``INPUT_UNREADABLE`` reason code (design
+# §2, reason-code ownership rule): any ``scandir``, ``lstat``,
+# ``readlink``, or permitted digest-read ``OSError`` during the input
+# inventory walk — plus an input root that cannot be inventoried without
+# following a symlink.  No other reason-code family is defined or emitted
+# by this leaf.
+INPUT_UNREADABLE = "INPUT_UNREADABLE"
+
+# Closed note text carried by every secret-like entry (design Leaf 06).
+# A fixed literal: no content, value, or digest ever enters it.
+_SECRET_LIKE_SCAN_NOTE = (
+    "secret-like input name; content is neither read, recorded, nor digested"
+)
+
+# Streaming chunk size for the permitted digest reads (64 KiB, read-only).
+_DIGEST_CHUNK_SIZE = 65536
 
 
 def _under_excluded_prefix(normalized: str) -> bool:
@@ -791,4 +823,278 @@ def allocate_generation_directory(
         GENERATION_CREATE_FAILED,
         "no free generation name after 1000 candidate attempts",
         {"base_timestamp": timestamp},
+    )
+
+
+class _InputScanError(Exception):
+    """Private, closed exception for one failed inventory probe (Leaf 06).
+
+    Raised only by ``_scan_input_entries`` when a ``scandir``, ``lstat``,
+    ``readlink``, or permitted digest-read ``OSError`` interrupts the
+    walk.  It carries the offending ``path`` and the ``original`` OSError
+    so the public wrapper can convert it into exactly one
+    ``INPUT_UNREADABLE`` failure with no partial inventory result.  It is
+    never part of any public return shape and no other exception family
+    exists in this leaf.
+    """
+
+    def __init__(self, path: Path, original: OSError) -> None:
+        super().__init__(f"input inventory failed at {path}: {original}")
+        self.path = path
+        self.original = original
+
+
+def _digest_regular_file(path: Path) -> str:
+    """Stream SHA-256 of one regular source file (read-only, Leaf 06).
+
+    Digest bytes come only from the regular source file itself, read in
+    chunks; the digest is never written anywhere.  The caller is
+    responsible for the ``digests_enabled`` and non-secret gating.
+    """
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while True:
+            chunk = handle.read(_DIGEST_CHUNK_SIZE)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _scan_input_entries(
+    directory: Path,
+    prefix: str,
+    *,
+    digests_enabled: bool,
+) -> list[dict[str, Any]]:
+    """Private recursive no-follow scanner for ``scan_input_lstat``.
+
+    Walks ``directory`` with ``os.scandir`` and lstat-only semantics,
+    emitting one closed entry record per filesystem name:
+
+    * regular non-secret — ``{"path", "file_type": "regular", "size",
+      "digest"?, "digest_allowed"}``;
+    * regular secret-like (Leaf 04 name-only classification) —
+      ``{"path", "file_type": "regular", "size", "secret_like": True,
+      "content_recorded": False, "note", "digest_allowed": False}`` with
+      no ``digest`` key and no content or secret value anywhere;
+    * symlink — ``{"path", "file_type": "symlink", "link_text",
+      "link_kind", "size", "followed": False, "target_resolved": None}``;
+    * directory — ``{"path", "file_type": "directory", "size"}``;
+    * anything else — ``{"path", "file_type": "other", "size"}``.
+
+    ``path`` is ``prefix`` + the entry name joined by ``/``; real
+    directories recurse with the extended prefix, symlinked directories
+    never do.  Only the entries of one directory level are sorted by
+    path here; the public wrapper sorts the final flattened list.
+
+    Any ``scandir``, ``lstat``, ``readlink``, or digest-read ``OSError``
+    raises the closed private ``_InputScanError(path, original)`` so the
+    public wrapper can fail closed with ``INPUT_UNREADABLE`` and no
+    partial result.  Nothing is ever written, copied, renamed, or
+    followed.
+    """
+    entries: list[dict[str, Any]] = []
+    try:
+        iterator = os.scandir(directory)
+        with iterator:
+            dir_entries = list(iterator)
+    except OSError as original:
+        raise _InputScanError(directory, original) from original
+
+    for dir_entry in dir_entries:
+        name = dir_entry.name
+        rel_path = f"{prefix}/{name}" if prefix else name
+        entry_path = directory / name
+        # Explicit os.lstat per entry (never DirEntry.stat, never
+        # follow_symlinks=True): the probe stays at the lstat level and
+        # failures surface through the closed private error.
+        try:
+            info = os.lstat(entry_path)
+        except OSError as original:
+            raise _InputScanError(entry_path, original) from original
+        mode = info.st_mode
+
+        if stat.S_ISLNK(mode):
+            try:
+                link_text = os.readlink(entry_path)
+            except OSError as original:
+                raise _InputScanError(entry_path, original) from original
+            entries.append(
+                {
+                    "path": rel_path,
+                    "file_type": "symlink",
+                    "link_text": link_text,
+                    "link_kind": (
+                        "absolute" if link_text.startswith("/") else "relative"
+                    ),
+                    "size": info.st_size,
+                    "followed": False,
+                    "target_resolved": None,
+                }
+            )
+            continue
+
+        if stat.S_ISDIR(mode):
+            entries.append(
+                {"path": rel_path, "file_type": "directory", "size": info.st_size}
+            )
+            entries.extend(
+                _scan_input_entries(
+                    entry_path, rel_path, digests_enabled=digests_enabled
+                )
+            )
+            continue
+
+        if stat.S_ISREG(mode):
+            record = classify_secret_like_source(rel_path)
+            if record["secret_like"]:
+                entries.append(
+                    {
+                        "path": rel_path,
+                        "file_type": "regular",
+                        "size": info.st_size,
+                        "secret_like": True,
+                        "content_recorded": False,
+                        "note": _SECRET_LIKE_SCAN_NOTE,
+                        "digest_allowed": False,
+                    }
+                )
+                continue
+            if digests_enabled:
+                try:
+                    digest = _digest_regular_file(entry_path)
+                except OSError as original:
+                    raise _InputScanError(entry_path, original) from original
+                entries.append(
+                    {
+                        "path": rel_path,
+                        "file_type": "regular",
+                        "size": info.st_size,
+                        "digest": digest,
+                        "digest_allowed": True,
+                    }
+                )
+            else:
+                entries.append(
+                    {
+                        "path": rel_path,
+                        "file_type": "regular",
+                        "size": info.st_size,
+                        "digest_allowed": False,
+                    }
+                )
+            continue
+
+        entries.append(
+            {"path": rel_path, "file_type": "other", "size": info.st_size}
+        )
+
+    entries.sort(key=lambda entry: entry["path"])
+    return entries
+
+
+def scan_input_lstat(
+    abs_root: Path,
+    input_rel: str,
+    *,
+    digests_enabled: bool = True,
+) -> tuple[dict[str, Any] | None, Failure | None, bool]:
+    """Build the lstat-only, no-follow inventory of ``<abs_root>/<input_rel>``.
+
+    The input directory is located through exactly one ``lstat`` probe;
+    it is never resolved, followed, or opened for writing.  A missing
+    input directory is not an error: the result is the empty inventory
+    record with ``input_present=False``::
+
+        ({"retained_in_place": True, "no_input_content_copied": True,
+          "lstat_entries": []}, None, False)
+
+    On success the inventory record is exactly::
+
+        {"retained_in_place": True, "no_input_content_copied": True,
+         "lstat_entries": [...]}
+
+    where every entry is one closed record produced by the inseparable
+    private recursive scanner ``_scan_input_entries`` and the final list
+    is sorted by ``path`` (each entry's ``path`` is relative to
+    ``input_rel``).  A symlinked input root is refused with
+    ``INPUT_UNREADABLE`` rather than followed; a non-directory input
+    root is likewise refused rather than inventoried.
+
+    Any ``scandir``, ``lstat``, ``readlink``, or permitted digest-read
+    ``OSError`` during the walk — surfaced through the private closed
+    ``_InputScanError`` — converts into exactly one
+    ``INPUT_UNREADABLE`` failure with ``None`` inventory and no partial
+    result.
+
+    The write boundary is none: the input tree stays in place and is
+    never copied, renamed, chmodded, utimed, unlinked, or written; no
+    generation, manifest, source capture, event, receipt, or projection
+    is touched.
+    """
+    try:
+        root = Path(os.fspath(abs_root))
+    except (TypeError, ValueError):
+        return None, _failure(
+            INPUT_UNREADABLE,
+            "abs_root is not a usable path value",
+            {"abs_root_type": type(abs_root).__name__},
+        ), False
+
+    input_path = root / input_rel
+    try:
+        root_mode = os.lstat(input_path).st_mode
+    except FileNotFoundError:
+        return (
+            {
+                "retained_in_place": True,
+                "no_input_content_copied": True,
+                "lstat_entries": [],
+            },
+            None,
+            False,
+        )
+    except (OSError, ValueError) as original:
+        return None, _failure(
+            INPUT_UNREADABLE,
+            "input directory cannot be inspected",
+            {"input_rel": input_rel, "reason": str(original)},
+        ), True
+
+    if stat.S_ISLNK(root_mode):
+        return None, _failure(
+            INPUT_UNREADABLE,
+            "input directory is a symlink; symlinks are never followed",
+            {"input_rel": input_rel},
+        ), True
+    if not stat.S_ISDIR(root_mode):
+        return None, _failure(
+            INPUT_UNREADABLE,
+            "input path is not a directory",
+            {"input_rel": input_rel},
+        ), True
+
+    try:
+        entries = _scan_input_entries(input_path, input_rel, digests_enabled=digests_enabled)
+    except _InputScanError as scan_error:
+        return None, _failure(
+            INPUT_UNREADABLE,
+            "input inventory could not be completed",
+            {
+                "input_rel": input_rel,
+                "path": str(scan_error.path),
+                "reason": str(scan_error.original),
+            },
+        ), True
+
+    entries.sort(key=lambda entry: entry["path"])
+    return (
+        {
+            "retained_in_place": True,
+            "no_input_content_copied": True,
+            "lstat_entries": entries,
+        },
+        None,
+        True,
     )
