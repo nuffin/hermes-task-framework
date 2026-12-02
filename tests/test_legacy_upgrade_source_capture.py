@@ -2448,3 +2448,460 @@ def test_leaf07_routing_values_are_exactly_regular_or_symlink(tmp_path):
         assert (route is None) != (failure is None)
         if route is not None:
             assert route in ("regular", "symlink")
+
+
+# Leaf 08 — capture_regular_source_file
+
+_CAPTURE_CODES = frozenset({"CAPTURE_WRITE_FAILED", "CAPTURE_DIGEST_MISMATCH"})
+
+_GENERATION_REL = "upgrade-source/20261202-080909"
+
+capture_regular_source_file = legacy_upgrade.capture_regular_source_file
+
+
+def _generation(tmp_path: Path) -> str:
+    (tmp_path / Path(_GENERATION_REL)).mkdir(parents=True, exist_ok=True)
+    return _GENERATION_REL
+
+
+def _capture_spec(path: str, category: str = "task-document", reason=None) -> dict:
+    return {
+        "path": path,
+        "category": category,
+        "reason": reason,
+        "secret_like": None,
+    }
+
+
+def _assert_capture_failure(failure, code: str) -> None:
+    assert isinstance(failure, dict)
+    assert set(failure) == {"code", "message", "context"}
+    assert failure["code"] == code
+    assert code in _CAPTURE_CODES
+    assert isinstance(failure["message"], str) and failure["message"]
+    assert failure["context"] is None or isinstance(failure["context"], dict)
+
+
+def _sha256(path: Path) -> str:
+    import hashlib
+
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _envelope_listing(tmp_path: Path) -> set[str]:
+    """Generation-relative listing of everything under upgrade-source/."""
+    envelope = tmp_path / "upgrade-source"
+    if not envelope.is_dir():
+        return set()
+    return {
+        str(p.relative_to(envelope)) for p in sorted(envelope.rglob("*"))
+    }
+
+
+def test_leaf08_copies_source_bytes_byte_for_byte(tmp_path):
+    gen = _generation(tmp_path)
+    payload = b"\x00\x01\xffbinary \xe2\x9c\x93 bytes\n" * 3
+    (tmp_path / "TASK.md").write_bytes(payload)
+    record, failure = capture_regular_source_file(
+        tmp_path, _capture_spec("TASK.md"), gen
+    )
+    assert failure is None
+    assert record is not None
+    stored = tmp_path / record["stored_rel"]
+    assert stored.is_file()
+    assert stored.read_bytes() == payload
+
+
+def test_leaf08_source_and_stored_digests_match_returned_record(tmp_path):
+    gen = _generation(tmp_path)
+    (tmp_path / "TASK.md").write_text("body", encoding="utf-8")
+    record, failure = capture_regular_source_file(
+        tmp_path, _capture_spec("TASK.md"), gen
+    )
+    assert failure is None
+    assert record is not None
+    assert set(record) == {
+        "path",
+        "category",
+        "reason",
+        "size",
+        "sha256",
+        "stored_rel",
+    }
+    assert record["path"] == "TASK.md"
+    assert record["category"] == "task-document"
+    assert record["reason"] is None
+    assert record["size"] == len(b"body")
+    assert record["sha256"] == _sha256(tmp_path / "TASK.md")
+    assert record["sha256"] == _sha256(tmp_path / record["stored_rel"])
+    assert (
+        record["stored_rel"]
+        == f"{gen}/task-documents/TASK.md"
+    )
+
+
+def test_leaf08_source_content_and_mode_unchanged(tmp_path):
+    gen = _generation(tmp_path)
+    payload = b"keep me exactly\n"
+    source = tmp_path / "TASK.md"
+    source.write_bytes(payload)
+    os.chmod(source, 0o640)
+    before_mode = stat.S_IMODE(os.lstat(source).st_mode)
+    before_digest = _sha256(source)
+    record, failure = capture_regular_source_file(
+        tmp_path, _capture_spec("TASK.md"), gen
+    )
+    assert failure is None
+    assert record is not None
+    assert source.read_bytes() == payload
+    assert _sha256(source) == before_digest
+    assert stat.S_IMODE(os.lstat(source).st_mode) == before_mode
+    assert stat.S_ISREG(os.lstat(source).st_mode)
+
+
+def test_leaf08_two_distinct_specs_two_distinct_stored_files(tmp_path):
+    gen = _generation(tmp_path)
+    (tmp_path / "TASK.md").write_text("task", encoding="utf-8")
+    (tmp_path / "STEP.md").write_text("step", encoding="utf-8")
+    first, failure = capture_regular_source_file(
+        tmp_path, _capture_spec("TASK.md"), gen
+    )
+    assert failure is None
+    second, failure = capture_regular_source_file(
+        tmp_path, _capture_spec("STEP.md", "step-brief"), gen
+    )
+    assert failure is None
+    assert first["stored_rel"] != second["stored_rel"]
+    assert (tmp_path / first["stored_rel"]).is_file()
+    assert (tmp_path / second["stored_rel"]).is_file()
+    assert (tmp_path / first["stored_rel"]).read_text(encoding="utf-8") == "task"
+    assert (tmp_path / second["stored_rel"]).read_text(encoding="utf-8") == "step"
+
+
+def test_leaf08_stored_path_under_requested_generation_prefix(tmp_path):
+    gen = _generation(tmp_path)
+    (tmp_path / "CLAIM.md").write_text("claim", encoding="utf-8")
+    record, failure = capture_regular_source_file(
+        tmp_path, _capture_spec("CLAIM.md", "completion-claim"), gen
+    )
+    assert failure is None
+    assert record is not None
+    stored_rel = record["stored_rel"]
+    assert stored_rel.startswith(f"{gen}/")
+    parts = PurePosixPath(stored_rel).parts
+    assert parts[:2] == PurePosixPath(gen).parts
+    assert stored_rel == f"{gen}/completion-claims/CLAIM.md"
+    stored_abs = tmp_path / stored_rel
+    assert stored_abs.is_file()
+    assert stored_abs.parent == tmp_path / gen / "completion-claims"
+
+
+def test_leaf08_existing_generation_reused_no_unrelated_files(tmp_path):
+    gen = _generation(tmp_path)
+    gen_id = gen.split("/")[-1]
+    preexisting = tmp_path / gen / "README.md"
+    preexisting.write_text("preexisting", encoding="utf-8")
+    before = _envelope_listing(tmp_path)
+    (tmp_path / "TASK.md").write_text("body", encoding="utf-8")
+    record, failure = capture_regular_source_file(
+        tmp_path, _capture_spec("TASK.md"), gen
+    )
+    assert failure is None
+    assert record is not None
+    after = _envelope_listing(tmp_path)
+    assert after - before == {
+        f"{gen_id}/task-documents",
+        f"{gen_id}/task-documents/TASK.md",
+    }
+    assert preexisting.read_text(encoding="utf-8") == "preexisting"
+
+
+def test_leaf08_unwritable_envelope_parent_returns_capture_write_failed(tmp_path):
+    gen = _generation(tmp_path)
+    gen_id = gen.split("/")[-1]
+    (tmp_path / "TASK.md").write_text("body", encoding="utf-8")
+    category_dir = tmp_path / gen / "task-documents"
+    category_dir.mkdir()
+    os.chmod(category_dir, 0o500)
+    try:
+        record, failure = capture_regular_source_file(
+            tmp_path, _capture_spec("TASK.md"), gen
+        )
+        assert record is None
+        assert failure is not None
+        _assert_capture_failure(failure, "CAPTURE_WRITE_FAILED")
+        context = failure["context"]
+        assert context is not None
+        assert context["write_set"] == [f"{gen}/task-documents/TASK.md"]
+        assert f"{gen_id}/task-documents/TASK.md" not in _envelope_listing(tmp_path)
+    finally:
+        os.chmod(category_dir, 0o700)
+
+
+def test_leaf08_write_oserror_returns_capture_write_failed(tmp_path):
+    gen = _generation(tmp_path)
+    (tmp_path / "TASK.md").write_text("body", encoding="utf-8")
+    real_open = os.open
+
+    def failing_open(path, flags, *args, **kwargs):
+        if os.fspath(path) == os.fspath(tmp_path / gen / "task-documents" / "TASK.md"):
+            raise OSError(28, "simulated no space left on device")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(os, "open", failing_open)
+    try:
+        record, failure = capture_regular_source_file(
+            tmp_path, _capture_spec("TASK.md"), gen
+        )
+    finally:
+        monkeypatch.undo()
+    assert record is None
+    assert failure is not None
+    _assert_capture_failure(failure, "CAPTURE_WRITE_FAILED")
+    assert failure["context"]["write_set"] == [
+        f"{gen}/task-documents/TASK.md"
+    ]
+    assert (tmp_path / gen / "task-documents").is_dir()
+    assert not (tmp_path / gen / "task-documents" / "TASK.md").exists()
+
+
+def test_leaf08_existing_stored_file_refused_not_overwritten(tmp_path):
+    gen = _generation(tmp_path)
+    (tmp_path / "TASK.md").write_text("new body", encoding="utf-8")
+    stored = tmp_path / gen / "task-documents" / "TASK.md"
+    stored.parent.mkdir(parents=True)
+    stored.write_text("existing evidence", encoding="utf-8")
+    before = stored.read_bytes()
+    record, failure = capture_regular_source_file(
+        tmp_path, _capture_spec("TASK.md"), gen
+    )
+    assert record is None
+    assert failure is not None
+    _assert_capture_failure(failure, "CAPTURE_WRITE_FAILED")
+    assert stored.read_bytes() == before
+    assert (tmp_path / "TASK.md").read_text(encoding="utf-8") == "new body"
+
+
+def test_leaf08_symlink_source_refused_without_following(tmp_path):
+    gen = _generation(tmp_path)
+    (tmp_path / "real.md").write_text("real", encoding="utf-8")
+    os.symlink("real.md", tmp_path / "link.md")
+    before = _envelope_listing(tmp_path)
+    record, failure = capture_regular_source_file(
+        tmp_path, _capture_spec("link.md"), gen
+    )
+    assert record is None
+    assert failure is not None
+    _assert_capture_failure(failure, "CAPTURE_WRITE_FAILED")
+    assert failure["context"]["write_set"] == []
+    assert os.readlink(tmp_path / "link.md") == "real.md"
+    assert (tmp_path / "real.md").read_text(encoding="utf-8") == "real"
+    assert _envelope_listing(tmp_path) == before
+
+
+def test_leaf08_symlink_race_between_lstat_and_open_refused(tmp_path):
+    # Simulate the regular->symlink race: lstat sees a regular file but
+    # by open time the path is a symlink.  O_NOFOLLOW makes the open
+    # itself fail (ELOOP); the fallback path has no O_NOFOLLOW, so the
+    # identity check catches it.  Either way the refusal is closed.
+    gen = _generation(tmp_path)
+    (tmp_path / "real.md").write_text("real", encoding="utf-8")
+    raced = tmp_path / "raced.md"
+    raced.write_text("original", encoding="utf-8")
+    source_abs = tmp_path / "raced.md"
+
+    if hasattr(os, "O_NOFOLLOW"):
+        # With O_NOFOLLOW the open on a symlinked path raises ELOOP
+        # directly: emulate the post-lstat swap.
+        real_open = os.open
+
+        def swap_open(path, flags, *args, **kwargs):
+            if os.fspath(path) == os.fspath(source_abs) and not (
+                flags & os.O_WRONLY
+            ):
+                os.unlink(raced)
+                os.symlink("real.md", raced)
+            return real_open(path, flags, *args, **kwargs)
+
+        mp = pytest.MonkeyPatch()
+        mp.setattr(os, "open", swap_open)
+        try:
+            record, failure = capture_regular_source_file(
+                tmp_path, _capture_spec("raced.md"), gen
+            )
+        finally:
+            mp.undo()
+        assert record is None
+        assert failure is not None
+        _assert_capture_failure(failure, "CAPTURE_WRITE_FAILED")
+        assert failure["context"]["write_set"] == []
+        assert "raced.md" not in _envelope_listing(tmp_path)
+    else:
+        # Without O_NOFOLLOW: swap before open so the fstat identity
+        # check must refuse the changed source.
+        real_lstat = os.lstat
+        state = {"swapped": False}
+
+        def swap_lstat(path, *args, **kwargs):
+            result = real_lstat(path, *args, **kwargs)
+            if os.fspath(path) == os.fspath(source_abs) and not state["swapped"]:
+                state["swapped"] = True
+                os.unlink(raced)
+                os.symlink("real.md", raced)
+            return result
+
+        mp = pytest.MonkeyPatch()
+        mp.setattr(os, "lstat", swap_lstat)
+        try:
+            record, failure = capture_regular_source_file(
+                tmp_path, _capture_spec("raced.md"), gen
+            )
+        finally:
+            mp.undo()
+        assert record is None
+        assert failure is not None
+        _assert_capture_failure(failure, "CAPTURE_WRITE_FAILED")
+
+
+def test_leaf08_non_regular_source_refused(tmp_path):
+    gen = _generation(tmp_path)
+    (tmp_path / "adir").mkdir()
+    record, failure = capture_regular_source_file(
+        tmp_path, _capture_spec("adir"), gen
+    )
+    assert record is None
+    assert failure is not None
+    _assert_capture_failure(failure, "CAPTURE_WRITE_FAILED")
+    assert (tmp_path / gen / "task-documents").is_dir() is False
+
+
+def test_leaf08_corrupted_stored_write_returns_capture_digest_mismatch(
+    tmp_path, monkeypatch
+):
+    gen = _generation(tmp_path)
+    (tmp_path / "TASK.md").write_text("honest bytes", encoding="utf-8")
+    stored = tmp_path / gen / "task-documents" / "TASK.md"
+    real_open = os.open
+    real_write = os.write
+
+    def corrupting_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if (
+            os.fspath(path) == os.fspath(stored)
+            and (flags & os.O_WRONLY)
+            and (flags & os.O_CREAT)
+        ):
+            monkeypatch.setattr(os, "write", _corrupting_write_factory(fd))
+        return fd
+
+    def _corrupting_write_factory(stored_fd):
+        def wrapped(fd, data, *args, **kwargs):
+            data = bytes(data)
+            if fd == stored_fd:
+                return real_write(fd, b"X" * len(data))
+            return real_write(fd, data, *args, **kwargs)
+
+        return wrapped
+
+    monkeypatch.setattr(os, "open", corrupting_open)
+    record, failure = capture_regular_source_file(
+        tmp_path, _capture_spec("TASK.md"), gen
+    )
+    monkeypatch.undo()
+    assert record is None
+    assert failure is not None
+    _assert_capture_failure(failure, "CAPTURE_DIGEST_MISMATCH")
+    context = failure["context"]
+    assert context["write_set"] == [f"{gen}/task-documents/TASK.md"]
+    assert context["source_sha256"] == _sha256(tmp_path / "TASK.md")
+    # The partial stored file is preserved as evidence, not deleted.
+    assert stored.is_file()
+    assert stored.read_bytes() == b"X" * len(b"honest bytes")
+    assert (tmp_path / "TASK.md").read_text(encoding="utf-8") == "honest bytes"
+
+
+def test_leaf08_no_manifest_or_path_map_files_written(tmp_path):
+    gen = _generation(tmp_path)
+    gen_id = gen.split("/")[-1]
+    (tmp_path / "TASK.md").write_text("body", encoding="utf-8")
+    record, failure = capture_regular_source_file(
+        tmp_path, _capture_spec("TASK.md"), gen
+    )
+    assert failure is None
+    listing = _envelope_listing(tmp_path)
+    assert listing == {
+        gen_id,
+        f"{gen_id}/task-documents",
+        f"{gen_id}/task-documents/TASK.md",
+    }
+    for forbidden in (
+        "source-manifest.json",
+        "path-map.json",
+        "task-summary.json",
+        "README.md",
+    ):
+        assert (tmp_path / gen / forbidden).exists() is False
+    assert not any(p.is_symlink() for p in (tmp_path / gen).rglob("*"))
+
+
+def test_leaf08_reason_code_family_is_closed():
+    assert legacy_upgrade.CAPTURE_WRITE_FAILED == "CAPTURE_WRITE_FAILED"
+    assert legacy_upgrade.CAPTURE_DIGEST_MISMATCH == "CAPTURE_DIGEST_MISMATCH"
+    assert legacy_upgrade._CAPTURE_FAILURE_CODES == _CAPTURE_CODES
+    assert legacy_upgrade.CapturedFile is not None
+
+
+def test_leaf08_nested_source_stored_under_generation(tmp_path):
+    gen = _generation(tmp_path)
+    nested = tmp_path / "docs" / "deep"
+    nested.mkdir(parents=True)
+    (nested / "TASK.md").write_text("deep", encoding="utf-8")
+    record, failure = capture_regular_source_file(
+        tmp_path, _capture_spec("docs/deep/TASK.md"), gen
+    )
+    assert failure is None
+    assert record is not None
+    assert record["path"] == "docs/deep/TASK.md"
+    assert (
+        record["stored_rel"] == f"{gen}/task-documents/TASK.md"
+    )
+    assert (tmp_path / record["stored_rel"]).read_text(encoding="utf-8") == "deep"
+
+
+def test_leaf08_unusable_abs_root_fails_closed(tmp_path):
+    gen = _generation(tmp_path)
+    for root in (12, object()):
+        record, failure = capture_regular_source_file(
+            root, _capture_spec("TASK.md"), gen
+        )
+        assert record is None
+        assert failure is not None
+        _assert_capture_failure(failure, "CAPTURE_WRITE_FAILED")
+
+
+def test_leaf08_missing_source_returns_capture_write_failed(tmp_path):
+    gen = _generation(tmp_path)
+    gen_id = gen.split("/")[-1]
+    record, failure = capture_regular_source_file(
+        tmp_path, _capture_spec("nope.md"), gen
+    )
+    assert record is None
+    assert failure is not None
+    _assert_capture_failure(failure, "CAPTURE_WRITE_FAILED")
+    assert f"{gen_id}/task-documents" not in _envelope_listing(tmp_path)
+
+
+def test_leaf08_reason_from_spec_is_carried(tmp_path):
+    gen = _generation(tmp_path)
+    (tmp_path / "TASK.md").write_text("body", encoding="utf-8")
+    record, failure = capture_regular_source_file(
+        tmp_path,
+        _capture_spec("TASK.md", "output-manifest", "referenced by a claim"),
+        gen,
+    )
+    assert failure is None
+    assert record is not None
+    assert record["category"] == "output-manifest"
+    assert record["reason"] == "referenced by a claim"
+    assert record["stored_rel"] == f"{gen}/output-manifests/TASK.md"

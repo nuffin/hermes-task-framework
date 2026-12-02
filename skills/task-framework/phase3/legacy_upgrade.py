@@ -2,7 +2,7 @@
 
 This module implements the function-level split of the legacy upgrade
 source-capture pipeline.  Each leaf of the design adds exactly one function
-to this module; this commit carries Leaf 01 through Leaf 06.
+to this module; this commit carries Leaf 01 through Leaf 08.
 
 Leaf 01 — ``normalize_relative_path``
     Pure normalization of exactly one caller-supplied path value into a
@@ -71,9 +71,24 @@ Leaf 07 — ``precheck_regular_source``
     an existing non-symlink directory (``SOURCE_SYMLINK_ANCESTOR``
     otherwise).  No source byte is ever opened, read, or digested; no
     link text is read; no symlink is relocated; nothing is written.
+
+Leaf 08 — ``capture_regular_source_file``
+    Byte-preserving capture of exactly one regular source file, already
+    routed ``"regular"`` by Leaf 07, into an existing generation
+    envelope.  The source is opened without following symlinks
+    (``O_NOFOLLOW`` where the platform supports it, otherwise
+    lstat-before-open plus fstat identity verification) and read once;
+    exactly one stored regular file is written under
+    ``<generation_rel>/<category-dir>/<stored-tail>`` with an immediate
+    SHA-256 digest readback of both the source and the stored bytes.
+    The source is never moved, deleted, rewritten, or truncated, and no
+    manifest, path-map, symlink, event, receipt, or projection file is
+    ever written.  The only reason codes owned here are
+    ``CAPTURE_WRITE_FAILED`` and ``CAPTURE_DIGEST_MISMATCH``.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import stat
@@ -241,6 +256,41 @@ _SOURCE_FAILURE_CODES: frozenset[str] = frozenset(
 # never a refusal.
 _SOURCE_ROUTE_REGULAR = "regular"
 _SOURCE_ROUTE_SYMLINK = "symlink"
+
+# Closed ``CapturedFile`` dict shape (design §2, Leaf 08): {"path": str,
+# "category": str, "reason": str | None, "size": int, "sha256": str,
+# "stored_rel": str}.  No manifest, event, actor, or acceptance fields.
+CapturedFile = dict[str, Any]
+
+# Leaf 08 owns the complete two-member ``CAPTURE_*`` reason-code family
+# (design §2, reason-code ownership rule): a safe-open/write/readback
+# ``OSError`` (including the symlink-safety open refusal) maps to
+# ``CAPTURE_WRITE_FAILED``; a stored-bytes digest that does not equal the
+# source digest maps to ``CAPTURE_DIGEST_MISMATCH``.  No other leaf
+# defines or emits these codes, and this leaf defines no other family.
+CAPTURE_WRITE_FAILED = "CAPTURE_WRITE_FAILED"
+CAPTURE_DIGEST_MISMATCH = "CAPTURE_DIGEST_MISMATCH"
+
+_CAPTURE_FAILURE_CODES: frozenset[str] = frozenset(
+    (CAPTURE_WRITE_FAILED, CAPTURE_DIGEST_MISMATCH)
+)
+
+# Category-directory convention (Step 01 schema envelope layout): each
+# allowed Leaf 03 category maps to exactly one closed plural directory
+# name directly under the generation envelope.  No other directory may
+# be created by this leaf.
+_CATEGORY_DIRECTORY_NAMES: dict[str, str] = {
+    "task-document": "task-documents",
+    "step-brief": "step-briefs",
+    "completion-claim": "completion-claims",
+    "output-manifest": "output-manifests",
+}
+
+# ``os.open`` flags for the no-follow source read.  ``O_BINARY`` keeps
+# the read byte-exact on platforms that define it; ``O_NOFOLLOW`` is
+# added only where the platform supports it.
+_OPEN_READ_FLAGS = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+_OPEN_READ_NOFOLLOW_FLAGS = _OPEN_READ_FLAGS | getattr(os, "O_NOFOLLOW", 0)
 
 
 def _under_excluded_prefix(normalized: str) -> bool:
@@ -1293,3 +1343,367 @@ def precheck_regular_source(
             {"path": rel},
         )
     return _SOURCE_ROUTE_REGULAR, None
+
+
+def _safe_open_source_no_follow(path: Path) -> int:
+    """Open exactly one regular source for reading without following symlinks.
+
+    Where the platform supports ``O_NOFOLLOW`` the flag is used, so a
+    symlinked final component fails at the ``open`` syscall itself
+    (``ELOOP``).  On platforms without it, the fallback is
+    lstat-before-open plus an fstat identity check on the opened
+    descriptor: the pre-open lstat must be a regular file, the open
+    must not fail, and the post-open ``fstat`` must be a regular file
+    with the same ``st_dev``/``st_ino`` as the lstat — a source that
+    changed from a regular file into a symlink (or anything else)
+    between precheck and open therefore fails closed.
+
+    Returns the open file descriptor.  Raises ``OSError`` on any
+    refusal; the caller maps that to exactly one ``CAPTURE_WRITE_FAILED``
+    failure.
+    """
+    if hasattr(os, "O_NOFOLLOW"):
+        return os.open(path, _OPEN_READ_NOFOLLOW_FLAGS)
+
+    pre = os.lstat(path)
+    if not stat.S_ISREG(pre.st_mode):
+        raise OSError(errno.ELOOP, "source is not a regular file", os.fspath(path))
+    fd = os.open(path, _OPEN_READ_FLAGS)
+    try:
+        post = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        raise
+    if not stat.S_ISREG(post.st_mode) or (
+        post.st_dev, post.st_ino
+    ) != (pre.st_dev, pre.st_ino):
+        os.close(fd)
+        raise OSError(
+            errno.ELOOP, "source changed between lstat and open", os.fspath(path)
+        )
+    return fd
+
+
+def capture_regular_source_file(
+    abs_root: Path,
+    spec: SourceSpec,
+    generation_rel: str,
+) -> tuple[CapturedFile | None, Failure | None]:
+    """Capture exactly one regular source file byte-preserving.
+
+    The source path is exactly ``abs_root / spec["path"]`` and the
+    stored path is exactly
+    ``abs_root / generation_rel / <category-dir> / <stored-tail>``
+    (category directory per the Step 01 schema envelope layout,
+    stored tail = the source basename).  The stored relative path is
+    returned as ``stored_rel`` and always remains under
+    ``generation_rel``.
+
+    Semantics, in order:
+
+    * one safe no-follow source read (``O_NOFOLLOW`` where available,
+      otherwise lstat-before-open plus fstat identity verification);
+      the source is read once and its bytes are preserved exactly;
+    * exactly one write: the stored file's parent directory is created
+      with ``mkdir(parents=True, exist_ok=True)`` and the stored file
+      itself is created with an atomic no-overwrite ``O_CREAT | O_EXCL``
+      open — an existing stored file is never silently overwritten;
+    * immediate readback: the stored bytes are digested and must equal
+      the source digest and ``record["sha256"]``; the stored lstat must
+      be a regular file; the source lstat after capture must still be
+      regular with the same size and the same content digest as before
+      capture;
+    * the source is never moved, deleted, rewritten, or truncated, and
+      nothing outside the one stored file and its parent directory is
+      ever written (no manifests, path maps, symlinks, events,
+      receipts, or projections).
+
+    On success the record is exactly the closed six-key
+    ``CapturedFile``::
+
+        {"path": str, "category": str, "reason": str | None,
+         "size": int, "sha256": str, "stored_rel": str}
+
+    On refusal the return is ``(None, Failure)`` with exactly one of
+    this leaf's two reason codes:
+
+    * ``CAPTURE_WRITE_FAILED`` — an unusable ``abs_root``/``spec``/
+      ``generation_rel``, an unsafe (symlink-raced or non-regular)
+      source open, or any mkdir/open/read/write/readback-st open
+      ``OSError``;
+    * ``CAPTURE_DIGEST_MISMATCH`` — the stored-bytes digest differs
+      from the source digest, or the post-capture source digest
+      differs from its pre-capture digest.
+
+    A failed capture never silently deletes or overwrites the partial
+    stored file; where a stored path was attempted the failure context
+    carries ``write_set`` listing exactly that ``stored_rel``.
+    """
+    # 0. ``abs_root`` must be a usable path value; a non-path root can
+    #    never be read or written, which fails closed.
+    try:
+        root = Path(os.fspath(abs_root))
+    except (TypeError, ValueError):
+        return None, _failure(
+            CAPTURE_WRITE_FAILED,
+            "abs_root is not a usable path value",
+            {"abs_root_type": type(abs_root).__name__},
+        )
+
+    # The spec is already validated and routed "regular" by Leaf 07;
+    # its path is a plain normalized task-root-relative string.  Read
+    # it exactly once and fail closed when unusable.
+    if not isinstance(spec, Mapping):
+        return None, _failure(
+            CAPTURE_WRITE_FAILED,
+            "source spec is not a mapping",
+            {"spec_type": type(spec).__name__},
+        )
+    rel = spec.get("path")
+    if not isinstance(rel, str) or not rel:
+        return None, _failure(
+            CAPTURE_WRITE_FAILED,
+            "source spec does not carry a usable relative path",
+            {"path": rel if isinstance(rel, str) else None},
+        )
+    parts = rel.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None, _failure(
+            CAPTURE_WRITE_FAILED,
+            "source spec path is not a normalized relative path",
+            {"path": rel},
+        )
+
+    # ``generation_rel`` must be a usable normalized relative path that
+    # the stored path can safely live under; the design routes this in
+    # from Leaf 05 as e.g. "upgrade-source/20261202-024013".
+    if not isinstance(generation_rel, str) or not generation_rel.strip():
+        return None, _failure(
+            CAPTURE_WRITE_FAILED,
+            "generation_rel is not a usable relative path value",
+            {"generation_rel_type": type(generation_rel).__name__},
+        )
+    gen_parts = generation_rel.strip().split("/")
+    if any(
+        part in ("", ".", "..") or part.startswith("\\")
+        for part in gen_parts
+    ):
+        return None, _failure(
+            CAPTURE_WRITE_FAILED,
+            "generation_rel is not a normalized relative path",
+            {"generation_rel": generation_rel},
+        )
+
+    # 1. Category directory: one closed mapping from the spec's
+    #    (already allowlisted) category to its envelope directory name.
+    category = spec.get("category")
+    if not isinstance(category, str) or category not in _CATEGORY_DIRECTORY_NAMES:
+        return None, _failure(
+            CAPTURE_WRITE_FAILED,
+            "source spec category has no category directory",
+            {"category": category if isinstance(category, str) else None},
+        )
+    stored_tail = parts[-1]
+    stored_rel = "/".join(
+        gen_parts + [_CATEGORY_DIRECTORY_NAMES[category], stored_tail]
+    )
+    stored_abs = root / stored_rel
+
+    # 2. Safe no-follow source read.  A source that cannot be inspected
+    #    or is not a regular file fails closed with
+    #    CAPTURE_WRITE_FAILED before any write happens (empty write
+    #    set: no stored path was attempted).
+    source_abs = root / rel
+    try:
+        pre_source_lstat = os.lstat(source_abs)
+    except OSError as original:
+        return None, _failure(
+            CAPTURE_WRITE_FAILED,
+            "source cannot be inspected",
+            {"path": rel, "reason": str(original), "write_set": []},
+        )
+    if not stat.S_ISREG(pre_source_lstat.st_mode):
+        return None, _failure(
+            CAPTURE_WRITE_FAILED,
+            "source is not a regular file",
+            {
+                "path": rel,
+                "mode_type": stat.S_IFMT(pre_source_lstat.st_mode),
+                "write_set": [],
+            },
+        )
+
+    # 3. Safe no-follow source open.  A source that cannot be opened
+    #    without following a symlink — e.g. a regular-to-symlink race
+    #    between the precheck and this open — fails closed with
+    #    CAPTURE_WRITE_FAILED before any directory or file is written.
+    try:
+        source_fd = _safe_open_source_no_follow(source_abs)
+    except OSError as original:
+        return None, _failure(
+            CAPTURE_WRITE_FAILED,
+            "source could not be opened without following a symlink",
+            {"path": rel, "reason": str(original), "write_set": []},
+        )
+
+    # 4. The one permitted parent-directory write, then the one
+    #    exclusive no-overwrite stored-file write.  Any mkdir/open/
+    #    read/write OSError is CAPTURE_WRITE_FAILED; the partial
+    #    stored file is left in place as evidence.
+    try:
+        try:
+            stored_abs.parent.mkdir(parents=True, exist_ok=True)
+            stored_fd = os.open(
+                stored_abs,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+            )
+            try:
+                digest = hashlib.sha256()
+                size = 0
+                while True:
+                    chunk = os.read(source_fd, _DIGEST_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    size += len(chunk)
+                    view = memoryview(chunk)
+                    offset = 0
+                    while offset < len(view):
+                        offset += os.write(stored_fd, view[offset:])
+            finally:
+                os.close(stored_fd)
+        finally:
+            os.close(source_fd)
+    except OSError as original:
+        return None, _failure(
+            CAPTURE_WRITE_FAILED,
+            "stored file could not be written",
+            {
+                "path": rel,
+                "stored_rel": stored_rel,
+                "reason": str(original),
+                "write_set": [stored_rel],
+            },
+        )
+    source_digest = digest.hexdigest()
+
+    # 5. Digest readback.  The stored bytes must be a regular file
+    #    whose digest equals the source digest exactly.  A mismatch
+    #    (including a simulated corrupted write) refuses with
+    #    CAPTURE_DIGEST_MISMATCH and never deletes or overwrites the
+    #    partial stored file.
+    try:
+        stored_lstat = os.lstat(stored_abs)
+    except OSError as original:
+        return None, _failure(
+            CAPTURE_WRITE_FAILED,
+            "stored file cannot be inspected after write",
+            {
+                "path": rel,
+                "stored_rel": stored_rel,
+                "reason": str(original),
+                "write_set": [stored_rel],
+            },
+        )
+    if not stat.S_ISREG(stored_lstat.st_mode):
+        return None, _failure(
+            CAPTURE_DIGEST_MISMATCH,
+            "stored file is not a regular file",
+            {
+                "path": rel,
+                "stored_rel": stored_rel,
+                "size": stored_lstat.st_size,
+                "write_set": [stored_rel],
+            },
+        )
+    stored_digest = _digest_regular_file(stored_abs)
+    if stored_digest != source_digest:
+        return None, _failure(
+            CAPTURE_DIGEST_MISMATCH,
+            "stored bytes digest does not equal the source digest",
+            {
+                "path": rel,
+                "stored_rel": stored_rel,
+                "source_sha256": source_digest,
+                "stored_sha256": stored_digest,
+                "write_set": [stored_rel],
+            },
+        )
+
+    # 6. Source-unchanged readback: the source lstat must still be a
+    #    regular file of the same size, and its content digest must
+    #    still equal the digest computed from the bytes this function
+    #    read.  A source mutated concurrently therefore refuses with
+    #    CAPTURE_DIGEST_MISMATCH rather than reporting success.
+    try:
+        post_source_lstat = os.lstat(source_abs)
+    except OSError as original:
+        return None, _failure(
+            CAPTURE_DIGEST_MISMATCH,
+            "source cannot be inspected after capture",
+            {
+                "path": rel,
+                "stored_rel": stored_rel,
+                "reason": str(original),
+                "write_set": [stored_rel],
+            },
+        )
+    if not stat.S_ISREG(post_source_lstat.st_mode) or (
+        post_source_lstat.st_size != pre_source_lstat.st_size
+    ):
+        return None, _failure(
+            CAPTURE_DIGEST_MISMATCH,
+            "source changed during capture",
+            {
+                "path": rel,
+                "stored_rel": stored_rel,
+                "write_set": [stored_rel],
+            },
+        )
+    try:
+        recheck_fd = _safe_open_source_no_follow(source_abs)
+        try:
+            recheck_digest = hashlib.sha256()
+            while True:
+                chunk = os.read(recheck_fd, _DIGEST_CHUNK_SIZE)
+                if not chunk:
+                    break
+                recheck_digest.update(chunk)
+        finally:
+            os.close(recheck_fd)
+    except OSError as original:
+        return None, _failure(
+            CAPTURE_WRITE_FAILED,
+            "source cannot be re-opened after capture",
+            {
+                "path": rel,
+                "stored_rel": stored_rel,
+                "reason": str(original),
+                "write_set": [stored_rel],
+            },
+        )
+    post_source_digest = recheck_digest.hexdigest()
+    if post_source_digest != source_digest:
+        return None, _failure(
+            CAPTURE_DIGEST_MISMATCH,
+            "source digest changed during capture",
+            {
+                "path": rel,
+                "stored_rel": stored_rel,
+                "write_set": [stored_rel],
+            },
+        )
+
+    # 6. Closed success record: exactly the six CapturedFile keys.
+    reason = spec.get("reason")
+    return (
+        {
+            "path": rel,
+            "category": category,
+            "reason": reason if isinstance(reason, str) or reason is None else None,
+            "size": size,
+            "sha256": source_digest,
+            "stored_rel": stored_rel,
+        },
+        None,
+    )
