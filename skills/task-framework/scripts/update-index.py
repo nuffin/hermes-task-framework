@@ -10,8 +10,12 @@ Regenerates both legacy human-facing indexes:
 Usage:
   python3 scripts/update-index.py                     # default: configured root or ~/studio/hermes/tasks
   python3 scripts/update-index.py --tasks-dir /path   # custom path
+  python3 scripts/update-index.py --help              # print this usage and exit; no index file is touched
+
+Any other argument is rejected with exit code 2 before anything is read or written.
 """
 
+import argparse
 import json
 import os
 import re
@@ -328,11 +332,28 @@ def write_tasks_md(tasks_root):
     path = _write_index_atomically(tasks_root, 'TASKS.md', content)
     return path, len(content)
 
-def main():
-    tasks_root = TASKS_ROOT
-    for i, arg in enumerate(sys.argv[1:]):
-        if arg == '--tasks-dir' and i+2 < len(sys.argv):
-            tasks_root = os.path.abspath(sys.argv[i+2])
+def _build_parser():
+    """Command line: no arguments regenerates both indexes; every other token must be a known flag."""
+    parser = argparse.ArgumentParser(
+        prog="update-index.py",
+        description=(
+            "Regenerate the tasks/ root index files README.md and TASKS.md. Both are legacy "
+            "human-facing projections; canonical state is task-contract.yaml plus replayed events."
+        ),
+    )
+    parser.add_argument(
+        "--tasks-dir",
+        help=(
+            "tasks root to re-index (default: HERMES_TASKS_ROOT or HERMES_TASKS_DIR, then the "
+            "profile or global tasks.data_dir, then ~/studio/hermes/tasks)"
+        ),
+    )
+    return parser
+
+def main(argv=None):
+    # Parsing comes first: --help exits 0 and an unknown argument exits 2 before any lock or write.
+    args = _build_parser().parse_args(argv)
+    tasks_root = os.path.abspath(args.tasks_dir) if args.tasks_dir else TASKS_ROOT
 
     if not os.path.isdir(tasks_root):
         print(f"Error: tasks root not found: {tasks_root}", file=sys.stderr)
