@@ -1,5 +1,27 @@
 # Changelog — task-framework
 
+## 2026-12-17 20:36:16 — v1.6.3
+
+### fix: replace the real-task fixture with a generated generic artifact
+- `tests/fixtures/tp-reindex-legacy-receipt` is now produced by `tests/tools/build_tp_reindex_legacy_fixture.py` on a synthetic task (same pre-attempt-id `reindex-apply` incident shape, single-entry fresh recovery history); it carries no real address, host, project or product name.
+- `tests/test_reindex_legacy_receipt_recovery.py` derives task id, receipt name, dispatch attempt and plan digest from the fixture instead of hard-coding them.
+
+## 2026-12-15 20:26:58 — v1.6.2
+
+### fix: chain the legacy receipt attestation to preserved before-apply digests at any sequence
+- The written-phase journal of a failed guarded apply used to be attested only at history sequence 4, chained to the sequence 1/2 `before-apply` records. Tasks with an earlier failed attempt (extra `before-apply` pairs) could therefore never recover.
+- `chained` now means: the record's `previous_journal_digest` / `previous_recovery_digest` equal the raw digests of preserved `before-apply` records for those paths with a lower sequence; `fresh` means both are null. Sequence numbers are no longer hard-coded.
+- Tests: `tests/test_legacy_chain_sequence_independent.py` prepends an older failed attempt to the exact EIR artifact (recovery still binds) and proves a written record chained to an unpreserved or later-preserved digest is zero-write.
+
+## 2026-12-15 20:19:12 — v1.6.1
+
+### fix: bind guarded repair receipts to dispatch attempts and recover pre-attempt-id receipts
+- Guarded `repair-apply` and `reindex-apply` receipts now carry the canonical DISPATCHED `attempt_id`, so a freshly written receipt on a dispatched task passes readback instead of leaving `needs_recovery.json` plus a `needs_recovery` journal behind.
+- Readback accepts pre-attempt-id repair receipts only through a closed, journal-attested binding: `_LEGACY_REPAIR_OPERATIONS` maps `repair-apply` to `task-root` and `reindex-apply` to `canonical-index` with the exact receipt-id prefix, result key set, single `rebuild-index` write, INDEX evidence shape, and the written-phase mutation journal preserved in `.mutation-recovery-history.jsonl`.
+- Two attested history layouts are recognised, both fail-closed: `chained` (prior journal and marker preserved as sequence 1/2 `before-apply` records, written journal at sequence 4 chained by their raw digests) and `fresh` (no prior journal or marker existed: the written journal is sequence 1 with null `previous_*` digests; later recovery entries do not invalidate it).
+- A legacy receipt's `result.actor` may be the dispatch actor or the CLI operator identity; the canonical binding stays the top-level `identity` equal to the source event actor.
+- Tests: exact-artifact fixtures `eir-legacy-receipt` and `tp-reindex-legacy-receipt`; guarded recovery preserves the legacy receipt bytes and the marker/journal bytes in the history before `delete-after-readback`; a tampered receipt, history record, or dispatch attempt is zero-write.
+
 ## 2026-12-02 01:42:18 — v1.6.0
 
 ### feat: enforce mode-aware brief schema and fail-closed runtime admission

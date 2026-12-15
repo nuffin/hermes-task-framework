@@ -1,0 +1,14 @@
+schema: "task-contract"
+version: "v1"
+task_id: "legacy-reindex-fixture"
+title: "Legacy reindex fixture"
+description: "generic fixture for the pre-attempt-id reindex-apply recovery test"
+execution_state: "PENDING"
+acceptance_state: "PENDING"
+epoch: 0
+steps: ["collect-input","write-output"]
+execution_profile: "fast"
+review_rounds: 0
+final_review: true
+auto_complete: false
+metadata: {}

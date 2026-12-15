@@ -12,6 +12,7 @@ import base64
 import fcntl
 import json
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -97,7 +98,7 @@ def _recovery_history_readback(root: Path) -> dict[str, Any]:
     raw = path.read_bytes()
     entries: list[dict[str, Any]] = []
     allowed_paths = {_RECOVERY, _MUTATION_JOURNAL}
-    allowed_stages = {"before-apply", "before-failure-marker", "before-failure-journal"}
+    allowed_stages = {"before-apply", "before-failure-marker", "before-failure-journal", "before-clear"}
     for number, line in enumerate(raw.splitlines(), 1):
         if not line.strip():
             raise RuntimeIntegrityError(f"blank recovery history line {number}")
@@ -136,6 +137,139 @@ def _recovery_history_readback(root: Path) -> dict[str, Any]:
             raise RuntimeIntegrityError(f"recovery history line {number} claims a non-JSON record")
         entries.append(copy.deepcopy(value))
     return {"path": _RECOVERY_HISTORY, "exists": True, "digest": content_digest(raw), "entries": entries}
+
+
+# Pre-attempt-id repair receipts are accepted only for these guarded
+# operations, each with its exact plan scope and receipt-id prefix.  The
+# table is closed: an operation outside it has no legacy acceptance path.
+_LEGACY_REPAIR_OPERATIONS: dict[str, tuple[str, str]] = {
+    "repair-apply": ("task-root", "receipt-repair-apply-"),
+    "reindex-apply": ("canonical-index", "receipt-reindex-apply-"),
+}
+
+
+def _legacy_repair_receipt_context(
+    root: Path, history: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Preserve complete source-bound recovery tuples for legacy replay."""
+    context: dict[str, Any] = {
+        "contexts": [],
+        # A pre-attempt-id writer did not persist receipt_context.  Its
+        # append-only history still records the exact guarded operation and
+        # plan digest; retain that tuple as a narrow, read-only attestation.
+        "legacy_plan_contexts": [],
+    }
+
+    def add_record(record: Any) -> None:
+        if not isinstance(record, Mapping):
+            return
+        receipt_context = record.get("receipt_context")
+        if not isinstance(receipt_context, Mapping):
+            return
+        required = {
+            "source_digest", "attempt_id", "actor", "plan_digest",
+            "canonical_snapshot_digest", "pre_receipt_snapshot_id",
+            "write_set", "evidence",
+        }
+        if set(receipt_context) != required:
+            return
+        if (not isinstance(receipt_context["source_digest"], str)
+                or not isinstance(receipt_context["attempt_id"], str)
+                or not receipt_context["attempt_id"]
+                or not isinstance(receipt_context["actor"], dict)
+                or any(
+                    not isinstance(receipt_context[field], str)
+                    for field in (
+                        "plan_digest", "canonical_snapshot_digest",
+                        "pre_receipt_snapshot_id",
+                    )
+                )
+                or not isinstance(receipt_context["write_set"], list)
+                or not isinstance(receipt_context["evidence"], list)
+                or any(not isinstance(action, Mapping)
+                       for action in receipt_context["write_set"])):
+            return
+        context["contexts"].append(copy.deepcopy(dict(receipt_context)))
+
+    for name in (_MUTATION_JOURNAL, _RECOVERY):
+        path = root / name
+        _guarded_path(path, root=root, allow_missing=True, require_regular=True)
+        if path.is_file():
+            try:
+                add_record(json.loads(path.read_text(encoding="utf-8")))
+            except (OSError, json.JSONDecodeError):
+                pass
+    entries = history.get("entries", [])
+    if not isinstance(entries, list):
+        return context
+    # Raw digests of every preserved before-apply journal/marker record with
+    # the sequence that preserved it.  The writer records these immediately
+    # before a guarded apply; the written-phase journal of a failed apply
+    # chains to the pair that preceded it, at whatever sequence earlier
+    # failures left them.
+    prior_digests: dict[str, list[tuple[Any, str]]] = {}
+    for entry in entries:
+        if (isinstance(entry, Mapping) and entry.get("stage") == "before-apply"
+                and isinstance(entry.get("path"), str)
+                and isinstance(entry.get("raw_digest"), str)):
+            prior_digests.setdefault(entry["path"], []).append(
+                (entry.get("sequence"), entry["raw_digest"]))
+
+    def chained_to(path: str, digest: Any, sequence: Any) -> bool:
+        return isinstance(digest, str) and isinstance(sequence, int) and any(
+            isinstance(seq, int) and seq < sequence and raw == digest
+            for seq, raw in prior_digests.get(path, ()))
+
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        record = entry.get("record")
+        add_record(record)
+        # Historical receipts from the pre-attempt-id writer can only be
+        # attested by the append-only journal record.  Do not infer any
+        # receipt fields from this record; retain only its exact operation,
+        # root, phase, and plan binding for a later strict adapter check.
+        # Two writer layouts are attested, both fail-closed:
+        #   chained: a prior journal and marker existed, preserved as
+        #            before-apply records, and the written-phase journal
+        #            chains to their exact raw digests;
+        #   fresh:   no prior journal or marker existed (both previous
+        #            digests are null).
+        if not (isinstance(record, Mapping)
+                and record.get("schema") == "mutation-journal"
+                and record.get("version") == "v1"
+                and isinstance(record.get("operation"), str)
+                and record.get("operation") in _LEGACY_REPAIR_OPERATIONS
+                and record.get("phase") == "written"
+                and record.get("root") == str(root)
+                and isinstance(record.get("plan_digest"), str)
+                and re.fullmatch(r"[0-9a-f]{64}", record["plan_digest"])
+                and set(record) == {
+                    "before_digest", "operation", "phase", "plan_digest",
+                    "previous_journal_digest", "previous_recovery_digest",
+                    "root", "schema", "version",
+                }
+                and entry.get("path") == _MUTATION_JOURNAL
+                and entry.get("stage") == "before-failure-journal"):
+            continue
+        sequence = entry.get("sequence")
+        chained = (
+                chained_to(_MUTATION_JOURNAL, record.get("previous_journal_digest"), sequence)
+                and chained_to(_RECOVERY, record.get("previous_recovery_digest"), sequence))
+        fresh = (
+                record.get("previous_journal_digest") is None
+                and record.get("previous_recovery_digest") is None)
+        if not (chained or fresh):
+            continue
+        context["legacy_plan_contexts"].append({
+            "chain": "chained" if chained else "fresh",
+            "operation": record["operation"], "phase": "written", "root": str(root),
+            "plan_digest": record["plan_digest"],
+            "before_digest": record["before_digest"],
+            "previous_journal_digest": record["previous_journal_digest"],
+            "previous_recovery_digest": record["previous_recovery_digest"],
+        })
+    return context
 
 
 def _held_locks() -> dict[str, Any]:
@@ -1484,6 +1618,256 @@ def compare_and_swap(path: str | Path, expected: Any, replacement: Any) -> bool:
     return True
 
 
+def _legacy_repair_receipt_binding(
+    receipt: Mapping[str, Any], *, source_event: Mapping[str, Any],
+    attempt_id: str, task_id: str, state: Mapping[str, Any],
+    replay_context: Mapping[str, Any], root: Path | None = None,
+) -> bool:
+    """Accept only a legacy receipt bound to one complete recovery tuple."""
+    if (receipt.get("kind") != "repair" or "attempt_id" in receipt
+            or source_event.get("event_type") != "DISPATCHED"
+            or not isinstance(attempt_id, str) or not attempt_id):
+        return False
+    result_head = receipt.get("result")
+    operation = result_head.get("operation") if isinstance(result_head, Mapping) else None
+    operation_shape = _LEGACY_REPAIR_OPERATIONS.get(operation) if isinstance(operation, str) else None
+    if operation_shape is None:
+        return False
+    scope, receipt_prefix = operation_shape
+    source_digest = content_digest(source_event)
+    if (receipt.get("task_id") != task_id
+            or receipt.get("source_digest") != source_digest
+            or source_event.get("task_id") != task_id
+            or receipt.get("epoch") != source_event.get("epoch")
+            or receipt.get("identity") != source_event.get("actor", {})
+            or receipt.get("step_id") != source_event.get("step_id")):
+        return False
+    if state.get("attempt_id") != attempt_id:
+        return False
+    result = receipt.get("result")
+    if not isinstance(result, Mapping):
+        return False
+    # The pre-attempt-id writers recorded the invoking operator in
+    # ``result.actor``: the oldest writer copied the dispatch actor, later
+    # ones recorded the CLI operator identity.  The canonical binding is the
+    # top-level ``identity`` checked above; here only a well-formed operator
+    # identity object is accepted.
+    result_actor = result.get("actor")
+    if not isinstance(result_actor, Mapping):
+        return False
+    if result_actor != source_event.get("actor", {}) and not any(
+            isinstance(result_actor.get(key), str) and result_actor[key]
+            for key in ("identity_id", "session_id")):
+        return False
+    if receipt.get("receipt_id") != f"{receipt_prefix}{source_digest[:20]}":
+        return False
+    if set(result) != {
+        "actor", "canonical_snapshot_digest", "evidence", "mode",
+        "ok", "operation", "plan_digest", "pre_receipt_snapshot_id",
+        "scope", "write_set",
+    }:
+        return False
+    if (result.get("ok") is not True
+            or result.get("operation") != operation
+            or result.get("mode") != "W"
+            or result.get("scope") != scope
+            or not isinstance(result.get("actor"), Mapping)):
+        return False
+    contexts = replay_context.get("contexts") if isinstance(replay_context, Mapping) else None
+    if not isinstance(contexts, (list, tuple)):
+        return False
+
+    def write_shape(value: Any) -> list[dict[str, Any]] | None:
+        if not isinstance(value, list):
+            return None
+        shape: list[dict[str, Any]] = []
+        for action in value:
+            if not isinstance(action, Mapping):
+                return None
+            normalized = copy.deepcopy(dict(action))
+            normalized.pop("expected_digest", None)
+            shape.append(normalized)
+        return shape
+
+    receipt_write_set = result.get("write_set")
+    receipt_shape = write_shape(receipt_write_set)
+    if (receipt_shape is None or not isinstance(receipt_write_set, list)
+            or not isinstance(result.get("evidence"), list)):
+        return False
+    # Exact historical compatibility: the old writer persisted no
+    # receipt_context, so only the append-only ``phase=written`` journal
+    # record can attest the plan.  Everything else remains independently
+    # bound to the canonical DISPATCHED event and the live INDEX readback.
+    legacy_contexts = replay_context.get("legacy_plan_contexts") \
+        if isinstance(replay_context, Mapping) else None
+    if isinstance(legacy_contexts, (list, tuple)):
+        matching = [
+            item for item in legacy_contexts
+            if isinstance(item, Mapping)
+            and item.get("operation") == operation
+            and item.get("phase") == "written"
+            and item.get("root") == (str(root) if root is not None else item.get("root"))
+            and item.get("plan_digest") == result.get("plan_digest")
+        ]
+        if len(matching) == 1:
+            # The historical plan digest is the authoritative adapter binding.
+            # A newly generated plan may have a different digest when this
+            # receipt is replayed from an isolated copy whose absolute root
+            # differs, while its guarded action and live CAS facts still bind
+            # the operation below.
+            digest_fields = (
+                "plan_digest", "canonical_snapshot_digest",
+                "pre_receipt_snapshot_id",
+            )
+            if (any(not isinstance(result.get(field), str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", result[field])
+                    for field in digest_fields)):
+                return False
+            actions = result.get("write_set")
+            evidence = result.get("evidence")
+            if (not isinstance(actions, list) or len(actions) != 1
+                    or not isinstance(actions[0], Mapping)
+                    or set(actions[0]) != {
+                        "schema", "version", "action", "path", "operation",
+                        "owner", "scope", "expected_digest",
+                    }
+                    or actions[0].get("schema") != "repair-write"
+                    or actions[0].get("version") != "v1"
+                    or actions[0].get("action") != "rebuild-index"
+                    or actions[0].get("path") != "INDEX"
+                    or actions[0].get("operation") != "update"
+                    or actions[0].get("owner") != "runtime-reducer"
+                    or actions[0].get("scope") != scope
+                    or not isinstance(actions[0].get("expected_digest"), str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", actions[0]["expected_digest"])
+                    or not isinstance(evidence, list) or len(evidence) != 1
+                    or not isinstance(evidence[0], Mapping)
+                    or set(evidence[0]) != {"path", "digest", "readback_digest", "kind"}
+                    or evidence[0].get("path") != "INDEX"
+                    or evidence[0].get("kind") != "readback"
+                    or evidence[0].get("digest") != evidence[0].get("readback_digest")
+                    or not isinstance(evidence[0].get("digest"), str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", evidence[0]["digest"])):
+                return False
+            if root is not None:
+                try:
+                    index_path = _guarded_path(
+                        root / "INDEX", root=root, allow_missing=False,
+                        require_regular=True,
+                    )
+                    live_index_digest = content_digest(index_path.read_bytes())
+                    if live_index_digest != evidence[0]["digest"]:
+                        # A later canonical execution record legitimately
+                        # changes INDEX, and so does the repair that rebuilds
+                        # the stale INDEX before its own readback.  Once the
+                        # before-failure journal attestation matches the
+                        # legacy tuple, do not require the old repair evidence
+                        # to equal that newer INDEX.  Chained-era receipts keep
+                        # the stricter complete receipt_context attestation;
+                        # fresh-chain receipts have no such context by
+                        # construction and rely on the journal attestation.
+                        historical_attestation = any(
+                            isinstance(context, Mapping)
+                            and context.get("source_digest") == source_digest
+                            and context.get("attempt_id") == attempt_id
+                            and context.get("actor") == source_event.get("actor", {})
+                            and context.get("plan_digest") == result.get("plan_digest")
+                            and context.get("canonical_snapshot_digest") == result.get("canonical_snapshot_digest")
+                            and context.get("pre_receipt_snapshot_id") == result.get("pre_receipt_snapshot_id")
+                            and write_shape(context.get("write_set")) == receipt_shape
+                            and content_digest(context.get("evidence")) == content_digest(evidence)
+                            for context in contexts
+                        ) or any(
+                            isinstance(item, Mapping) and item.get("chain") == "fresh"
+                            for item in matching
+                        )
+                        if not historical_attestation:
+                            return False
+                except (OSError, PathSecurityError):
+                    return False
+            return True
+
+    for context in contexts:
+        if not isinstance(context, Mapping):
+            continue
+        required = {
+            "source_digest", "attempt_id", "actor", "plan_digest",
+            "canonical_snapshot_digest", "pre_receipt_snapshot_id",
+            "write_set", "evidence",
+        }
+        if set(context) != required:
+            continue
+        if (context.get("source_digest") != source_digest
+                or context.get("attempt_id") != attempt_id
+                or context.get("actor") != source_event.get("actor", {})):
+            continue
+        if (context.get("plan_digest") != result.get("plan_digest")
+                or context.get("canonical_snapshot_digest") != result.get("canonical_snapshot_digest")
+                or context.get("pre_receipt_snapshot_id") != result.get("pre_receipt_snapshot_id")
+                or content_digest(context.get("evidence")) != content_digest(result["evidence"])):
+            continue
+        context_shape = write_shape(context.get("write_set"))
+        if context_shape != receipt_shape:
+            continue
+        context_actions = context.get("write_set")
+        if not isinstance(context_actions, list) or len(context_actions) != len(receipt_write_set):
+            continue
+        if all(
+            isinstance(receipt_action, Mapping)
+            and isinstance(context_action, Mapping)
+            and receipt_action.get("expected_digest") == context_action.get("expected_digest")
+            for receipt_action, context_action in zip(receipt_write_set, context_actions)
+        ):
+            return True
+    return False
+
+
+def _dispatch_attempt_binding(
+    events: Iterable[Mapping[str, Any]], *, task_id: str, state: Mapping[str, Any],
+) -> tuple[Mapping[str, Any], str]:
+    dispatched = [event for event in events if event.get("event_type") == "DISPATCHED"]
+    if len(dispatched) != 1:
+        raise RuntimeIntegrityError(
+            "legacy repair receipt requires exactly one canonical DISPATCHED event"
+        )
+    event = dispatched[0]
+    payload = event.get("payload") or {}
+    if not isinstance(payload, Mapping):
+        raise RuntimeIntegrityError("canonical DISPATCHED payload is not an object")
+    has_nested_attempt = "attempt" in payload
+    attempt = payload.get("attempt")
+    if has_nested_attempt:
+        if not isinstance(attempt, Mapping):
+            raise RuntimeIntegrityError("canonical DISPATCHED attempt data is not an object")
+        if "attempt_id" not in attempt:
+            raise RuntimeIntegrityError("canonical DISPATCHED attempt data is missing attempt_id")
+    candidates: list[str] = []
+    for value in (event.get("attempt_id"), payload.get("attempt_id"),
+                  attempt.get("attempt_id") if isinstance(attempt, Mapping) else None):
+        if value is None:
+            continue
+        if not isinstance(value, str) or not value:
+            raise RuntimeIntegrityError("canonical DISPATCHED attempt_id is invalid")
+        candidates.append(value)
+    if not candidates or len(set(candidates)) != 1:
+        raise RuntimeIntegrityError("canonical DISPATCHED attempt data mismatches")
+    attempt_id = candidates[0]
+    if event.get("task_id") != task_id:
+        raise RuntimeIntegrityError("canonical DISPATCHED task_id mismatches task")
+    if isinstance(attempt, Mapping):
+        if attempt.get("task_id") not in (None, task_id):
+            raise RuntimeIntegrityError("canonical DISPATCHED attempt task_id mismatches task")
+        if attempt.get("epoch") not in (None, event.get("epoch")):
+            raise RuntimeIntegrityError("canonical DISPATCHED attempt epoch mismatches event")
+        if attempt.get("dispatch_id") not in (None, payload.get("dispatch_id")):
+            raise RuntimeIntegrityError("canonical DISPATCHED attempt dispatch_id mismatches event")
+        if attempt.get("actor") not in (None, event.get("actor", {})):
+            raise RuntimeIntegrityError("canonical DISPATCHED attempt actor mismatches event")
+    if state.get("attempt_id") != attempt_id:
+        raise RuntimeIntegrityError("canonical DISPATCHED attempt_id mismatches current reducer state")
+    return event, attempt_id
+
+
 def _readback_runtime_unlocked(
     root: str | Path,
     *,
@@ -1596,6 +1980,8 @@ def _readback_runtime_unlocked(
         raise RuntimeIntegrityError("TASK.md status projection is stale")
     receipts_dir = root_path / "runtime" / "receipts"
     receipt_values: list[dict[str, Any]] = []
+    recovery_history = _recovery_history_readback(root_path)
+    legacy_replay_context = _legacy_repair_receipt_context(root_path, recovery_history)
     _guarded_path(receipts_dir, root=root_path, allow_missing=True)
     if receipts_dir.is_dir():
         from .receipts import _check as _check_receipt
@@ -1617,7 +2003,23 @@ def _readback_runtime_unlocked(
                 raise RuntimeIntegrityError(f"receipt step binding mismatch: {receipt_path.name}")
             event_attempt = source_event.get("attempt_id", (source_event.get("payload") or {}).get("attempt_id"))
             if receipt.get("attempt_id") != event_attempt:
-                raise RuntimeIntegrityError(f"receipt attempt binding mismatch: {receipt_path.name}")
+                if receipt.get("attempt_id") is None and receipt.get("kind") == "repair":
+                    dispatch_event, dispatch_attempt = _dispatch_attempt_binding(
+                        events, task_id=contract["task_id"], state=state,
+                    )
+                    if (source_event is not dispatch_event
+                            or not _legacy_repair_receipt_binding(
+                                receipt, source_event=dispatch_event,
+                                attempt_id=dispatch_attempt,
+                                task_id=contract["task_id"], state=state,
+                                replay_context=legacy_replay_context,
+                                root=root_path,
+                            )):
+                        raise RuntimeIntegrityError(
+                            f"legacy receipt binding mismatch: {receipt_path.name}"
+                        )
+                else:
+                    raise RuntimeIntegrityError(f"receipt attempt binding mismatch: {receipt_path.name}")
             receipt_values.append(copy.deepcopy(receipt))
     for event in events:
         evidence_values = list(event.get("evidence") or [])
@@ -1663,7 +2065,6 @@ def _readback_runtime_unlocked(
               "index_valid": index_error is None,
               "index_error": index_error}
     result["receipts"] = receipt_values
-    recovery_history = _recovery_history_readback(root_path)
     result["recovery_history"] = recovery_history
     result["projection_manifest"] = copy.deepcopy(projection_manifest)
     result["snapshot_id"] = content_digest({

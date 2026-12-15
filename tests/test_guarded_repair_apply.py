@@ -14,11 +14,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "task-framework"))
 
 from phase2.mutation import MutationService, _event, _refresh_index, _restore_bytes, _snapshot_bytes
-from phase2.repair import _read_json_object, repair_apply, repair_check, repair_dry_run, repair_fill_plan, reindex
+import phase2.repair as repair_module
+from phase2.repair import _read_json_object, _repair_receipt_source, repair_apply, repair_check, repair_dry_run, repair_fill_plan, reindex
+from phase2.receipts import ReceiptStore, build_receipt, legacy_repair_receipt_equivalent
 from phase3.service import GuardedMutationService, invoke
 from phase3.registry import command_contract
-from phase2.runtime import EventStore, PathSecurityError, RuntimeIntegrityError, _projection_manifest_value, readback_runtime
-from phase2.validator import content_digest
+from phase2.runtime import EventStore, PathSecurityError, RuntimeIntegrityError, _dispatch_attempt_binding, _projection_manifest_value, readback_runtime
+from phase2.validator import canonicalize, content_digest
 from schema.artifact import inspect_artifact_tree
 
 
@@ -108,6 +110,7 @@ def test_valid_plan_digest_apply_receipt_readback_and_recovery_cleanup(tmp_path)
     assert result["mutation_applied"] is True
     assert result["readback"] is True
     assert result["receipt"]["kind"] == "repair"
+    assert "attempt_id" not in result["receipt"]
     assert result["receipt"]["readback_digest"] == result["receipt"]["digest"]
     assert not (root / "needs_recovery.json").exists()
     assert not (root / ".mutation-journal.json").exists()
@@ -119,6 +122,554 @@ def test_valid_plan_digest_apply_receipt_readback_and_recovery_cleanup(tmp_path)
     assert readback_runtime(root)["snapshot_id"] == result["snapshot_id"]
     assert result["recovery_history"]["digest"] == result["recovery_history_digest"]
     assert result["recovery_history"]["entries"]
+
+
+def test_repair_after_dispatch_binds_attempt_and_allows_execution_record(tmp_path):
+    root = tmp_path / "task"
+    service = make_service(root)
+    dispatch = service.dispatch(actor=actor("dispatch"), result_id="dispatch")
+    evidence_path = root / "runtime" / "evidence" / "result.txt"
+    evidence_path.write_text("result\n", encoding="utf-8")
+    evidence_digest = content_digest(evidence_path.read_bytes())
+
+    index = json.loads((root / "INDEX").read_text(encoding="utf-8"))
+    (root / "INDEX").write_text(
+        json.dumps({**index, "entries": [
+            entry for entry in index["entries"] if entry != "runtime/evidence/result.txt"
+        ]}, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    (root / "needs_recovery.json").write_text(
+        json.dumps({"schema": "recovery", "version": "v1", "needs_recovery": True}) + "\n",
+        encoding="utf-8",
+    )
+    (root / ".mutation-journal.json").write_text(
+        json.dumps({"schema": "mutation-journal", "version": "v1", "phase": "needs_recovery", "root": str(root)}) + "\n",
+        encoding="utf-8",
+    )
+
+    plan = repair_fill_plan(root, authorized_root=root.parent)
+    result = apply(service, plan)
+    attempt_id = dispatch["state"]["attempt_id"]
+    assert result["code"] == "OK"
+    assert result["receipt"]["attempt_id"] == attempt_id
+    assert readback_runtime(root)["state"]["attempt_id"] == attempt_id
+
+    evidence = [{
+        "evidence_id": "e1", "task_id": "repair-task", "step_id": "step-1",
+        "epoch": 0, "kind": "readback", "path": "runtime/evidence/result.txt",
+        "digest": evidence_digest, "readback_digest": evidence_digest,
+    }]
+    execution = service.execution_record(
+        "SUCCEEDED", actor=actor("execution"), attempt_id=attempt_id,
+        result_id="execution", evidence=evidence,
+    )
+    assert execution["state"]["execution_state"] == "SUCCEEDED"
+    assert execution["receipt"]["attempt_id"] == attempt_id
+
+
+def test_guarded_recovery_replays_legacy_receipt_without_overwriting_it(tmp_path, monkeypatch):
+    root = tmp_path / "task"
+    service = make_service(root)
+    dispatch = service.dispatch(actor=actor("dispatch"), result_id="dispatch")
+    attempt_id = dispatch["state"]["attempt_id"]
+    evidence_path = root / "runtime" / "evidence" / "result.txt"
+    evidence_path.write_text("result\n", encoding="utf-8")
+
+    index = json.loads((root / "INDEX").read_text(encoding="utf-8"))
+    index["entries"] = [entry for entry in index["entries"] if entry != "runtime/evidence/result.txt"]
+    (root / "INDEX").write_text(json.dumps(index) + "\n", encoding="utf-8")
+    (root / "needs_recovery.json").write_text(
+        json.dumps({"schema": "recovery", "version": "v1", "needs_recovery": True}) + "\n",
+        encoding="utf-8",
+    )
+    (root / ".mutation-journal.json").write_text(
+        json.dumps({"schema": "mutation-journal", "version": "v1", "phase": "needs_recovery", "root": str(root)}) + "\n",
+        encoding="utf-8",
+    )
+
+    original_build_receipt = repair_module.build_receipt
+    original_write = repair_module.ReceiptStore.write
+    original_readback = repair_module._readback_runtime_unlocked
+    receipt_written = False
+
+    def old_build_receipt(**kwargs):
+        kwargs.pop("attempt_id", None)
+        return original_build_receipt(**kwargs)
+
+    def old_write(store, receipt):
+        nonlocal receipt_written
+        assert "attempt_id" not in receipt
+        value = original_write(store, receipt)
+        receipt_written = True
+        return value
+
+    def interrupt_after_receipt(root_value, *args, **kwargs):
+        if receipt_written:
+            raise RuntimeIntegrityError("seeded pre-fix interruption after legacy receipt")
+        return original_readback(root_value, *args, **kwargs)
+
+    monkeypatch.setattr(repair_module, "build_receipt", old_build_receipt)
+    monkeypatch.setattr(repair_module.ReceiptStore, "write", old_write)
+    monkeypatch.setattr(repair_module, "_readback_runtime_unlocked", interrupt_after_receipt)
+
+    first_plan = repair_fill_plan(root, authorized_root=root.parent)
+    first = apply(service, first_plan, name="legacy-seed")
+    assert first["code"] == "BLOCKED"
+    receipt_path = root / next(item["path"] for item in first_plan["system_set"] if item["action"] == "record-receipt")
+    legacy_bytes = receipt_path.read_bytes()
+    legacy = json.loads(legacy_bytes)
+    assert "attempt_id" not in legacy
+    assert (root / "needs_recovery.json").exists()
+    assert (root / ".mutation-journal.json").exists()
+
+    monkeypatch.undo()
+    second_plan = repair_fill_plan(root, authorized_root=root.parent)
+    second = apply(service, second_plan)
+    assert second["code"] == "OK", second
+    assert "attempt_id" not in second["receipt"]
+    assert receipt_path.read_bytes() == legacy_bytes
+    assert not (root / "needs_recovery.json").exists()
+    assert not (root / ".mutation-journal.json").exists()
+
+    evidence_digest = content_digest(evidence_path.read_bytes())
+    evidence = [{
+        "evidence_id": "e1", "task_id": "repair-task", "step_id": "step-1",
+        "epoch": 0, "kind": "readback", "path": "runtime/evidence/result.txt",
+        "digest": evidence_digest, "readback_digest": evidence_digest,
+    }]
+    execution = service.execution_record(
+        "SUCCEEDED", actor=actor("execution"), attempt_id=attempt_id,
+        result_id="execution-after-legacy-recovery", evidence=evidence,
+    )
+    assert execution["state"]["execution_state"] == "SUCCEEDED"
+    assert execution["receipt"]["attempt_id"] == attempt_id
+
+
+def test_readback_rejects_malformed_legacy_repair_receipt(tmp_path):
+    root = tmp_path / "task"
+    service = make_service(root)
+    dispatch = service.dispatch(actor=actor("dispatch"), result_id="dispatch")
+    event = dispatch["event"]
+    receipt = build_receipt(
+        task_id="repair-task", epoch=0, kind="repair",
+        result={"operation": "repair-apply"}, source_digest=content_digest(event),
+        receipt_id=f"receipt-repair-apply-{content_digest(event)[:20]}",
+        identity=event["actor"],
+    )
+    ReceiptStore(root).write(receipt)
+
+    with pytest.raises(RuntimeIntegrityError, match="legacy receipt binding mismatch"):
+        readback_runtime(root)
+
+
+def test_legacy_binding_rejects_ambiguous_dispatch_attempts():
+    events = [
+        {"event_type": "DISPATCHED", "task_id": "repair-task", "payload": {"attempt_id": "attempt-1"}},
+        {"event_type": "DISPATCHED", "task_id": "repair-task", "payload": {"attempt_id": "attempt-2"}},
+    ]
+    with pytest.raises(RuntimeIntegrityError, match="exactly one canonical DISPATCHED"):
+        _dispatch_attempt_binding(events, task_id="repair-task", state={"attempt_id": "attempt-1"})
+
+
+def test_repair_after_later_final_review_binds_original_dispatch_attempt(tmp_path):
+    root = tmp_path / "task"
+    service = make_service(root)
+    dispatch = service.dispatch(actor=actor("dispatch"), result_id="dispatch")
+    attempt_id = dispatch["state"]["attempt_id"]
+    artifact = root / "runtime" / "evidence" / "final.txt"
+    artifact.write_text("final\n", encoding="utf-8")
+    artifact_digest = content_digest(artifact.read_bytes())
+    evidence = [{
+        "evidence_id": "e1", "task_id": "repair-task", "step_id": "step-1",
+        "epoch": 0, "kind": "readback", "path": "runtime/evidence/final.txt",
+        "digest": artifact_digest, "readback_digest": artifact_digest,
+    }]
+    service.execution_record(
+        "SUCCEEDED", actor=actor("execution"), attempt_id=attempt_id,
+        result_id="execution", evidence=evidence,
+    )
+    service.review_record(
+        "ACCEPTED", actor=actor("review"), attempt_id=attempt_id,
+        result_id="review",
+    )
+    review_receipt = next(item for item in service.core.receipts.list() if item["kind"] == "review")
+    final_review = service.final_review(
+        "ACCEPTED", actor=actor("final"), reviewer_identity=actor("final"),
+        final_artifact_path=artifact, final_artifact_digest=artifact_digest,
+        final_artifact_readback_digest=artifact_digest, scope=["step-1"],
+        review_receipt_id=review_receipt["receipt_id"], result_id="final-review",
+    )
+    assert final_review["event"]["event_type"] == "FINAL_REVIEW_RECORDED"
+    assert "attempt_id" not in final_review["event"]
+
+    index = json.loads((root / "INDEX").read_text(encoding="utf-8"))
+    index["digests"]["TASK.md"] = "0" * 64
+    (root / "INDEX").write_text(json.dumps(index, sort_keys=True) + "\n", encoding="utf-8")
+    (root / "needs_recovery.json").write_text(
+        json.dumps({"schema": "recovery", "version": "v1", "needs_recovery": True}) + "\n",
+        encoding="utf-8",
+    )
+    (root / ".mutation-journal.json").write_text(
+        json.dumps({"schema": "mutation-journal", "version": "v1", "phase": "needs_recovery", "root": str(root)}) + "\n",
+        encoding="utf-8",
+    )
+
+    plan = repair_fill_plan(root, authorized_root=root.parent)
+    result = apply(service, plan)
+    assert result["code"] == "OK"
+    assert result["receipt"]["attempt_id"] == attempt_id
+    assert result["receipt"]["source_digest"] == content_digest(dispatch["event"])
+    assert readback_runtime(root)["state"]["attempt_id"] == attempt_id
+
+
+def test_repair_receipt_source_rejects_multiple_dispatch_events():
+    event = {"event_type": "DISPATCHED", "payload": {"attempt_id": "attempt-1"}}
+    snapshot_value = {
+        "contract": {"task_id": "repair-task"}, "state": {"attempt_id": "attempt-1"},
+        "events": [event, {**event, "payload": {"attempt_id": "attempt-2"}}],
+    }
+    with pytest.raises(RuntimeIntegrityError, match="exactly one canonical DISPATCHED"):
+        _repair_receipt_source(snapshot_value)
+
+
+def test_repair_receipt_source_rejects_mismatched_dispatch_attempt_data():
+    snapshot_value = {
+        "contract": {"task_id": "repair-task"}, "state": {"attempt_id": "attempt-1"},
+        "events": [{
+            "event_type": "DISPATCHED", "epoch": 0, "actor": actor("dispatch"),
+            "payload": {
+                "attempt_id": "attempt-1",
+                "attempt": {"attempt_id": "attempt-2", "task_id": "repair-task", "epoch": 0},
+            },
+        }],
+    }
+    with pytest.raises(RuntimeIntegrityError, match="attempt data mismatches"):
+        _repair_receipt_source(snapshot_value)
+
+
+@pytest.mark.parametrize(
+    "nested_attempt",
+    [None, {}, {"attempt_id": ""}, {"attempt_id": 7}],
+)
+def test_nested_dispatch_attempt_is_strict_and_zero_write(
+    tmp_path, nested_attempt,
+):
+    root = tmp_path / "task"
+    service = make_service(root)
+    dispatch = service.dispatch(actor=actor("dispatch"), result_id="dispatch")
+    event = copy.deepcopy(dispatch["event"])
+    event["payload"]["attempt"] = nested_attempt
+    events = [event]
+    state = {"attempt_id": dispatch["state"]["attempt_id"]}
+    before = snapshot(root)
+
+    with pytest.raises(RuntimeIntegrityError):
+        _dispatch_attempt_binding(events, task_id="repair-task", state=state)
+    with pytest.raises(RuntimeIntegrityError):
+        _repair_receipt_source({
+            "contract": {"task_id": "repair-task"},
+            "state": state,
+            "events": events,
+        })
+    assert snapshot(root) == before
+    assert readback_runtime(root)["state"]["attempt_id"] == state["attempt_id"]
+
+
+@pytest.mark.parametrize("field", ["actor", "plan_digest", "canonical_snapshot_digest", "write_expected_digest"])
+def test_legacy_receipt_equivalence_rejects_forged_operation_fields(field):
+    source_digest = "a" * 64
+    result = {
+        "ok": True, "operation": "repair-apply", "mode": "W", "scope": "task-root",
+        "actor": actor("dispatch"), "plan_digest": "b" * 64,
+        "canonical_snapshot_digest": "c" * 64,
+        "pre_receipt_snapshot_id": "d" * 64,
+        "evidence": [],
+        "write_set": [{
+            "schema": "repair-write", "version": "v1", "action": "rebuild-index",
+            "path": "INDEX", "operation": "update", "owner": "runtime-reducer",
+            "scope": "task-root", "expected_digest": "e" * 64,
+        }],
+    }
+    expected = build_receipt(
+        task_id="repair-task", epoch=0, kind="repair", result=result,
+        source_digest=source_digest, receipt_id="receipt-repair-apply-test",
+        attempt_id="attempt-1", created_at="2026-01-01T00:00:00Z",
+        identity=result["actor"],
+    )
+    forged_result = copy.deepcopy(result)
+    if field == "actor":
+        forged_result["actor"] = actor("forged")
+    elif field == "plan_digest":
+        forged_result["plan_digest"] = "f" * 64
+    elif field == "canonical_snapshot_digest":
+        forged_result["canonical_snapshot_digest"] = "f" * 64
+    else:
+        forged_result["write_set"][0]["expected_digest"] = "f" * 64
+    prior = build_receipt(
+        task_id="repair-task", epoch=0, kind="repair", result=forged_result,
+        source_digest=source_digest, receipt_id="receipt-repair-apply-test",
+        created_at="2026-01-01T00:00:00Z", identity=result["actor"],
+    )
+    context = {
+        "plan_digests": {result["plan_digest"]},
+        "canonical_snapshot_digests": {result["canonical_snapshot_digest"]},
+        "pre_receipt_snapshot_ids": {result["pre_receipt_snapshot_id"]},
+        "expected_digests": {"INDEX": {result["write_set"][0]["expected_digest"]}},
+    }
+    assert not legacy_repair_receipt_equivalent(
+        prior, expected, replay_context=context,
+    )
+
+
+def test_mixed_legacy_recovery_contexts_reject_before_any_write(tmp_path):
+    root = tmp_path / "task"
+    service = make_service(root)
+    dispatch = service.dispatch(actor=actor("dispatch"), result_id="dispatch")
+    event = dispatch["event"]
+    source_digest = content_digest(event)
+    attempt_id = dispatch["state"]["attempt_id"]
+    write_set = [{
+        "schema": "repair-write", "version": "v1", "action": "rebuild-index",
+        "path": "INDEX", "operation": "update", "owner": "runtime-reducer",
+        "scope": "task-root",
+    }]
+
+    def context(suffix: str) -> dict:
+        return {
+            "source_digest": source_digest, "attempt_id": attempt_id,
+            "actor": copy.deepcopy(event["actor"]),
+            "plan_digest": suffix * 64,
+            "canonical_snapshot_digest": (chr(ord(suffix) + 1) * 64),
+            "pre_receipt_snapshot_id": (chr(ord(suffix) + 2) * 64),
+            "write_set": [{**write_set[0], "expected_digest": (chr(ord(suffix) + 3) * 64)}],
+            "evidence": [{"path": f"evidence-{suffix}", "digest": suffix * 64}],
+        }
+
+    first = context("a")
+    second = context("d")
+    mixed_result = {
+        "ok": True, "operation": "repair-apply", "mode": "W", "scope": "task-root",
+        "actor": copy.deepcopy(event["actor"]),
+        "plan_digest": first["plan_digest"],
+        "canonical_snapshot_digest": second["canonical_snapshot_digest"],
+        "pre_receipt_snapshot_id": first["pre_receipt_snapshot_id"],
+        "evidence": second["evidence"],
+        "write_set": copy.deepcopy(second["write_set"]),
+    }
+    receipt = build_receipt(
+        task_id="repair-task", epoch=event["epoch"], kind="repair",
+        result=mixed_result, source_digest=source_digest,
+        receipt_id=f"receipt-repair-apply-{source_digest[:20]}",
+        step_id=event.get("step_id"), identity=event["actor"],
+        created_at="2026-01-01T00:00:00Z",
+    )
+    ReceiptStore(root).write(receipt)
+
+    journal = {
+        "schema": "mutation-journal", "version": "v1", "phase": "prepared",
+        "root": str(root), "receipt_context": first,
+    }
+    (root / ".mutation-journal.json").write_text(
+        canonicalize(journal) + "\n", encoding="utf-8",
+    )
+    raw_second = (canonicalize({
+        **journal, "receipt_context": second,
+    }) + "\n").encode("utf-8")
+    history_entry = {
+        "schema": "mutation-recovery-history", "version": "v1",
+        "stage": "before-apply", "path": ".mutation-journal.json",
+        "raw_base64": base64.b64encode(raw_second).decode("ascii"),
+        "raw_digest": content_digest(raw_second),
+        "record": {**journal, "receipt_context": second},
+        "record_digest": content_digest({**journal, "receipt_context": second}),
+        "sequence": 1,
+    }
+    (root / ".mutation-recovery-history.jsonl").write_text(
+        canonicalize(history_entry) + "\n", encoding="utf-8",
+    )
+
+    before = snapshot(root)
+    with pytest.raises(RuntimeIntegrityError, match="legacy receipt binding mismatch"):
+        readback_runtime(root)
+    assert snapshot(root) == before
+
+
+def test_readback_rejects_repair_receipt_with_arbitrary_attempt_binding(tmp_path):
+    root = tmp_path / "task"
+    service = make_service(root)
+    dispatch = service.dispatch(actor=actor("dispatch"), result_id="dispatch")
+    event = dispatch["event"]
+    bad_receipt = build_receipt(
+        task_id="repair-task", epoch=0, kind="repair",
+        result={"ok": True}, source_digest=content_digest(event),
+        receipt_id="receipt-repair-apply-arbitrary-attempt",
+        step_id=event.get("step_id"), attempt_id="attempt-arbitrary",
+        identity=event["actor"],
+    )
+    ReceiptStore(root).write(bad_receipt)
+
+    with pytest.raises(RuntimeIntegrityError, match="receipt attempt binding mismatch"):
+        readback_runtime(root)
+
+
+def _copy_eir_legacy_fixture(tmp_path: Path) -> Path:
+    """Copy the isolated EIR artifact and bind only movable root paths."""
+    source = ROOT / "tests" / "fixtures" / "eir-legacy-receipt"
+    root = tmp_path / "eir-legacy-receipt"
+    shutil.copytree(source, root)
+    for path in root.rglob("*"):
+        path.chmod(0o755 if path.is_dir() else 0o644)
+
+    journal_path = root / ".mutation-journal.json"
+    journal = json.loads(journal_path.read_text(encoding="utf-8"))
+    journal["root"] = str(root)
+    journal_path.write_text(canonicalize(journal) + "\n", encoding="utf-8")
+
+    history_path = root / ".mutation-recovery-history.jsonl"
+    entries = [
+        json.loads(line)
+        for line in history_path.read_text(encoding="utf-8").splitlines()
+    ]
+    original_raw = {}
+    for entry in entries:
+        raw = base64.b64decode(entry["raw_base64"], validate=True)
+        assert entry["raw_digest"] == content_digest(raw)
+        assert json.loads(raw.decode("utf-8")) == entry["record"]
+        assert entry["record_digest"] == content_digest(entry["record"])
+        original_raw[entry["sequence"]] = {
+            "raw_base64": entry["raw_base64"],
+            "raw_digest": entry["raw_digest"],
+            "record_digest": entry["record_digest"],
+        }
+
+    path_bound_sequences = set()
+    for entry in entries:
+        record = entry.get("record")
+        if isinstance(record, dict) and "root" in record:
+            path_bound_sequences.add(entry["sequence"])
+            record["root"] = str(root)
+            raw = (canonicalize(record) + "\n").encode("utf-8")
+            entry["raw_base64"] = base64.b64encode(raw).decode("ascii")
+            entry["raw_digest"] = content_digest(raw)
+            entry["record_digest"] = content_digest(record)
+    assert path_bound_sequences == {1, 4}
+    journal_record = next(
+        entry["record"] for entry in entries
+        if entry["sequence"] == 4 and isinstance(entry.get("record"), dict)
+    )
+    journal_record["previous_journal_digest"] = next(
+        entry["raw_digest"] for entry in entries if entry.get("sequence") == 1
+    )
+    journal_record["previous_recovery_digest"] = next(
+        entry["raw_digest"] for entry in entries if entry.get("sequence") == 2
+    )
+    raw = (canonicalize(journal_record) + "\n").encode("utf-8")
+    written_entry = next(entry for entry in entries if entry.get("sequence") == 4)
+    written_entry["raw_base64"] = base64.b64encode(raw).decode("ascii")
+    written_entry["raw_digest"] = content_digest(raw)
+    written_entry["record_digest"] = content_digest(journal_record)
+    for entry in entries:
+        if entry["sequence"] not in path_bound_sequences:
+            assert {
+                key: entry[key]
+                for key in ("raw_base64", "raw_digest", "record_digest")
+            } == original_raw[entry["sequence"]]
+        decoded = base64.b64decode(entry["raw_base64"], validate=True)
+        assert entry["raw_digest"] == content_digest(decoded)
+        assert json.loads(decoded.decode("utf-8")) == entry["record"]
+        assert entry["record_digest"] == content_digest(entry["record"])
+    history = [canonicalize(entry) for entry in entries]
+    history_path.write_text("\n".join(history) + "\n", encoding="utf-8")
+    return root
+
+
+def test_exact_eir_legacy_receipt_recovery_preserves_bytes_and_continues_execution(tmp_path):
+    root = _copy_eir_legacy_fixture(tmp_path)
+    receipt_path = root / "runtime" / "receipts" / "receipt-repair-apply-5f2179a85d9f23916907.json"
+    legacy_bytes = receipt_path.read_bytes()
+    legacy = json.loads(legacy_bytes)
+    assert "attempt_id" not in legacy
+    assert legacy["receipt_id"] == "receipt-repair-apply-5f2179a85d9f23916907"
+    assert legacy["source_digest"] == "5f2179a85d9f23916907f674631cf07b49c136845e8637bef90be5ba67253a02"
+    assert legacy["result"]["plan_digest"] == "ce37aa1abaa7854010cebb2e2af5ed041a958bfff975a643f8ca5362482ff19b"
+
+    report = repair_check(root)
+    assert report["source_valid"] is True
+    plan = repair_fill_plan(root, report, authorized_root=root.parent)
+    assert [item["action"] for item in plan["write_set"]] == ["rebuild-index"]
+    dry_run = repair_dry_run(root, plan, plan["plan_digest"])
+    assert dry_run["code"] == "OK"
+    assert dry_run["write_set"] == plan["write_set"]
+
+    # The copied fixture is already a canonical, dispatched recovery state;
+    # do not bootstrap over its unresolved journal and marker.
+    result = apply(GuardedMutationService(root), plan, name="eir-legacy-repair")
+    assert result["code"] == "OK"
+    assert result["mutation_applied"] is True
+    assert result["readback"] is True
+    assert receipt_path.read_bytes() == legacy_bytes
+    assert "attempt_id" not in result["receipt"]
+    assert not (root / "needs_recovery.json").exists()
+    assert not (root / ".mutation-journal.json").exists()
+    assert hashlib.sha256((root / "output" / "analysis.md").read_bytes()).hexdigest() == (
+        "91a024fc6f8d1ff55b3f44a9542bd54cd46e00bd23de76fcb7889e6790d6d000"
+    )
+
+    runtime = readback_runtime(root)
+    attempt_id = runtime["state"]["attempt_id"]
+    execution_actor = actor("eir-execution")
+    report_digest = content_digest((root / "output" / "analysis.md").read_bytes())
+    evidence = [{
+        "evidence_id": "eir-legacy-report",
+        "task_id": runtime["contract"]["task_id"],
+        "step_id": "L2-1-source-contract-analysis",
+        "epoch": 0,
+        "kind": "readback",
+        "path": "output/analysis.md",
+        "digest": report_digest,
+        "readback_digest": report_digest,
+    }]
+    execution = GuardedMutationService(root).execution_record(
+        "SUCCEEDED", actor=execution_actor, attempt_id=attempt_id,
+        result_id="eir-legacy-execution", evidence=evidence,
+    )
+    assert execution["state"]["execution_state"] == "SUCCEEDED"
+    assert execution["receipt"]["attempt_id"] == "attempt-7d3b70c0e2d32efd600a1b5c"
+    assert readback_runtime(root)["state"]["execution_state"] == "SUCCEEDED"
+
+
+@pytest.mark.parametrize("variant", ["receipt", "attempt", "context"])
+def test_exact_eir_legacy_changed_binding_is_zero_write(tmp_path, variant):
+    root = _copy_eir_legacy_fixture(tmp_path)
+    receipt_path = root / "runtime" / "receipts" / "receipt-repair-apply-5f2179a85d9f23916907.json"
+    if variant == "receipt":
+        value = json.loads(receipt_path.read_text(encoding="utf-8"))
+        value["result"]["plan_digest"] = "0" * 64
+        unsigned = {key: item for key, item in value.items() if key not in {"digest", "readback_digest"}}
+        value["digest"] = content_digest(unsigned)
+        value["readback_digest"] = value["digest"]
+        receipt_path.write_text(canonicalize(value) + "\n", encoding="utf-8")
+    elif variant == "attempt":
+        events_path = root / "runtime" / "state" / "events.jsonl"
+        event = json.loads(events_path.read_text(encoding="utf-8").splitlines()[1])
+        event["payload"]["attempt"]["attempt_id"] = "attempt-forged"
+        event["payload"]["attempt_id"] = "attempt-forged"
+        events_path.write_text(
+            events_path.read_text(encoding="utf-8").splitlines()[0] + "\n"
+            + canonicalize(event) + "\n", encoding="utf-8",
+        )
+    else:
+        journal_path = root / ".mutation-journal.json"
+        journal = json.loads(journal_path.read_text(encoding="utf-8"))
+        journal["root"] = str(root.parent / "forged-root")
+        journal_path.write_text(canonicalize(journal) + "\n", encoding="utf-8")
+
+    before = snapshot(root)
+    plan = repair_fill_plan(root, authorized_root=root.parent)
+    assert plan["write_set"] == []
+    assert plan["system_set"] == []
+    assert snapshot(root) == before
 
 
 @pytest.mark.parametrize("kind", ["bad-digest", "unknown-action", "external-action", "symlink-action"])

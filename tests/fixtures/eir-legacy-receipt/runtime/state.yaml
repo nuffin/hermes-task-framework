@@ -1,0 +1,63 @@
+schema: "runtime-state"
+version: "v1"
+task_id: "20261129-204104.binding-l2-1-source-contract-analysis"
+epoch: 0
+execution_state: "RUNNING"
+acceptance_state: "PENDING"
+revision: 2
+blockers: []
+open_todos: []
+identity:
+  session_id: "20261130_021443_d44b49"
+  process_id: "60774"
+  process_start_time: "1795976558736006564"
+  boot_generation: "703c8ae8-8b3e-46c5-8edc-9b54770c82b3"
+  provider: "openai-codex"
+  model: "gpt-6.2-astra"
+  resolver: "task-framework-v1"
+  budget_snapshot:
+    source: "explicit"
+  identity_source: "explicit"
+  provenance:
+    kind: "explicit"
+    config_sources: [{"config_digest":"a4dbd192341f31ebff201fdd6eef15b6ffd49416d77810335ea49b0f25814969","path":"/home/hauzer/.hermes/profiles/eir/config.yaml","source":"profile_config"},{"config_digest":"4e8a21369691af103e30239fbce862cf04b91dbd064dcd53974ae13303ae10c2","path":"/home/hauzer/.hermes/config.yaml","source":"global_config"}]
+    resolver:
+      kind: "explicit"
+  dispatch_id: "l2-1-source-contract-analysis-20261130"
+  task_root: "/home/hauzer/studio/hermes/works/eir/tasks/20261129-204104.eir-dp-binding-audit-hardening/subtasks/child-20261129-204104.binding-self-heal-and-report-refresh-7fa076/subtasks/child-20261129-204104.binding-l2-1-source-contract-analysis-8357ab"
+  invocation_provenance_id: "20261130_021443_d44b49"
+  identity_id: "identity-842913c7a77a8e398b927bfd"
+dispatch_id: "l2-1-source-contract-analysis-20261130"
+attempt_id: "attempt-7d3b70c0e2d32efd600a1b5c"
+attempt:
+  attempt_id: "attempt-7d3b70c0e2d32efd600a1b5c"
+  task_id: "20261129-204104.binding-l2-1-source-contract-analysis"
+  step_id: null
+  epoch: 0
+  dispatch_id: "l2-1-source-contract-analysis-20261130"
+  session_id: "20261130_021443_d44b49"
+  process_id: "60774"
+  process_start_time: "1795976558736006564"
+  boot_generation: "703c8ae8-8b3e-46c5-8edc-9b54770c82b3"
+  provider: "openai-codex"
+  model: "gpt-6.2-astra"
+  actor:
+    session_id: "20261130_021443_d44b49"
+    process_id: "60774"
+    process_start_time: "1795976558736006564"
+    boot_generation: "703c8ae8-8b3e-46c5-8edc-9b54770c82b3"
+    provider: "openai-codex"
+    model: "gpt-6.2-astra"
+    resolver: "task-framework-v1"
+    budget_snapshot:
+      source: "explicit"
+    identity_source: "explicit"
+    provenance:
+      kind: "explicit"
+      config_sources: [{"config_digest":"a4dbd192341f31ebff201fdd6eef15b6ffd49416d77810335ea49b0f25814969","path":"/home/hauzer/.hermes/profiles/eir/config.yaml","source":"profile_config"},{"config_digest":"4e8a21369691af103e30239fbce862cf04b91dbd064dcd53974ae13303ae10c2","path":"/home/hauzer/.hermes/config.yaml","source":"global_config"}]
+      resolver:
+        kind: "explicit"
+    dispatch_id: "l2-1-source-contract-analysis-20261130"
+    task_root: "/home/hauzer/studio/hermes/works/eir/tasks/20261129-204104.eir-dp-binding-audit-hardening/subtasks/child-20261129-204104.binding-self-heal-and-report-refresh-7fa076/subtasks/child-20261129-204104.binding-l2-1-source-contract-analysis-8357ab"
+    invocation_provenance_id: "20261130_021443_d44b49"
+    identity_id: "identity-842913c7a77a8e398b927bfd"

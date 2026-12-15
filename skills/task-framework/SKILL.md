@@ -45,7 +45,7 @@ tags:
 - operations
 - logging
 - pdf
-version: 1.6.0
+version: 1.6.3
 ---
 
 # Task Framework

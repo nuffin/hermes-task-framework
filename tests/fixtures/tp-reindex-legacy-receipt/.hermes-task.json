@@ -1,0 +1,1 @@
+{"affinity":"any","claimed_by":null,"created_at":"","dependencies":[],"extensions":{"remote_execution":{"model":"test-model","model_source":"explicit","provider":"test-provider","provider_source":"explicit"}},"hash":"a1b2c3","name":"legacy-reindex-fixture","outputs":{},"priority":2,"related":[],"required_by":[],"requires":[],"supersedes":[]}

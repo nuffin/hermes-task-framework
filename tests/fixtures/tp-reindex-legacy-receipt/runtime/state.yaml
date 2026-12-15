@@ -1,0 +1,49 @@
+schema: "runtime-state"
+version: "v1"
+task_id: "legacy-reindex-fixture"
+epoch: 0
+execution_state: "RUNNING"
+acceptance_state: "PENDING"
+revision: 2
+blockers: []
+open_todos: []
+identity:
+  session_id: "session-dispatch"
+  dispatch_id: "dispatch-dispatch"
+  process_id: "process-dispatch"
+  process_start_time: "start-dispatch"
+  boot_generation: "boot-test"
+  provider: "openai-codex"
+  model: "gpt-6.2-astra"
+  resolver: "test-resolver"
+  budget_snapshot:
+    tokens: 100
+  identity_source: "explicit"
+  task_root: "/home/hauzer/.cache/legacy-reindex-fixture-build/legacy-reindex-fixture-s6j4n3sh/legacy-reindex-fixture"
+dispatch_id: "dispatch-dispatch"
+attempt_id: "attempt-9abd78c7b7c917ae47e0f18d"
+attempt:
+  attempt_id: "attempt-9abd78c7b7c917ae47e0f18d"
+  task_id: "legacy-reindex-fixture"
+  step_id: null
+  epoch: 0
+  dispatch_id: "dispatch-dispatch"
+  session_id: "session-dispatch"
+  process_id: "process-dispatch"
+  process_start_time: "start-dispatch"
+  boot_generation: "boot-test"
+  provider: "openai-codex"
+  model: "gpt-6.2-astra"
+  actor:
+    session_id: "session-dispatch"
+    dispatch_id: "dispatch-dispatch"
+    process_id: "process-dispatch"
+    process_start_time: "start-dispatch"
+    boot_generation: "boot-test"
+    provider: "openai-codex"
+    model: "gpt-6.2-astra"
+    resolver: "test-resolver"
+    budget_snapshot:
+      tokens: 100
+    identity_source: "explicit"
+    task_root: "/home/hauzer/.cache/legacy-reindex-fixture-build/legacy-reindex-fixture-s6j4n3sh/legacy-reindex-fixture"

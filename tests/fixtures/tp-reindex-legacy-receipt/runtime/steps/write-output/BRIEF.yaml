@@ -1,0 +1,18 @@
+schema: "step-brief"
+version: "v1"
+task_id: "legacy-reindex-fixture"
+step_id: "write-output"
+title: "Write output"
+objective: "write generic output"
+execution_mode: "FLAT"
+brief_role:
+  unit_kind: "deliverable"
+  terminal: true
+work_type: "code"
+assigned_level: "L1"
+inputs: ["input/data.txt"]
+outputs: ["output/result.txt"]
+acceptance: ["output is readable"]
+execution_state: "PENDING"
+acceptance_state: "PENDING"
+epoch: 0
