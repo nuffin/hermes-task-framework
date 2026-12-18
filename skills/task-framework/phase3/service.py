@@ -16,7 +16,7 @@ from typing import Any
 
 from phase2.contracts import exit_code_for
 from phase2.mutation import MutationRejected, MutationService, _refresh_index
-from phase2.repair import repair_apply as phase2_repair_apply, reindex as phase2_reindex
+from phase2.repair import _canonical_snapshot, repair_apply as phase2_repair_apply, reindex as phase2_reindex
 from phase2.repair import _reindex_apply_guarded, _repair_apply_guarded
 from phase2.repair import repair_apply, repair_check, repair_dry_run, repair_fill_plan, reindex_query
 from phase2.runtime import (
@@ -323,6 +323,25 @@ class GuardedMutationService:
             raise Phase3Error("RECOVERY_MARKER_UNAVAILABLE", f"recovery marker unavailable: {marker_error}",
                               details={"original_error": str(error)}) from marker_error
 
+    @staticmethod
+    def _is_stale_index_error(error: BaseException) -> bool:
+        # readback_runtime raises exactly this message when the INDEX projection
+        # lags the task tree.
+        return isinstance(error, RuntimeError) and "INDEX entries are stale" in str(error)
+
+    def _is_drift_only(self) -> bool:
+        """Canonical facts (events, receipts, contract, state, briefs) verify.
+
+        Only then is a stale INDEX routine projection drift that a guarded
+        reindex repairs.  A tampered receipt or event also surfaces as a stale
+        INDEX and must still be recorded as recovery state.
+        """
+        try:
+            _canonical_snapshot(self.root)
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+            return False
+        return True
+
     def _mutation_read(self, *, recovery_capability: object | None = None) -> dict[str, Any]:
         try:
             snapshot = self._read(recovery_capability=recovery_capability)
@@ -339,6 +358,10 @@ class GuardedMutationService:
             self._mark_recovery(exc)
             raise Phase3Error("BLOCKED", f"canonical readback failed; recovery required: {exc}") from exc
         except (OSError, ValueError, RuntimeError) as exc:
+            if self._is_stale_index_error(exc) and self._is_drift_only():
+                # Routine drift: nothing was written and a guarded reindex
+                # repairs it, so no recovery facts are left behind.
+                raise Phase3Error("BLOCKED", f"canonical readback failed; INDEX entries are stale: {exc}") from exc
             self._mark_recovery(exc)
             raise Phase3Error("BLOCKED", f"canonical readback failed; recovery required: {exc}") from exc
 

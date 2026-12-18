@@ -1,5 +1,12 @@
 # Changelog — task-framework
 
+## 2026-12-19 05:15:46 — v1.6.4
+
+### fix: one receipt per guarded reindex/repair apply, and stale INDEX is drift, not recovery
+- The repair/reindex receipt id was `receipt-{operation}-{source_digest[:20]}`, constant per dispatch attempt, so a second reindex (every ledger edit after a refresh makes INDEX stale again) or a second repair collided with the first receipt, was refused with `legacy receipt binding mismatch`, and — because the journal had already been written — left the task in `needs_recovery`. Each apply now records its own receipt: the base name, then `-2`, `-3`, … for later applies on the same source event. A pre-attempt-id receipt under the base name keeps it, so the replay check still reuses the interrupted apply's receipt.
+- A lifecycle write attempted while the INDEX projection was stale answered BLOCKED but also wrote `needs_recovery.json`. It now answers BLOCKED without recovery facts when the canonical facts (events, receipts, contract, state, briefs) verify; a tampered receipt or event still surfaces as recovery state.
+- Tests: `tests/test_repair_receipt_per_apply.py` (two reindexes and two repairs in one attempt, both receipts bound to the attempt; stale-INDEX lifecycle write is zero-write).
+
 ## 2026-12-17 20:36:16 — v1.6.3
 
 ### fix: replace the real-task fixture with a generated generic artifact

@@ -11,6 +11,7 @@ import base64
 import copy
 import json
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -271,6 +272,46 @@ def _legacy_repair_replay_context(
     return context
 
 
+def _repair_receipt_stem(operation: str, source_digest: str) -> str:
+    """Base receipt name for one guarded repair operation on one source event."""
+    return f"receipt-{operation}-{source_digest[:20]}"
+
+
+def _plan_receipt_path(root: Path, operation: str, source_digest: str) -> str:
+    """Pick the first free receipt path for this operation on this source event.
+
+    One dispatch attempt may need more than one guarded reindex or repair
+    (every ledger edit after a refresh makes INDEX stale again).  Each apply
+    records its own receipt: the base name, then ``-2``, ``-3``, ... for later
+    applies.  Pre-attempt-id receipts keep the base name, which the readback's
+    legacy binding still requires; new receipts always carry the attempt id.
+    """
+    base = _repair_receipt_stem(operation, source_digest)
+    first = root / "runtime" / "receipts" / f"{base}.json"
+    _guarded_path(first, root=root, allow_missing=True)
+    if not first.exists():
+        return f"runtime/receipts/{base}.json"
+    # A pre-attempt-id receipt under the base name is the interrupted apply
+    # this plan resumes: keep the base name so the apply's replay check
+    # reuses (or refuses) it instead of writing a second receipt.
+    try:
+        value = _read_json_object(first)
+        legacy = isinstance(value, Mapping) and "attempt_id" not in value
+    except (OSError, ValueError, TypeError):
+        legacy = False
+    if legacy:
+        return f"runtime/receipts/{base}.json"
+    candidate = f"{base}-2.json"
+    suffix = 3
+    while True:
+        target = root / "runtime" / "receipts" / candidate
+        _guarded_path(target, root=root, allow_missing=True)
+        if not target.exists():
+            return f"runtime/receipts/{candidate}"
+        candidate = f"{base}-{suffix}.json"
+        suffix += 1
+
+
 def _repair_receipt_source(snapshot: Mapping[str, Any]) -> tuple[Mapping[str, Any] | None, str | None]:
     """Return the canonical repair source event and its dispatch attempt.
 
@@ -495,7 +536,7 @@ def repair_fill_plan(
                         actions.insert(0, _action(action="rebuild-index", path="INDEX", operation="update", owner="runtime-reducer", scope="canonical-index" if operation == "reindex-apply" else "task-root", expected_digest=current_index_digest))
                     source_event, _ = _repair_receipt_source(snapshot)
                     if source_event is not None:
-                        receipt_name = f"runtime/receipts/receipt-{operation}-{content_digest(source_event)[:20]}.json"
+                        receipt_name = _plan_receipt_path(path, operation, content_digest(source_event))
                         system.append(_action(action="record-receipt", path=receipt_name, operation="create-or-replay", owner="repair-operation", scope="task-runtime", expected_digest=_digest_path(path, receipt_name)))
                     system.insert(0, _action(action="journal-transaction", path=_JOURNAL, operation="create-or-update", owner="mutation-recovery", scope="task-root", expected_digest=_digest_path(path, _JOURNAL)))
                     if not any(item["action"] == "clear-journal" for item in system):
@@ -783,11 +824,16 @@ def _apply_plan(
                 journal_value["receipt_context"]["pre_receipt_snapshot_id"] = checked_before_receipt["snapshot_id"]
                 journal_value["receipt_context"]["evidence"] = copy.deepcopy(evidence)
                 _atomic_write(journal_path, canonicalize(journal_value) + "\n")
-                receipt_id = f"receipt-{operation}-{source_digest[:20]}"
+                # The receipt id is declared by the plan (base name, or -2/-3...
+                # for a later apply on the same source event) and must stay
+                # bound to this operation and source event.
                 receipt_action = next((item for item in system_set if item["action"] == "record-receipt"), None)
-                expected_receipt_path = f"runtime/receipts/{receipt_id}.json"
-                if receipt_action is None or receipt_action["path"] != expected_receipt_path:
+                declared_path = receipt_action["path"] if receipt_action is not None else None
+                stem = _repair_receipt_stem(operation, source_digest)
+                if (declared_path is None
+                        or re.fullmatch(rf"runtime/receipts/{re.escape(stem)}(?:-[2-9][0-9]*)?\.json", declared_path) is None):
                     raise RuntimeIntegrityError("receipt path does not match the typed system write-set")
+                receipt_id = Path(declared_path).stem
                 receipt = build_receipt(
                     task_id=snapshot["contract"]["task_id"], epoch=snapshot["state"]["epoch"],
                     kind="repair", result=receipt_result, source_digest=source_digest,
