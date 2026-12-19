@@ -14,6 +14,10 @@ Missing required provider/model provenance, author/reviewer/process identity, ev
 
 Raw rename/migration, copy-then-delete, delete/recreate, direct cleanup, and unguarded `rm -rf` are prohibited current instructions. The historical `task_reset --hard`/clean-up pattern is retained only as a prohibited correction; legacy reset is a zero-write `NOT_IMPLEMENTED` refusal. No old wrapper becomes canonical because it is convenient.
 
+## Do not mistake a tool environment for evidence, or relax the refusal for other links
+
+A virtual environment or `node_modules` below `runtime/` is execution tooling: its absolute interpreter links are expected and are not a path escape, and its files are not task evidence. Keep such environments below `runtime/` and outside `runtime/state`, `runtime/steps`, `runtime/evidence`, and `runtime/receipts`; a `pyvenv.cfg` planted there grants no exemption and the tree stays fail-closed. Do not widen this into a general allowance for links under `runtime/`: source snapshots, worktree links, and test fixtures placed there are still rejected and must be removed or moved under an external checkout boundary (`worktrees/`, `repos/`, `repositories/`).
+
 ## Check command mode and evidence
 
 Use literal parser names and distinguish canonical Phase 3 `status` from legacy status writers. Q-mode cannot smuggle in cache, temp, index, migration, cleanup, or legacy-writer output. W-mode requires identity, target policy, CAS, receipt/evidence, projection, and readback. A runner or registry entry that returns `NOT_IMPLEMENTED` cannot be presented as successful execution.

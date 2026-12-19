@@ -16,6 +16,8 @@ Top-level bootstrap detects whether the canonical task root is already inside Gi
 
 The directory components `worktrees/`, `repos/`, and `repositories/` are external checkout boundaries. Canonical manifest, INDEX, projection, artifact, integrity, symlink, and readback traversals stop at these components, so checkout files, symlinks, manifests, and nested Git metadata do not become task artifacts or block task status/describe. This scope exclusion is separate from Git ignore. Symlinks and path escapes everywhere else remain rejected.
 
+Tool environments below `runtime/` are out of scope the same way. A directory below any `runtime/` component that is named `node_modules` or contains a `pyvenv.cfg` marker file, together with everything below it, is not traversed, digested, symlink-checked, indexed, or counted as a task deliverable; its interpreter links are tooling, not a path escape. The exemption is recognized only below `runtime/` and never inside the framework-owned `runtime/state`, `runtime/steps`, `runtime/evidence`, or `runtime/receipts` directories. The same environment shape under `input/`, `output/`, or beside the contract stays in scope and its links remain rejected. Old INDEX entries below an environment are treated as out of scope rather than drift.
+
 ## Three-layer model
 
 The task is the user-visible objective and acceptance boundary. An operation is one guarded transition or read-only query with identity, input, result, and evidence. The container/tooling layer contains task directory, runtime, provider, model, resolver, scripts, and artifacts. This separation is methodology and does not itself create a registry/schema/CLI capability.

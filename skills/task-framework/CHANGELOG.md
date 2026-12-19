@@ -1,5 +1,12 @@
 # Changelog — task-framework
 
+## 2026-12-20 02:19:06 — v1.6.6
+
+### fix: tool environments below runtime/ no longer block describe, readback, or child-create
+- `_assert_task_tree` refused the whole task tree on the first symlink below any subtask `runtime/`, and a lane's virtual environment (`runtime/uv-env`, `runtime/venv-pr61`, with `bin/python` pointing at the system interpreter) consists of such links. `describe` on the PR review desk parent answered `BLOCKED` (exit 13, `symlink path component refused`), so its epoch and version were unreadable and canonical `child-create` could not run.
+- `scope.is_tool_environment_root` and `scope.is_tool_environment_path`: a directory below any `runtime/` component that is named `node_modules` or contains a regular `pyvenv.cfg` is a tool environment; it and everything below it are out of canonical scope (not traversed, digested, symlink-checked, indexed, or a deliverable). The exemption never applies inside `runtime/state`, `runtime/steps`, `runtime/evidence`, `runtime/receipts`, nor outside `runtime/`; links there stay fail-closed. `is_canonical_task_path` applies the same rule, so old INDEX entries below an environment are out of scope rather than drift.
+- Tests: `tests/test_tool_environment_scope.py` (environment links pass readback; links in `input/`, `output/`, beside the contract, and non-environment links under `runtime/` stay refused; an environment outside `runtime/` is refused; planted markers in control directories grant nothing; a symlinked environment directory is exempt; a stale INDEX entry below an environment is not drift; the contained relative input alias rule is unchanged).
+
 ## 2026-12-20 03:29:12 — v1.6.5
 
 ### docs: request id and every timestamp reach the seconds

@@ -45,7 +45,7 @@ tags:
 - operations
 - logging
 - pdf
-version: 1.6.5
+version: 1.6.6
 ---
 
 # Task Framework
@@ -124,7 +124,7 @@ Use the actual configuration/registry authority for the task root. The configure
 
 At top-level task bootstrap, the framework first runs Git ownership detection against the canonical task root. An already-owned task root uses that repository and ensures its owning `.gitignore` contains exactly one of each `**/worktrees/`, `**/repos/`, and `**/repositories/`. If no repository owns the root, creation is allowed only with the explicit `existing-only` or `create-authorized` repository-bootstrap policy input; a missing or invalid policy returns a structured refusal and never infers or runs `git init`. A successful repository disposition is included in bootstrap readback.
 
-`worktrees/`, `repos/`, and `repositories/` are explicit external checkout boundaries in task-framework scope logic. Their files, symlinks, manifests, and nested Git repositories are excluded from canonical task manifests, projection/index integrity traversal, symlink inspection, readback, and task-parent staging. Symlinks and path components outside those boundaries remain fail-closed.
+`worktrees/`, `repos/`, and `repositories/` are explicit external checkout boundaries in task-framework scope logic. Their files, symlinks, manifests, and nested Git repositories are excluded from canonical task manifests, projection/index integrity traversal, symlink inspection, readback, and task-parent staging. Symlinks and path components outside those boundaries remain fail-closed. Tool environments below `runtime/` (a directory named `node_modules` or containing `pyvenv.cfg`, never inside `runtime/state`, `runtime/steps`, `runtime/evidence`, or `runtime/receipts`) are likewise out of scope: not traversed, digested, symlink-checked, or indexed.
 
 ### Authorized External Targets
 
