@@ -869,20 +869,21 @@ def test_q_reindex_with_apply_is_rejected_before_any_write(tmp_path):
     assert snapshot(root) == before
 
 
-def test_mutation_scope_consumers_reject_symlinks_before_bytes_or_deletion(tmp_path):
+def test_mutation_scope_consumers_skip_symlinks_without_reading_or_removing_them(tmp_path, monkeypatch):
+    # A link elsewhere in the task is not a transaction write target: the
+    # snapshot, the INDEX refresh, and the restore skip it (never read, never
+    # removed) instead of refusing the whole operation.
     root = tmp_path / "task"
     make_service(root)
     outside = tmp_path / "outside-secret.txt"
     outside.write_text("SECRET\n", encoding="utf-8")
     link = root / "output" / "link.txt"
     link.symlink_to(outside)
-    with pytest.raises(RuntimeIntegrityError, match="symlink snapshot"):
-        _snapshot_bytes(root)
-    with pytest.raises(RuntimeIntegrityError, match="symlink index"):
-        _refresh_index(root)
-    with pytest.raises(RuntimeIntegrityError, match="symlink restore"):
-        _restore_bytes(root, {})
-    assert outside.read_text(encoding="utf-8") == "SECRET\n"
+    _refuse_sentinel_reads(monkeypatch, outside)
+    assert "output/link.txt" not in _snapshot_bytes(root)
+    _refresh_index(root)
+    _restore_bytes(root, {})
+    assert link.is_symlink() and outside.read_text(encoding="utf-8") == "SECRET\n"
 
 
 def test_artifact_inspection_rejects_projection_and_receipt_symlink_without_reading_target(tmp_path):

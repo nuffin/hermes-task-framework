@@ -24,6 +24,7 @@ from typing import Any
 
 from .validator import canonicalize, content_digest, validate_document
 from scope import is_canonical_task_path, iter_scoped_paths
+from symlink_policy import QUESTION, classify_link
 
 
 class RuntimeErrorBase(RuntimeError):
@@ -407,13 +408,13 @@ def _guarded_path(
     )
 
 
-def _assert_task_tree(root: Path) -> None:
-    """Reject unsafe symlinks while allowing contained input aliases.
+def _assert_task_root(root: Path) -> None:
+    """Refuse a symlinked or non-directory task root; never scan the tree.
 
-    Input trees may contain relative aliases for local payloads.  Runtime
-    control files and all other task paths remain fail-closed, so allowing an
-    input alias here does not weaken event, projection, receipt, or evidence
-    path validation.
+    A symlink elsewhere in the task is not a reason to refuse a lock.  Writes
+    are guarded per target (``assert_safe_path`` before ``_atomic_write``) and
+    reads only report links, so the whole-tree check lives in the explicit
+    ``symlink-check`` command (``_assert_task_tree``) instead of every lock.
     """
     root = assert_safe_path(root, allow_missing=True)
     _guarded_path(root, allow_missing=True)
@@ -422,6 +423,17 @@ def _assert_task_tree(root: Path) -> None:
     _guarded_path(root, allow_missing=False)
     if not root.is_dir():
         raise PathSecurityError(f"task root must be a directory: {root}")
+
+
+def _assert_task_tree(root: Path) -> None:
+    """Whole-tree check: refuse every symlink except a contained input alias.
+
+    Input trees may contain relative aliases for local payloads.  This is the
+    explicit audit behind ``symlink-check``; locks and repairs no longer call it.
+    """
+    _assert_task_root(root)
+    if not root.exists():
+        return
     for entry in iter_scoped_paths(root):
         if entry.is_symlink() and not _is_allowed_input_alias(entry, root):
             raise PathSecurityError(f"symlink path component refused: {entry}")
@@ -510,7 +522,7 @@ def file_lock(root: str | Path) -> Iterator[None]:
     requested = _path(root)
     assert_safe_path(requested, allow_missing=True)
     root_path = requested
-    _assert_task_tree(root_path if not root_path.is_file() else root_path.parent)
+    _assert_task_root(root_path if not root_path.is_file() else root_path.parent)
     if root_path.suffix == ".jsonl" or root_path.is_file():
         root_path = root_path.parent
     root_path.parent.mkdir(parents=True, exist_ok=True)
@@ -537,7 +549,7 @@ def file_read_lock(root: str | Path) -> Iterator[None]:
     requested = _path(root)
     assert_safe_path(requested, allow_missing=True)
     root_path = requested
-    _assert_task_tree(root_path if not root_path.is_file() else root_path.parent)
+    _assert_task_root(root_path if not root_path.is_file() else root_path.parent)
     if root_path.suffix == ".jsonl" or root_path.is_file():
         root_path = root_path.parent
     lock = _lock_path(root_path)
@@ -1912,7 +1924,15 @@ def _readback_runtime_unlocked(
         if brief.get("task_id") != contract["task_id"] or brief.get("step_id") != step_id:
             raise RuntimeIntegrityError(f"step brief binding mismatch: {step_id}")
         steps[step_id] = brief
-    files = sorted(str(p.relative_to(root_path)) for p in iter_scoped_paths(root_path)
+    scoped_entries = list(iter_scoped_paths(root_path))
+    scoped_links: list[dict[str, Any]] = []
+    for scoped_entry in scoped_entries:
+        if scoped_entry.is_symlink():
+            try:
+                scoped_links.append(classify_link(scoped_entry, root_path))
+            except ValueError:
+                continue
+    files = sorted(str(p.relative_to(root_path)) for p in scoped_entries
                    if _is_scoped_regular_file(p, root_path)
                    and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl"}
                    and not p.name.endswith(".lock")
@@ -2054,6 +2074,7 @@ def _readback_runtime_unlocked(
     ).read_bytes())
     result = {"root": str(root_path), "contract": copy.deepcopy(contract), "state": copy.deepcopy(state),
               "events": copy.deepcopy(events), "steps": copy.deepcopy(steps), "files": files,
+              "symlinks": scoped_links, "symlink_question": QUESTION if scoped_links else None,
               "canonical": {"task-contract.yaml": copy.deepcopy(contract), "runtime/state/events.jsonl": copy.deepcopy(events),
                             "runtime/steps/BRIEF.yaml": copy.deepcopy(brief_digests)},
               "canonical_source_digests": {"task-contract.yaml": contract_source_digest,

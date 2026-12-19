@@ -169,6 +169,7 @@ COMMANDS: dict[str, CommandSpec] = {
     "reindex": _spec("reindex", args=("task", "Q"), mode="Q", reads=("**",), legacy="forward", query_exit_code=0),
     "reindex-apply": _spec("reindex-apply", args=("task", "plan", "plan-digest", "approval", "actor"), mode="W", reads=("task-contract.yaml", "runtime/state/events.jsonl", "runtime/receipts/*", "INDEX", ".mutation-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl", "**"), writes=("INDEX", "runtime/receipts/*", ".mutation-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl"), legacy="forward", receipt="repair", implemented=True, projection_only=True),
     "describe": _spec("describe", args=("task",), mode="Q", reads=("**",), legacy="forward", query_exit_code=0),
+    "symlink-check": _spec("symlink-check", args=("task",), mode="Q", reads=("**",), legacy="forward", query_exit_code=0),
     "set-extension": _spec("set-extension", args=("task", "namespace", "key", "value"), mode="W", reads=(".hermes-task.json", "task-contract.yaml"), writes=("task-contract.yaml", "runtime/state/events.jsonl", "runtime/receipts/*"), legacy="refuse", implemented=False),
     "reset": _spec("reset", args=("task",), mode="W", reads=("**",), writes=("runtime/state/events.jsonl", "runtime/receipts/*"), legacy="refuse", implemented=False),
     "run": _spec("run", args=("task", "phase"), mode="W", reads=("task-contract.yaml", "runtime/state/events.jsonl"), writes=("runtime/state/events.jsonl", "runtime/receipts/*"), legacy="refuse", implemented=False),

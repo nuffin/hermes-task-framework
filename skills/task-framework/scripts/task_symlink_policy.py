@@ -6,50 +6,14 @@ import subprocess
 from pathlib import Path
 
 from scope import is_canonical_task_path, iter_scoped_paths
+from symlink_policy import _entry, audit_task
 
-CANONICAL_TASK_FILES = frozenset({"TASK.md", "README.md", "MEMORY.md", "CHANGELOG.md", ".hermes-task.json"})
 ROOT_INDEX_FILES = frozenset({"README.md", "TASKS.md"})
 
 
-def _contained(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-        return True
-    except ValueError:
-        return False
-
-
-def _entry(path: Path, task_root: Path) -> dict:
-    relative = path.relative_to(task_root).as_posix()
-    raw_target = os.readlink(path)
-    raw_path = Path(raw_target)
-    resolved = (path.parent / raw_path).resolve(strict=False)
-    result = {
-        "path": relative,
-        "target": raw_target,
-        "resolved": str(resolved),
-        "allowed": False,
-        "reason": "",
-    }
-    if raw_path.is_absolute():
-        result["reason"] = "absolute target"
-    elif not resolved.exists():
-        result["reason"] = "missing target"
-    elif not _contained(resolved, task_root):
-        result["reason"] = "target escapes task root"
-    elif len(path.relative_to(task_root).parts) == 1 and path.name in CANONICAL_TASK_FILES:
-        result["reason"] = "canonical task file must be regular"
-    else:
-        result["allowed"] = True
-        result["reason"] = "relative contained target"
-    return result
-
-
 def inspect_task(task_root: Path) -> dict:
-    root = task_root.resolve(strict=True)
-    entries = [_entry(path, root) for path in iter_scoped_paths(root) if path.is_symlink()]
-    rejected = [entry for entry in entries if not entry["allowed"]]
-    return {"scope": "task", "root": str(root), "ok": not rejected, "symlinks": entries, "rejected": rejected}
+    """Whole-tree audit; the classifier lives in ``symlink_policy`` (one implementation)."""
+    return audit_task(task_root)
 
 
 def _eligible_symlinks(tasks_root: Path) -> list[tuple[Path, Path]]:

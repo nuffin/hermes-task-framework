@@ -29,6 +29,7 @@ from phase2.runtime import (
 )
 from phase2.repository import RepositoryPolicyError, prepare_repository
 from scope import iter_scoped_paths
+from symlink_policy import QUESTION, audit_task
 from phase2.validator import content_digest, validate_document, validate_policy
 
 from .identity import build_identity, record_active_process
@@ -62,7 +63,7 @@ def _snapshot_files(root: Path) -> dict[str, str]:
     values: dict[str, str] = {}
     for path in iter_scoped_paths(root):
         if path.is_symlink():
-            raise Phase3Error("PATH_ESCAPE", f"symlink snapshot entry refused: {path}")
+            continue  # links are reported by the readback, never read here
         if path.is_file() and ".runtime.lock" not in str(path):
             values[str(path.relative_to(root))] = content_digest(path.read_bytes())
     return values
@@ -483,7 +484,21 @@ class GuardedMutationService:
 
     def describe(self) -> dict[str, Any]:
         snapshot = self._read()
-        return {"command": "describe", "mode": "Q", "snapshot": snapshot, "pre_digest": content_digest(_snapshot_files(self.root)), "post_digest": content_digest(_snapshot_files(self.root)), "mutation_applied": False, "readback": True, "exit_code": 0}
+        links = list(snapshot.get("symlinks", []))
+        return {"command": "describe", "code": "OK", "mode": "Q", "snapshot": snapshot,
+                "symlinks": links, "symlink_question": snapshot.get("symlink_question"),
+                "pre_digest": content_digest(_snapshot_files(self.root)), "post_digest": content_digest(_snapshot_files(self.root)),
+                "mutation_applied": False, "readback": True, "exit_code": 0}
+
+    def symlink_check(self) -> dict[str, Any]:
+        """Explicit whole-tree symlink audit (Q): reports links, never mutates."""
+        report = audit_task(self.root)
+        ok = bool(report["ok"])
+        return {"command": "symlink-check", "code": "OK" if ok else "PATH_ESCAPE", "mode": "Q", "ok": ok,
+                "report": report, "symlinks": report["symlinks"], "rejected": report["rejected"],
+                "question": QUESTION if report["symlinks"] else None,
+                "mutation_applied": False, "readback": True, "write_set": [],
+                "exit_code": 0 if ok else exit_code_for("PATH_ESCAPE")}
 
     def dispatch(self, *, actor: Mapping[str, Any], expected_epoch: int | None = None, result_id: str | None = None, payload: Mapping[str, Any] | None = None, target: Mapping[str, Any] | None = None) -> dict[str, Any]:
         actor_value = self._identity(actor)

@@ -86,6 +86,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("child-create"); p.add_argument("request_json")
     p = sub.add_parser("status"); p.add_argument("status"); p.add_argument("--reason", default=""); p.add_argument("--expected-epoch", type=int); p.add_argument("--result-id")
     sub.add_parser("describe")
+    sub.add_parser("symlink-check")
     sub.add_parser("completion-check")
     p = sub.add_parser("reindex"); p.add_argument("--mode", default="Q", choices=("Q",))
     for name in ("repair-check", "repair-fill-plan"):
@@ -143,6 +144,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 result = invoke(service, "child-create", request=request, actor=actor_value)
         elif args.command == "describe": result = invoke(service, "describe")
+        elif args.command == "symlink-check": result = invoke(service, "symlink-check")
         elif args.command == "completion-check": result = invoke(service, "completion-check")
         elif args.command == "reindex":
             result = invoke(service, "reindex", mode=args.mode)

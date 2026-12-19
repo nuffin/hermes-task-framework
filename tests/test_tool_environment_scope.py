@@ -9,7 +9,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "task-framework"))
 
 from phase2.runtime import (  # noqa: E402
-    PathSecurityError,
     _index_value,
     _read_contract,
     _validate_index_projection,
@@ -24,6 +23,15 @@ from scope import (  # noqa: E402
     is_tool_environment_root,
     iter_scoped_paths,
 )
+from symlink_policy import QUESTION, SCOPE_OUTSIDE, audit_task, list_task_links  # noqa: E402
+
+
+def scoped_paths(snapshot: dict) -> dict:
+    return {entry["path"]: entry["scope"] for entry in snapshot["symlinks"]}
+
+
+def rejected_paths(root: Path) -> set[str]:
+    return {entry["path"] for entry in audit_task(root)["rejected"]}
 
 
 def scoped_names(root: Path) -> set[str]:
@@ -85,7 +93,9 @@ def test_runtime_tool_environments_are_out_of_scope_and_do_not_block_readback(tm
     "runtime/venv-pr61/bin/python",
     "runtime/state/env-link",
 ])
-def test_links_outside_tool_environments_remain_visible_and_fail_closed(tmp_path: Path, relative: str):
+def test_links_outside_tool_environments_remain_visible_are_listed_and_audited(tmp_path: Path, relative: str):
+    # No exemption: the link stays in scope.  It no longer blocks readback;
+    # readback lists it as outside and asks, and the whole-tree audit rejects it.
     root = bootstrapped(tmp_path)
     outside = tmp_path / "outside.txt"
     outside.write_text("outside\n", encoding="utf-8")
@@ -93,8 +103,11 @@ def test_links_outside_tool_environments_remain_visible_and_fail_closed(tmp_path
 
     assert relative in scoped_names(root)
     assert not is_tool_environment_path(root / relative, root)
-    with pytest.raises(PathSecurityError):
-        readback_runtime(root)
+    snapshot = readback_runtime(root)
+    assert relative not in snapshot["files"]
+    assert scoped_paths(snapshot) == {relative: SCOPE_OUTSIDE}
+    assert snapshot["symlink_question"] == QUESTION
+    assert rejected_paths(root) == {relative}
 
 
 @pytest.mark.parametrize("relative", [
@@ -103,14 +116,18 @@ def test_links_outside_tool_environments_remain_visible_and_fail_closed(tmp_path
     "input/pack-env",
     "subtasks/child/output/pack-env",
 ])
-def test_tool_environments_outside_runtime_are_refused(tmp_path: Path, relative: str):
+def test_tool_environments_outside_runtime_gain_no_exemption_and_are_audited(tmp_path: Path, relative: str):
     root = bootstrapped(tmp_path)
     env = make_tool_env(root / relative)
 
     assert not is_tool_environment_root(env, root)
     assert relative + "/bin/python" in scoped_names(root)
-    with pytest.raises(PathSecurityError):
-        readback_runtime(root)
+    links = {entry["path"] for entry in list_task_links(root)}
+    assert {relative + "/bin/python", relative + "/lib64"} <= links
+    # The absolute interpreter link is rejected by the audit; the relative
+    # contained lib64 alias is allowed, exactly as for any other link.
+    assert relative + "/bin/python" in rejected_paths(root)
+    assert relative + "/lib64" not in rejected_paths(root)
 
 
 @pytest.mark.parametrize("control", sorted(RUNTIME_CONTROL_DIR_NAMES))
@@ -119,8 +136,10 @@ def test_runtime_control_directories_cannot_host_a_tool_environment_exemption(tm
     planted = make_tool_env(root / "runtime" / control / "planted-env")
 
     assert not is_tool_environment_root(planted, root)
-    with pytest.raises(PathSecurityError):
-        readback_runtime(root)
+    link = f"runtime/{control}/planted-env/bin/python"
+    assert link in scoped_names(root)
+    assert link in {entry["path"] for entry in list_task_links(root)}
+    assert link in rejected_paths(root)
 
 
 def test_planted_marker_directly_inside_a_runtime_control_directory_is_not_an_exemption(tmp_path: Path):
@@ -134,30 +153,29 @@ def test_planted_marker_directly_inside_a_runtime_control_directory_is_not_an_ex
     assert "runtime/state/events.jsonl" in scoped_names(root)
 
 
-def test_symlinked_tool_environment_directory_is_refused_like_other_directory_links(tmp_path: Path):
+def test_symlinked_tool_environment_directory_stays_in_scope_like_other_directory_links(tmp_path: Path):
     root = bootstrapped(tmp_path)
     external_env = make_tool_env(tmp_path / "external-env")
     (root / "runtime" / "shared-venv").symlink_to(external_env, target_is_directory=True)
 
     # A symlink is not a directory: the marker behind the link is never read,
-    # so the link stays in the manifest and the fail-closed refusal applies.
+    # so the link stays in the manifest, is listed as outside, and is audited.
     assert "runtime/shared-venv" in scoped_names(root)
     assert not is_tool_environment_root(root / "runtime" / "shared-venv", root)
     assert not is_tool_environment_path(root / "runtime" / "shared-venv" / "bin" / "python", root)
     assert is_canonical_task_path(root / "runtime" / "shared-venv", root)
-    with pytest.raises(PathSecurityError):
-        readback_runtime(root)
+    assert scoped_paths(readback_runtime(root)) == {"runtime/shared-venv": SCOPE_OUTSIDE}
+    assert rejected_paths(root) == {"runtime/shared-venv"}
 
     plain = tmp_path / "plain"
     plain.mkdir()
     (plain / "file.txt").write_text("plain\n", encoding="utf-8")
     (root / "runtime" / "checkout-link").symlink_to(plain, target_is_directory=True)
     assert "runtime/checkout-link" in scoped_names(root)
-    with pytest.raises(PathSecurityError):
-        readback_runtime(root)
+    assert set(scoped_paths(readback_runtime(root))) == {"runtime/shared-venv", "runtime/checkout-link"}
 
 
-def test_symlink_to_another_tasks_tool_environment_is_refused(tmp_path: Path):
+def test_symlink_to_another_tasks_tool_environment_stays_in_scope_and_is_audited(tmp_path: Path):
     root = bootstrapped(tmp_path)
     other_env = make_tool_env(tmp_path / "other-task" / "runtime" / "venv-pr61")
     link = link_to_outside(root, "runtime/scratch/other-venv", other_env)
@@ -165,8 +183,8 @@ def test_symlink_to_another_tasks_tool_environment_is_refused(tmp_path: Path):
     assert "runtime/scratch/other-venv" in scoped_names(root)
     assert not is_tool_environment_root(link, root)
     assert not is_tool_environment_path(link / "bin" / "python", root)
-    with pytest.raises(PathSecurityError):
-        readback_runtime(root)
+    assert scoped_paths(readback_runtime(root)) == {"runtime/scratch/other-venv": SCOPE_OUTSIDE}
+    assert rejected_paths(root) == {"runtime/scratch/other-venv"}
 
 
 @pytest.mark.parametrize("control", sorted(RUNTIME_CONTROL_DIR_NAMES))
@@ -177,8 +195,9 @@ def test_nested_runtime_component_inside_a_control_directory_grants_no_exemption
     assert not is_tool_environment_root(planted, root)
     assert not is_tool_environment_path(planted / "bin" / "python", root)
     assert "runtime/" + control + "/x/runtime/env/bin/python" in scoped_names(root)
-    with pytest.raises(PathSecurityError):
-        readback_runtime(root)
+    link = "runtime/" + control + "/x/runtime/env/bin/python"
+    assert link in {entry["path"] for entry in list_task_links(root)}
+    assert link in rejected_paths(root)
 
 
 def test_dotdot_component_never_grants_a_tool_environment_exemption(tmp_path: Path):

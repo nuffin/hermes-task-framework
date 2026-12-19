@@ -135,8 +135,9 @@ def _replay_comparison_identity(event: Mapping[str, Any]) -> dict[str, Any]:
 def _refresh_index(root: Path) -> None:
     if root.is_symlink():
         raise RuntimeIntegrityError(f"symlink index root refused: {root}")
+    # Links are skipped, never read: the INDEX lists regular files only.
     entries = sorted(str(p.relative_to(root)) for p in iter_scoped_paths(root)
-                     if _reject_scoped_symlink(p, operation="index") and p.is_file()
+                     if not p.is_symlink() and p.is_file()
                      and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl"}
                      and ".runtime.lock" not in str(p) and "subtasks" not in p.relative_to(root).parts
                      and not (p.relative_to(root).parts[:2] == ("runtime", "receipts")
@@ -264,10 +265,12 @@ def _snapshot_bytes(root: Path) -> dict[str, bytes]:
         raise RuntimeIntegrityError(f"symlink snapshot root refused: {root}")
     if not root.exists():
         return {}
+    # Links are never snapshotted (and so never restored): a link elsewhere in
+    # the task is not a transaction write target and must not block one.
     return {
         str(path.relative_to(root)): path.read_bytes()
         for path in iter_scoped_paths(root)
-        if _reject_scoped_symlink(path, operation="snapshot") and path.is_file()
+        if not path.is_symlink() and path.is_file()
         and path.name not in {_JOURNAL, _CHILD_JOURNAL, _RECOVERY}
     }
 
@@ -277,7 +280,8 @@ def _restore_bytes(root: Path, snapshot: Mapping[str, bytes]) -> None:
         raise RuntimeIntegrityError(f"symlink restore root refused: {root}")
     if root.exists():
         for path in sorted(iter_scoped_paths(root), reverse=True):
-            _reject_scoped_symlink(path, operation="restore")
+            if path.is_symlink():
+                continue  # never followed, never removed: it was not snapshotted
             if path.is_file() and path.name not in {_JOURNAL, _CHILD_JOURNAL, _RECOVERY}:
                 path.unlink()
             elif path.is_dir() and not any(path.iterdir()):

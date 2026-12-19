@@ -14,13 +14,14 @@ sys.path.insert(0, str(ROOT / "skills" / "task-framework" / "scripts"))
 sys.path.insert(0, str(ROOT / "skills" / "task-artifact-integrity" / "scripts"))
 
 from phase2.repository import IGNORE_RULES, detect_repository
-from phase2.runtime import PathSecurityError, readback_runtime
+from phase2.runtime import readback_runtime
 from phase3 import GuardedMutationService, invoke
-from phase3.service import Phase3Error, _snapshot_files
+from phase3.service import _snapshot_files
 from scope import iter_scoped_paths
 from task_api import describe_path
 from task_integrity import build_manifest
 from task_symlink_policy import inspect_task
+from symlink_policy import SCOPE_OUTSIDE, check_operation
 
 
 def actor() -> dict:
@@ -157,7 +158,7 @@ def test_external_checkout_boundary_is_excluded_from_manifest_readback_and_paren
     assert not any(boundary in path.split("/") for path in staged)
 
 
-def test_pruned_scope_and_service_snapshot_reject_symlink_bytes(tmp_path: Path):
+def test_pruned_scope_and_service_snapshot_skip_symlink_bytes_without_reading_them(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     repo = tmp_path / "parent"
     init_repo(repo)
     service = bootstrap(repo / "task", None)
@@ -168,24 +169,40 @@ def test_pruned_scope_and_service_snapshot_reject_symlink_bytes(tmp_path: Path):
     external = task / "repos" / "checkout"
     external.mkdir(parents=True)
     (external / "link.txt").symlink_to(outside)
+    original = Path.read_bytes
+
+    def guarded(path, *args, **kwargs):
+        if path.is_symlink() and path.resolve(strict=False) == outside:
+            raise AssertionError("symlink bytes were read")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_bytes", guarded)
 
     scoped = {path.relative_to(task).as_posix() for path in iter_scoped_paths(task)}
     assert "repos" not in scoped
     assert "repos/checkout/link.txt" not in scoped
-    with pytest.raises(Phase3Error, match="symlink snapshot entry refused"):
-        _snapshot_files(task)
+    # The service snapshot skips links (they are listed, never read) and the
+    # external checkout never enters it; describe stays OK and names the link.
+    snapshot = _snapshot_files(task)
+    assert "output/link.txt" not in snapshot and "link.txt" not in snapshot
+    described = service.describe()
+    assert described["code"] == "OK" and described["mutation_applied"] is False
+    assert {entry["path"]: entry["scope"] for entry in described["symlinks"]} == {"output/link.txt": SCOPE_OUTSIDE}
 
 
-def test_symlink_outside_external_boundaries_still_blocks(tmp_path: Path):
+def test_symlink_outside_external_boundaries_is_listed_and_audited_and_refused_as_a_write_target(tmp_path: Path):
     repo = tmp_path / "parent"
     init_repo(repo)
     service = bootstrap(repo / "task", None)
     outside = tmp_path / "outside.txt"
     outside.write_text("outside\n", encoding="utf-8")
     (service.root / "output" / "unsafe.txt").symlink_to(outside)
-    with pytest.raises(PathSecurityError):
-        readback_runtime(service.root)
+    snapshot = readback_runtime(service.root)
+    assert {entry["path"]: entry["scope"] for entry in snapshot["symlinks"]} == {"output/unsafe.txt": SCOPE_OUTSIDE}
+    assert "output/unsafe.txt" not in snapshot["files"]
     assert not inspect_task(service.root)["ok"]
+    verdict = check_operation("write", service.root, [service.root / "output" / "unsafe.txt"])
+    assert verdict["decision"] == "refuse" and "output/unsafe.txt" in verdict["message"]
 
 
 def test_top_level_reindex_excludes_external_checkout_contracts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]):

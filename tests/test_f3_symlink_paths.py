@@ -13,9 +13,10 @@ from phase2.runtime import (
     EventStore,
     MalformedEventError,
     PathSecurityError,
+    RuntimeIntegrityError,
+    _atomic_write,
     assert_safe_path,
     bootstrap_task,
-    file_lock,
     readback_runtime,
 )
 from phase2.validator import ValidationError, ValidationErrorCode, validate_document
@@ -81,38 +82,43 @@ def test_event_evidence_raw_path_symlink_is_rejected(tmp_path):
         EventStore(root).append(_event("e1", {"evidence": [{"path": "runtime/evidence/link.txt"}]}))
 
 
-def test_event_log_projection_receipt_and_marker_symlinks_fail_closed(tmp_path):
+def test_control_file_symlinks_fail_closed_through_the_per_path_guard(tmp_path):
+    # Locks no longer scan the tree; a control file that is itself a link is
+    # still refused, by the per-path guard at the moment it is read or written.
     root = tmp_path / "task"
     bootstrap_task(root, task_id="f3-task")
     outside = tmp_path / "outside.txt"
     outside.write_text("outside\n", encoding="utf-8")
 
     events = root / "runtime" / "state" / "events.jsonl"
+    original_events = events.read_bytes()
     events.unlink()
     events.symlink_to(outside)
     with pytest.raises(PathSecurityError):
         EventStore(root).append(_event("e1"))
-
     events.unlink()
-    events.write_text("", encoding="utf-8")
+    events.write_bytes(original_events)
+
     projection = root / "TASK.md"
+    original_projection = projection.read_bytes()
     projection.unlink()
     projection.symlink_to(outside)
-    with pytest.raises(PathSecurityError):
+    with pytest.raises((PathSecurityError, RuntimeIntegrityError)):
         readback_runtime(root)
-
     projection.unlink()
-    projection.write_text("# Task\n", encoding="utf-8")
+    projection.write_bytes(original_projection)
+
     receipt = root / "runtime" / "receipts" / "receipt-link.json"
     receipt.symlink_to(outside)
     with pytest.raises(PathSecurityError):
         readback_runtime(root)
-
     receipt.unlink()
+
     marker = root / ".mutation-journal.json"
     marker.symlink_to(outside)
-    with pytest.raises(PathSecurityError), file_lock(root):
-        pass
+    with pytest.raises(PathSecurityError):
+        _atomic_write(marker, "{}\n")
+    assert marker.is_symlink() and outside.read_text(encoding="utf-8") == "outside\n"
 
 
 def test_repair_apply_and_w_mode_validate_paths_before_not_implemented(tmp_path):

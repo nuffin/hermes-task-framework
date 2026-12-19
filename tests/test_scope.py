@@ -8,7 +8,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "task-framework"))
 
-from phase2.runtime import PathSecurityError, bootstrap_task, readback_runtime  # noqa: E402
+from phase2.runtime import bootstrap_task, readback_runtime  # noqa: E402
+from symlink_policy import QUESTION, SCOPE_OUTSIDE, inspect_task  # noqa: E402
 from scope import (  # noqa: E402
     EXTERNAL_CHECKOUT_DIRS,
     TRANSIENT_DIRECTORY_NAMES,
@@ -54,7 +55,9 @@ def test_transient_file_suffixes_are_ignored(tmp_path: Path):
 
 
 @pytest.mark.parametrize("relative", ["output/output-link", "runtime/receipts/receipt-link"])
-def test_canonical_artifact_symlinks_remain_visible_and_fail_closed(tmp_path: Path, relative: str):
+def test_canonical_artifact_symlinks_stay_visible_are_listed_and_audited(tmp_path: Path, relative: str):
+    # A link elsewhere in the task is not a reason to refuse a read: readback
+    # lists it (with its scope) and asks; the whole-tree audit still rejects it.
     root = tmp_path / "task"
     bootstrap_task(root, task_id="scope-task")
     outside = tmp_path / "outside.txt"
@@ -64,8 +67,12 @@ def test_canonical_artifact_symlinks_remain_visible_and_fail_closed(tmp_path: Pa
     link.symlink_to(outside)
 
     assert relative in scoped_names(root)
-    with pytest.raises(PathSecurityError):
-        readback_runtime(root)
+    snapshot = readback_runtime(root)
+    assert relative not in snapshot["files"]
+    assert [entry["path"] for entry in snapshot["symlinks"]] == [relative]
+    assert snapshot["symlinks"][0]["scope"] == SCOPE_OUTSIDE
+    assert snapshot["symlink_question"] == QUESTION
+    assert inspect_task(root)["rejected"][0]["path"] == relative
 
 
 def test_git_and_external_checkout_trees_remain_excluded(tmp_path: Path):

@@ -23,7 +23,7 @@ from .receipts import ReceiptStore, build_receipt, legacy_repair_receipt_equival
 from .runtime import (
     PathSecurityError,
     RuntimeIntegrityError,
-    _assert_task_tree,
+    _assert_task_root,
     _atomic_write,
     _index_value,
     _projection_manifest_value,
@@ -82,7 +82,7 @@ def _files(root: Path) -> tuple[str, ...]:
         return ()
     try:
         assert_safe_path(root, allow_missing=False)
-        _assert_task_tree(root)
+        _assert_task_root(root)
     except PathSecurityError:
         return ()
     result: list[str] = []
@@ -105,7 +105,7 @@ def _files(root: Path) -> tuple[str, ...]:
 def _validate_root(path: Path) -> None:
     try:
         assert_safe_path(path, allow_missing=False)
-        _assert_task_tree(path)
+        _assert_task_root(path)
     except PathSecurityError as exc:
         raise RuntimeIntegrityError(str(exc)) from exc
     _guarded_path(path, allow_missing=False)
