@@ -21,7 +21,7 @@ from scope import iter_scoped_paths
 from task_api import describe_path
 from task_integrity import build_manifest
 from task_symlink_policy import inspect_task
-from symlink_policy import SCOPE_OUTSIDE, check_operation
+from symlink_policy import SCOPE_OUTSIDE, check_operation, list_task_links
 
 
 def actor() -> dict:
@@ -181,13 +181,15 @@ def test_pruned_scope_and_service_snapshot_skip_symlink_bytes_without_reading_th
     scoped = {path.relative_to(task).as_posix() for path in iter_scoped_paths(task)}
     assert "repos" not in scoped
     assert "repos/checkout/link.txt" not in scoped
-    # The service snapshot skips links (they are listed, never read) and the
-    # external checkout never enters it; describe stays OK and names the link.
+    # The service snapshot skips links (never read) and the external checkout
+    # never enters it; describe stays OK.  It never touched that link, so it
+    # reports none; the whole-tree listing names it.
     snapshot = _snapshot_files(task)
     assert "output/link.txt" not in snapshot and "link.txt" not in snapshot
     described = service.describe()
     assert described["code"] == "OK" and described["mutation_applied"] is False
-    assert {entry["path"]: entry["scope"] for entry in described["symlinks"]} == {"output/link.txt": SCOPE_OUTSIDE}
+    assert described["symlinks"] == [] and described["symlink_question"] is None
+    assert {entry["path"]: entry["scope"] for entry in list_task_links(task)} == {"output/link.txt": SCOPE_OUTSIDE}
 
 
 def test_symlink_outside_external_boundaries_is_listed_and_audited_and_refused_as_a_write_target(tmp_path: Path):
@@ -198,7 +200,8 @@ def test_symlink_outside_external_boundaries_is_listed_and_audited_and_refused_a
     outside.write_text("outside\n", encoding="utf-8")
     (service.root / "output" / "unsafe.txt").symlink_to(outside)
     snapshot = readback_runtime(service.root)
-    assert {entry["path"]: entry["scope"] for entry in snapshot["symlinks"]} == {"output/unsafe.txt": SCOPE_OUTSIDE}
+    assert snapshot["symlinks"] == []
+    assert {entry["path"]: entry["scope"] for entry in list_task_links(service.root)} == {"output/unsafe.txt": SCOPE_OUTSIDE}
     assert "output/unsafe.txt" not in snapshot["files"]
     assert not inspect_task(service.root)["ok"]
     verdict = check_operation("write", service.root, [service.root / "output" / "unsafe.txt"])

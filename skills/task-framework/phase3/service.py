@@ -29,7 +29,7 @@ from phase2.runtime import (
 )
 from phase2.repository import RepositoryPolicyError, prepare_repository
 from scope import iter_scoped_paths
-from symlink_policy import QUESTION, audit_task
+from symlink_policy import QUESTION, audit_task, drain_write_notes, link_note
 from phase2.validator import content_digest, validate_document, validate_policy
 
 from .identity import build_identity, record_active_process
@@ -396,6 +396,11 @@ class GuardedMutationService:
                 self._mark_recovery(exc)
                 raise Phase3Error("BLOCKED", f"mutation readback failed; recovery required: {exc}") from exc
         result.update({"command": command, "pre_digest": content_digest(before), "post_digest": content_digest(post), "mutation_applied": mutation, "readback": True})
+        # Links this operation really crossed: the ones the writes went through
+        # (recorded by _atomic_write), not a census of the task tree.
+        links = drain_write_notes()
+        result.update({"symlinks": links, "symlink_notes": [link_note("write", link) for link in links],
+                       "symlink_question": QUESTION if links else None})
         return result
 
     def bootstrap(self, contract: Mapping[str, Any], *, actor: Mapping[str, Any], steps: list[Any] | None = None, result_id: str = "bootstrap", auxiliary_dirs: list[str] | None = None, auxiliary_files: Mapping[str, str] | None = None, inbox_source: str | Path | None = None, repository_policy: str | None | object = _REPOSITORY_POLICY_UNSET) -> dict[str, Any]:
@@ -496,6 +501,7 @@ class GuardedMutationService:
         ok = bool(report["ok"])
         return {"command": "symlink-check", "code": "OK" if ok else "PATH_ESCAPE", "mode": "Q", "ok": ok,
                 "report": report, "symlinks": report["symlinks"], "rejected": report["rejected"],
+                "counts": report["counts"], "scanned": report["scanned"],
                 "question": QUESTION if report["symlinks"] else None,
                 "mutation_applied": False, "readback": True, "write_set": [],
                 "exit_code": 0 if ok else exit_code_for("PATH_ESCAPE")}

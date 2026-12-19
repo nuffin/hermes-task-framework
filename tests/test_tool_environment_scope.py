@@ -23,11 +23,12 @@ from scope import (  # noqa: E402
     is_tool_environment_root,
     iter_scoped_paths,
 )
-from symlink_policy import QUESTION, SCOPE_OUTSIDE, audit_task, list_task_links  # noqa: E402
+from symlink_policy import SCOPE_OUTSIDE, audit_task, list_task_links  # noqa: E402
 
 
-def scoped_paths(snapshot: dict) -> dict:
-    return {entry["path"]: entry["scope"] for entry in snapshot["symlinks"]}
+def scoped_paths(root: Path) -> dict:
+    """Links and scopes from the explicit whole-tree listing, keyed by path."""
+    return {entry["path"]: entry["scope"] for entry in list_task_links(root)}
 
 
 def rejected_paths(root: Path) -> set[str]:
@@ -94,8 +95,9 @@ def test_runtime_tool_environments_are_out_of_scope_and_do_not_block_readback(tm
     "runtime/state/env-link",
 ])
 def test_links_outside_tool_environments_remain_visible_are_listed_and_audited(tmp_path: Path, relative: str):
-    # No exemption: the link stays in scope.  It no longer blocks readback;
-    # readback lists it as outside and asks, and the whole-tree audit rejects it.
+    # No exemption: the link stays in scope.  It does not block readback, and
+    # readback (which never touched it) reports no link; the whole-tree listing
+    # names it as outside and the audit rejects it.
     root = bootstrapped(tmp_path)
     outside = tmp_path / "outside.txt"
     outside.write_text("outside\n", encoding="utf-8")
@@ -105,8 +107,8 @@ def test_links_outside_tool_environments_remain_visible_are_listed_and_audited(t
     assert not is_tool_environment_path(root / relative, root)
     snapshot = readback_runtime(root)
     assert relative not in snapshot["files"]
-    assert scoped_paths(snapshot) == {relative: SCOPE_OUTSIDE}
-    assert snapshot["symlink_question"] == QUESTION
+    assert snapshot["symlinks"] == [] and snapshot["symlink_question"] is None
+    assert scoped_paths(root) == {relative: SCOPE_OUTSIDE}
     assert rejected_paths(root) == {relative}
 
 
@@ -159,12 +161,14 @@ def test_symlinked_tool_environment_directory_stays_in_scope_like_other_director
     (root / "runtime" / "shared-venv").symlink_to(external_env, target_is_directory=True)
 
     # A symlink is not a directory: the marker behind the link is never read,
-    # so the link stays in the manifest, is listed as outside, and is audited.
+    # so the link stays in the manifest, is listed as outside, and is audited;
+    # readback, which never touches it, reports no link.
     assert "runtime/shared-venv" in scoped_names(root)
     assert not is_tool_environment_root(root / "runtime" / "shared-venv", root)
     assert not is_tool_environment_path(root / "runtime" / "shared-venv" / "bin" / "python", root)
     assert is_canonical_task_path(root / "runtime" / "shared-venv", root)
-    assert scoped_paths(readback_runtime(root)) == {"runtime/shared-venv": SCOPE_OUTSIDE}
+    assert readback_runtime(root)["symlinks"] == []
+    assert scoped_paths(root) == {"runtime/shared-venv": SCOPE_OUTSIDE}
     assert rejected_paths(root) == {"runtime/shared-venv"}
 
     plain = tmp_path / "plain"
@@ -172,7 +176,7 @@ def test_symlinked_tool_environment_directory_stays_in_scope_like_other_director
     (plain / "file.txt").write_text("plain\n", encoding="utf-8")
     (root / "runtime" / "checkout-link").symlink_to(plain, target_is_directory=True)
     assert "runtime/checkout-link" in scoped_names(root)
-    assert set(scoped_paths(readback_runtime(root))) == {"runtime/shared-venv", "runtime/checkout-link"}
+    assert set(scoped_paths(root)) == {"runtime/shared-venv", "runtime/checkout-link"}
 
 
 def test_symlink_to_another_tasks_tool_environment_stays_in_scope_and_is_audited(tmp_path: Path):
@@ -183,7 +187,8 @@ def test_symlink_to_another_tasks_tool_environment_stays_in_scope_and_is_audited
     assert "runtime/scratch/other-venv" in scoped_names(root)
     assert not is_tool_environment_root(link, root)
     assert not is_tool_environment_path(link / "bin" / "python", root)
-    assert scoped_paths(readback_runtime(root)) == {"runtime/scratch/other-venv": SCOPE_OUTSIDE}
+    assert readback_runtime(root)["symlinks"] == []
+    assert scoped_paths(root) == {"runtime/scratch/other-venv": SCOPE_OUTSIDE}
     assert rejected_paths(root) == {"runtime/scratch/other-venv"}
 
 

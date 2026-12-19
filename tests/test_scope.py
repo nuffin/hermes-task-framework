@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "task-framework"))
 
 from phase2.runtime import bootstrap_task, readback_runtime  # noqa: E402
-from symlink_policy import QUESTION, SCOPE_OUTSIDE, inspect_task  # noqa: E402
+from symlink_policy import SCOPE_OUTSIDE, inspect_task, list_task_links  # noqa: E402
 from scope import (  # noqa: E402
     EXTERNAL_CHECKOUT_DIRS,
     TRANSIENT_DIRECTORY_NAMES,
@@ -56,8 +56,9 @@ def test_transient_file_suffixes_are_ignored(tmp_path: Path):
 
 @pytest.mark.parametrize("relative", ["output/output-link", "runtime/receipts/receipt-link"])
 def test_canonical_artifact_symlinks_stay_visible_are_listed_and_audited(tmp_path: Path, relative: str):
-    # A link elsewhere in the task is not a reason to refuse a read: readback
-    # lists it (with its scope) and asks; the whole-tree audit still rejects it.
+    # A link elsewhere in the task is not a reason to refuse a read.  The
+    # readback never touches that link, so it reports no link and asks
+    # nothing; the explicit whole-tree audit lists and rejects it.
     root = tmp_path / "task"
     bootstrap_task(root, task_id="scope-task")
     outside = tmp_path / "outside.txt"
@@ -69,9 +70,10 @@ def test_canonical_artifact_symlinks_stay_visible_are_listed_and_audited(tmp_pat
     assert relative in scoped_names(root)
     snapshot = readback_runtime(root)
     assert relative not in snapshot["files"]
-    assert [entry["path"] for entry in snapshot["symlinks"]] == [relative]
-    assert snapshot["symlinks"][0]["scope"] == SCOPE_OUTSIDE
-    assert snapshot["symlink_question"] == QUESTION
+    assert snapshot["symlinks"] == [] and snapshot["symlink_question"] is None
+    listed = list_task_links(root)
+    assert [entry["path"] for entry in listed] == [relative]
+    assert listed[0]["scope"] == SCOPE_OUTSIDE
     assert inspect_task(root)["rejected"][0]["path"] == relative
 
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import stat
 from pathlib import Path
-from typing import Iterable, NoReturn
+from typing import Iterable, Iterator, NoReturn
 
 EXTERNAL_CHECKOUT_DIRS = frozenset({"worktrees", "repos", "repositories"})
 GIT_METADATA_DIR = ".git"
@@ -196,18 +196,26 @@ def iter_scoped_paths(root: Path) -> Iterable[Path]:
     Tool environments below ``runtime/`` are pruned the same way, so their
     interpreter links are never yielded as canonical symlinks.
     """
+    yield from sorted(iter_scoped_paths_unsorted(root))
+
+
+def iter_scoped_paths_unsorted(root: Path) -> Iterator[Path]:
+    """Yield canonical entries as the walk meets them, never collecting the tree.
+
+    Same pruning as ``iter_scoped_paths``; the order is the walk order.  The
+    explicit whole-tree symlink audit uses this so a task with millions of
+    entries is classified entry by entry instead of being buffered first.
+    """
     raw_root = _reject_symlinked_root_components(root)
     root = raw_root.resolve(strict=True)
-    scoped: list[Path] = []
     for current, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
         dirnames[:] = sorted(
             name for name in dirnames
             if not _is_pruned_directory_name(name)
             and not is_tool_environment_root(Path(current) / name, root)
         )
-        entries = [Path(current) / name for name in (*dirnames, *sorted(filenames))]
-        scoped.extend(path for path in entries if is_canonical_task_path(path, root))
-    yield from sorted(scoped)
+        entries = (Path(current) / name for name in (*dirnames, *sorted(filenames)))
+        yield from (path for path in entries if is_canonical_task_path(path, root))
 
 
 __all__ = [
@@ -216,5 +224,5 @@ __all__ = [
     "TOOL_ENVIRONMENT_MARKER_FILE", "TOOL_ENVIRONMENT_DIR_NAMES",
     "RUNTIME_CONTROL_DIR_NAMES", "is_external_checkout_path", "is_git_metadata_path",
     "is_transient_path", "is_tool_environment_root", "is_tool_environment_path",
-    "is_canonical_task_path", "iter_scoped_paths",
+    "is_canonical_task_path", "iter_scoped_paths", "iter_scoped_paths_unsorted",
 ]

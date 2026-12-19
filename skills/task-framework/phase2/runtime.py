@@ -24,7 +24,7 @@ from typing import Any
 
 from .validator import canonicalize, content_digest, validate_document
 from scope import is_canonical_task_path, iter_scoped_paths
-from symlink_policy import QUESTION, classify_link
+from symlink_policy import QUESTION, check_operation, enforce, is_control_path, links_on_paths, note_write
 
 
 class RuntimeErrorBase(RuntimeError):
@@ -573,8 +573,30 @@ def file_read_lock(root: str | Path) -> Iterator[None]:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-def _atomic_write(path: Path, text: str) -> None:
-    assert_safe_path(path, allow_missing=True, require_regular=True)
+def _atomic_write(path: Path, text: str, *, root: Path | None = None) -> list[dict[str, Any]]:
+    """Write *text* atomically after the per-operation write decision.
+
+    Without *root*, or for a control file (contract, INDEX, state, events,
+    receipts, projections), the per-path guard applies: any symlink component
+    is refused, even one that resolves back inside the task.  With *root* and
+    a non-control target the write is judged per operation: a target that
+    lands inside the task through in-task links is allowed and the links it
+    crossed are returned and recorded for the operation result (a symlink leaf
+    is replaced by the regular file, never written through); a target that
+    resolves outside the task or crosses a dangling link is refused before
+    anything is written, naming the path, the links, and the landing.
+    """
+    links: list[dict[str, Any]] = []
+    if root is None or is_control_path(path, root):
+        assert_safe_path(path, allow_missing=True, require_regular=True)
+    else:
+        decision = check_operation("write", root, [path])
+        enforce(decision)
+        if path.exists() and not path.is_file():
+            raise PathSecurityError(f"path must be a regular file: {path}")
+        links = list(decision["links"])
+        if links:
+            note_write(links)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent), text=True)
     try:
@@ -589,6 +611,7 @@ def _atomic_write(path: Path, text: str) -> None:
         except FileNotFoundError:
             pass
         raise
+    return links
 
 
 def _json_scalar(value: Any) -> str:
@@ -1556,9 +1579,10 @@ def bootstrap_task(root: str | Path, contract: Mapping[str, Any] | None = None, 
             assert_safe_path(destination, root=root_path, allow_missing=True)
             destination.mkdir(parents=True, exist_ok=True)
         for relative, text in (auxiliary_files or {}).items():
-            destination = root_path / relative
-            assert_safe_path(destination, root=root_path, allow_missing=True, require_regular=True)
-            _atomic_write(destination, text)
+            # Not a control file: the per-operation write decision in
+            # _atomic_write judges this one target (in-task links allowed and
+            # noted, escaping or dangling links refused before writing).
+            _atomic_write(root_path / relative, text, root=root_path)
         if inbox_source is not None:
             source = Path(inbox_source).expanduser()
             assert_safe_path(source, allow_missing=True)
@@ -1898,11 +1922,17 @@ def _readback_runtime_unlocked(
     root_path = _path(root)
     if allow_stale_index:
         check_index = False
+    # Links are reported only on the paths this readback really reads (manifests,
+    # state, contract, briefs, projections, receipts, evidence), never from the
+    # tree walk that feeds the INDEX check.
+    touched: list[Path] = [root_path / "task-contract.yaml", root_path / _SOURCE_MANIFEST,
+                           root_path / "runtime" / "state" / "events.jsonl"]
     contract = _read_contract(root_path)
     manifest = _read_source_manifest(root_path, contract)
     store = EventStore(root_path)
     events = store.read_events()
     state_path = root_path / "runtime" / "state.yaml"
+    touched.append(state_path)
     try:
         _guarded_path(state_path, root=root_path, allow_missing=False, require_regular=True)
     except PathSecurityError as exc:
@@ -1925,13 +1955,6 @@ def _readback_runtime_unlocked(
             raise RuntimeIntegrityError(f"step brief binding mismatch: {step_id}")
         steps[step_id] = brief
     scoped_entries = list(iter_scoped_paths(root_path))
-    scoped_links: list[dict[str, Any]] = []
-    for scoped_entry in scoped_entries:
-        if scoped_entry.is_symlink():
-            try:
-                scoped_links.append(classify_link(scoped_entry, root_path))
-            except ValueError:
-                continue
     files = sorted(str(p.relative_to(root_path)) for p in scoped_entries
                    if _is_scoped_regular_file(p, root_path)
                    and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl"}
@@ -2007,6 +2030,7 @@ def _readback_runtime_unlocked(
         from .receipts import _check as _check_receipt
         events_by_digest = {content_digest(event): event for event in events}
         for receipt_path in sorted(receipts_dir.glob("*.json")):
+            touched.append(receipt_path)
             _guarded_path(receipt_path, root=root_path, allow_missing=True, require_regular=True)
             try:
                 _guarded_path(receipt_path, root=root_path, allow_missing=False, require_regular=True)
@@ -2054,6 +2078,7 @@ def _readback_runtime_unlocked(
                 checked = validate_document("evidence", evidence_document)
                 evidence_path = Path(checked["path"])
                 candidate = evidence_path if evidence_path.is_absolute() else root_path / evidence_path
+                touched.append(candidate)
                 assert_safe_path(candidate, root=root_path, allow_missing=False, require_regular=True)
                 _guarded_path(candidate, root=root_path, allow_missing=False, require_regular=True)
                 observed_digest = content_digest(candidate.read_bytes())
@@ -2072,6 +2097,10 @@ def _readback_runtime_unlocked(
         root_path / "task-contract.yaml", root=root_path,
         allow_missing=False, require_regular=True,
     ).read_bytes())
+    touched.extend(root_path / "runtime" / "steps" / step_id / "BRIEF.yaml" for step_id in steps)
+    touched.extend((task_path, metadata_path, index_path, root_path / _PROJECTION_MANIFEST,
+                    root_path / ".mutation-journal.json", root_path / _RECOVERY, root_path / _RECOVERY_HISTORY))
+    scoped_links = links_on_paths(root_path, touched)
     result = {"root": str(root_path), "contract": copy.deepcopy(contract), "state": copy.deepcopy(state),
               "events": copy.deepcopy(events), "steps": copy.deepcopy(steps), "files": files,
               "symlinks": scoped_links, "symlink_question": QUESTION if scoped_links else None,
