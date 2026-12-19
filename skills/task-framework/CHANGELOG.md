@@ -1,5 +1,10 @@
 # Changelog — task-framework
 
+## 2026-12-20 03:29:12 — v1.6.5
+
+### docs: request id and every timestamp reach the seconds
+- `docs/SUBTASKS.md`: a `child-create` request's `request_id` is written `req-<short-name>-<YYYYmmdd-HHMMSS>` — the time part reaches the seconds and is never the date alone, because a date-only id shows no order among one day's requests; the same holds for every timestamp written into a document, a file name, or a record.
+
 ## 2026-12-19 05:15:46 — v1.6.4
 
 ### fix: one receipt per guarded reindex/repair apply, and stale INDEX is drift, not recovery

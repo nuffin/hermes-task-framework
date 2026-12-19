@@ -6,6 +6,8 @@ child contract. The default request creates a first-level child at
 `<parent>/subtasks/<child>/`; every deeper level is the same operation and the
 same direct `parent/subtasks` containment rule.
 
+Write the request's `request_id` as `req-<short-name>-<YYYYmmdd-HHMMSS>`: the time part always reaches the seconds and is never the date alone. Reason: a date-only id shows no order, and several requests on the same day cannot be told apart; the same holds for every timestamp written into a document, a file name, or a record — year, month, day, hour, minute, and second.
+
 A computed depth greater than one requires an explicit current confirmation or
 authorization marker in the exact request. Without that marker the operation
 fails closed with zero canonical writes. There is no separate grandchild
