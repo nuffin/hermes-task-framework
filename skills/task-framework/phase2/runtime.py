@@ -17,6 +17,7 @@ import shutil
 import stat
 import tempfile
 import threading
+import uuid
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -24,7 +25,9 @@ from typing import Any
 
 from .validator import canonicalize, content_digest, validate_document
 from scope import is_canonical_task_path, iter_scoped_paths
-from symlink_policy import QUESTION, check_operation, enforce, is_control_path, links_on_paths, note_write
+from symlink_policy import (
+    QUESTION, check_operation, enforce, is_control_path, link_note, links_on_paths, note_write, summarize_paths,
+)
 
 
 class RuntimeErrorBase(RuntimeError):
@@ -413,8 +416,8 @@ def _assert_task_root(root: Path) -> None:
 
     A symlink elsewhere in the task is not a reason to refuse a lock.  Writes
     are guarded per target (``assert_safe_path`` before ``_atomic_write``) and
-    reads only report links, so the whole-tree check lives in the explicit
-    ``symlink-check`` command (``_assert_task_tree``) instead of every lock.
+    reads only report links, so the whole-tree check lives only in the explicit
+    ``symlink-check`` command (``symlink_policy.audit_task``), never in a lock.
     """
     root = assert_safe_path(root, allow_missing=True)
     _guarded_path(root, allow_missing=True)
@@ -425,43 +428,6 @@ def _assert_task_root(root: Path) -> None:
         raise PathSecurityError(f"task root must be a directory: {root}")
 
 
-def _assert_task_tree(root: Path) -> None:
-    """Whole-tree check: refuse every symlink except a contained input alias.
-
-    Input trees may contain relative aliases for local payloads.  This is the
-    explicit audit behind ``symlink-check``; locks and repairs no longer call it.
-    """
-    _assert_task_root(root)
-    if not root.exists():
-        return
-    for entry in iter_scoped_paths(root):
-        if entry.is_symlink() and not _is_allowed_input_alias(entry, root):
-            raise PathSecurityError(f"symlink path component refused: {entry}")
-
-
-def _is_allowed_input_alias(path: Path, root: Path) -> bool:
-    """Return whether *path* is a relative, contained input alias."""
-    try:
-        relative = path.relative_to(root)
-    except ValueError:
-        return False
-    if not relative.parts or relative.parts[0] != "input":
-        return False
-    raw_target = Path(os.readlink(path))
-    if raw_target.is_absolute():
-        return False
-    # Do not permit an alias whose parent is itself reached through a link.
-    for component in _raw_components(_lexical_absolute(path.parent)):
-        if component.is_symlink():
-            return False
-    resolved = (path.parent / raw_target).resolve(strict=False)
-    try:
-        resolved.relative_to(root.resolve())
-    except ValueError:
-        return False
-    return resolved != root.resolve() and resolved.exists()
-
-
 def _is_scoped_regular_file(path: Path, root: Path) -> bool:
     """Check a traversed file only after the consumer-local path guard."""
     if path.is_symlink():
@@ -470,8 +436,28 @@ def _is_scoped_regular_file(path: Path, root: Path) -> bool:
     return path.is_file()
 
 
-def _validate_raw_paths(value: Any, root: Path) -> None:
-    """Validate path-bearing event/receipt/artifact values against *root*."""
+def _path_has_link(candidate: str | Path, root: Path) -> bool:
+    """Return whether any component of *candidate* below *root* is a symlink."""
+    candidate = Path(candidate)
+    try:
+        relative = _lexical_absolute(candidate).relative_to(_lexical_absolute(root))
+    except ValueError:
+        return False
+    current = _lexical_absolute(root)
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            return True
+    return False
+
+
+def _validate_raw_paths(value: Any, root: Path, *, allow_links: bool = False) -> None:
+    """Validate path-bearing event/receipt/artifact values against *root*.
+
+    ``allow_links`` is for replay and readback: a path that runs through a
+    link is not refused there (the read records the link instead); a write
+    keeps refusing it.
+    """
     if isinstance(value, Mapping):
         for key, item in value.items():
             # Runtime/model provenance may name external configuration or a
@@ -483,16 +469,21 @@ def _validate_raw_paths(value: Any, root: Path) -> None:
                 key in _PATH_KEYS or key.endswith("_path")
             ):
                 candidate = item if Path(item).is_absolute() else root / item
-                assert_safe_path(candidate, root=root, allow_missing=True)
+                if allow_links and _path_has_link(candidate, root):
+                    pass
+                else:
+                    assert_safe_path(candidate, root=root, allow_missing=True)
             elif isinstance(key, str) and key in {"read_paths", "write_paths"} and isinstance(item, list):
                 for entry in item:
                     if isinstance(entry, (str, Path)):
                         candidate = entry if Path(entry).is_absolute() else root / entry
+                        if allow_links and _path_has_link(candidate, root):
+                            continue
                         assert_safe_path(candidate, root=root, allow_missing=True)
-            _validate_raw_paths(item, root)
+            _validate_raw_paths(item, root, allow_links=allow_links)
     elif isinstance(value, list):
         for item in value:
-            _validate_raw_paths(item, root)
+            _validate_raw_paths(item, root, allow_links=allow_links)
 
 
 def _lock_path(root: Path) -> Path:
@@ -573,37 +564,120 @@ def file_read_lock(root: str | Path) -> Iterator[None]:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def _fd_landing(fd: int) -> str | None:
+    """Return where an open descriptor really lands (Linux ``/proc``), or None when unknown."""
+    try:
+        return os.path.realpath(f"/proc/self/fd/{fd}")
+    except OSError:
+        return None
+
+
+def _lands_under(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
+def _write_judged(path: Path, text: str, root: Path) -> list[dict[str, Any]]:
+    """Write a non-control target under *root* after the per-operation decision.
+
+    The decision names the landing.  The write is then anchored to that
+    directory instead of to the path: the directory is opened first and its
+    descriptor must land inside the task before anything is created; the final
+    component is opened with ``O_NOFOLLOW`` relative to that descriptor; and
+    the descriptor of what was opened is checked again before a byte is
+    written.  A symlink leaf that resolves inside the task is followed: the
+    target file is rewritten in place (same inode) and the link stays.
+    """
+    decision = check_operation("write", root, [path])
+    enforce(decision)
+    entry = decision["paths"][0]
+    links = list(decision["links"])
+    root_resolved = Path(root).expanduser().resolve(strict=False)
+    landing = Path(entry["resolved"])
+    if not _lands_under(landing, root_resolved):
+        raise PathSecurityError(f"path escapes task root: {path}")
+    if landing.exists() and not landing.is_file():
+        raise PathSecurityError(f"path must be a regular file: {path}")
+    landing.parent.mkdir(parents=True, exist_ok=True)
+    through_leaf_link = path.is_symlink()
+    dir_fd = os.open(landing.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        real_dir = _fd_landing(dir_fd)
+        if real_dir is None or not _lands_under(Path(real_dir), root_resolved):
+            raise PathSecurityError(f"write directory escapes task root after open: {path}")
+        if through_leaf_link:
+            flags = os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW
+            fd = os.open(landing.name, flags, dir_fd=dir_fd)
+            try:
+                real_file = _fd_landing(fd)
+                if real_file is None or Path(real_file) != landing:
+                    raise PathSecurityError(f"write target moved after open: {path}")
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                    fd = -1
+                    _write_all(handle, text)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+        else:
+            temporary = f".{landing.name}.{uuid.uuid4().hex}.tmp"
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd)
+            try:
+                real_file = _fd_landing(fd)
+                if real_file is None or not _lands_under(Path(real_file), root_resolved):
+                    raise PathSecurityError(f"write target escapes task root after open: {path}")
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                    fd = -1
+                    _write_all(handle, text)
+            except BaseException:
+                if fd >= 0:
+                    os.close(fd)
+                try:
+                    os.unlink(temporary, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    pass
+                raise
+            os.replace(temporary, landing.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+    if links:
+        note_write(links)
+    return links
+
+
+def _write_all(handle: Any, text: str) -> None:
+    handle.write(text)
+    handle.flush()
+    os.fsync(handle.fileno())
+
+
 def _atomic_write(path: Path, text: str, *, root: Path | None = None) -> list[dict[str, Any]]:
-    """Write *text* atomically after the per-operation write decision.
+    """Write *text* after the per-operation write decision.
 
     Without *root*, or for a control file (contract, INDEX, state, events,
-    receipts, projections), the per-path guard applies: any symlink component
+    receipts, projections, judged on the lexical path and again on the path
+    with its links resolved), the per-path guard applies: any symlink component
     is refused, even one that resolves back inside the task.  With *root* and
     a non-control target the write is judged per operation: a target that
-    lands inside the task through in-task links is allowed and the links it
-    crossed are returned and recorded for the operation result (a symlink leaf
-    is replaced by the regular file, never written through); a target that
-    resolves outside the task or crosses a dangling link is refused before
-    anything is written, naming the path, the links, and the landing.
+    lands inside the task through in-task links is written and the links it
+    crossed are returned and recorded for the operation result; a symlink leaf
+    resolving inside the task is followed (target rewritten in place, link
+    kept); a target that resolves outside the task or crosses a dangling link
+    is refused before anything is written, naming the path, every link of the
+    chain, and the landing.  See ``_write_judged`` for how the write itself is
+    anchored to the verified directory.
     """
-    links: list[dict[str, Any]] = []
     if root is None or is_control_path(path, root):
         assert_safe_path(path, allow_missing=True, require_regular=True)
     else:
-        decision = check_operation("write", root, [path])
-        enforce(decision)
-        if path.exists() and not path.is_file():
-            raise PathSecurityError(f"path must be a regular file: {path}")
-        links = list(decision["links"])
-        if links:
-            note_write(links)
+        return _write_judged(Path(path), text, Path(root))
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent), text=True)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
+            _write_all(handle, text)
         os.replace(name, path)
     except BaseException:
         try:
@@ -611,7 +685,7 @@ def _atomic_write(path: Path, text: str, *, root: Path | None = None) -> list[di
         except FileNotFoundError:
             pass
         raise
-    return links
+    return []
 
 
 def _json_scalar(value: Any) -> str:
@@ -1057,7 +1131,9 @@ class EventStore:
                     raise MalformedEventError(f"blank event line at {number}")
                 try:
                     event = validate_document("runtime-event", line)
-                    _validate_raw_paths(event, self.root)
+                    # Replay is a read: a path that runs through a link is
+                    # recorded by the readback, not refused here.
+                    _validate_raw_paths(event, self.root, allow_links=True)
                 except Exception as exc:
                     raise MalformedEventError(f"invalid event line {number}: {exc}") from exc
                 if event["event_id"] in seen:
@@ -1999,11 +2075,15 @@ def _readback_runtime_unlocked(
         indexed = {entry for entry in entries
                    if is_canonical_task_path(root_path / entry, root_path)}
         file_set = set(files)
+        # An indexed entry that is a link now is neither stale nor digested:
+        # the readback reports it under ``symlinks`` instead, and the next
+        # reindex drops it from INDEX (which lists regular files only).
+        link_entries = {entry for entry in indexed if (root_path / entry).is_symlink()}
         missing_from_index = file_set - indexed
-        stale_index_entries = indexed - file_set
+        stale_index_entries = indexed - file_set - link_entries
         expected_digests = {entry: content_digest((root_path / entry).read_bytes()) for entry in files}
         indexed_digests = {entry: digest for entry, digest in digests.items()
-                           if is_canonical_task_path(root_path / entry, root_path)}
+                           if is_canonical_task_path(root_path / entry, root_path) and entry not in link_entries}
         if stale_index_entries or missing_from_index or indexed_digests != expected_digests:
             raise RuntimeIntegrityError("INDEX entries are stale")
     except (OSError, json.JSONDecodeError, RuntimeIntegrityError) as exc:
@@ -2035,7 +2115,7 @@ def _readback_runtime_unlocked(
             try:
                 _guarded_path(receipt_path, root=root_path, allow_missing=False, require_regular=True)
                 receipt = _check_receipt(json.loads(receipt_path.read_text(encoding="utf-8")))
-                _validate_raw_paths(receipt, root_path)
+                _validate_raw_paths(receipt, root_path, allow_links=True)
             except (OSError, ValueError, TypeError) as exc:
                 raise RuntimeIntegrityError(f"invalid receipt {receipt_path.name}: {exc}") from exc
             source_event = events_by_digest.get(receipt["source_digest"])
@@ -2065,6 +2145,9 @@ def _readback_runtime_unlocked(
                 else:
                     raise RuntimeIntegrityError(f"receipt attempt binding mismatch: {receipt_path.name}")
             receipt_values.append(copy.deepcopy(receipt))
+    evidence_links: list[dict[str, Any]] = []
+    evidence_notes: list[str] = []
+    touched_links: dict[str, dict[str, Any]] = {}
     for event in events:
         evidence_values = list(event.get("evidence") or [])
         payload = event.get("payload") or {}
@@ -2079,6 +2162,25 @@ def _readback_runtime_unlocked(
                 evidence_path = Path(checked["path"])
                 candidate = evidence_path if evidence_path.is_absolute() else root_path / evidence_path
                 touched.append(candidate)
+                # Evidence reached through a link is recorded, never refused
+                # (the maintainer's ruling on link evidence): the link and its
+                # target are named, the target is not read, and its digest is
+                # not compared.  A link to outside the task is recorded only.
+                read_verdict = check_operation("read", root_path, [candidate])
+                if read_verdict["links"]:
+                    record = summarize_paths(root_path, [candidate])[0]
+                    try:
+                        record["path"] = candidate.relative_to(root_path).as_posix()
+                    except ValueError:
+                        record["path"] = str(candidate)
+                    record["evidence_id"] = checked.get("evidence_id")
+                    record["digest_verified"] = False
+                    evidence_links.append(record)
+                    for link in read_verdict["links"]:
+                        evidence_notes.append(
+                            link_note("read", link)
+                            + f"；证据摘要记为 {record['summary']}，未摘要目标内容，digest 未校验")
+                    continue
                 assert_safe_path(candidate, root=root_path, allow_missing=False, require_regular=True)
                 _guarded_path(candidate, root=root_path, allow_missing=False, require_regular=True)
                 observed_digest = content_digest(candidate.read_bytes())
@@ -2100,10 +2202,15 @@ def _readback_runtime_unlocked(
     touched.extend(root_path / "runtime" / "steps" / step_id / "BRIEF.yaml" for step_id in steps)
     touched.extend((task_path, metadata_path, index_path, root_path / _PROJECTION_MANIFEST,
                     root_path / ".mutation-journal.json", root_path / _RECOVERY, root_path / _RECOVERY_HISTORY))
-    scoped_links = links_on_paths(root_path, touched)
+    for link in links_on_paths(root_path, touched):
+        touched_links.setdefault(link["path"], link)
+    scoped_links = list(touched_links.values())
+    scoped_notes = [link_note("read", link) for link in scoped_links] + evidence_notes
     result = {"root": str(root_path), "contract": copy.deepcopy(contract), "state": copy.deepcopy(state),
               "events": copy.deepcopy(events), "steps": copy.deepcopy(steps), "files": files,
-              "symlinks": scoped_links, "symlink_question": QUESTION if scoped_links else None,
+              "symlinks": scoped_links, "symlink_notes": scoped_notes,
+              "symlink_question": QUESTION if scoped_links else None,
+              "evidence_links": evidence_links,
               "canonical": {"task-contract.yaml": copy.deepcopy(contract), "runtime/state/events.jsonl": copy.deepcopy(events),
                             "runtime/steps/BRIEF.yaml": copy.deepcopy(brief_digests)},
               "canonical_source_digests": {"task-contract.yaml": contract_source_digest,

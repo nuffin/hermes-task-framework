@@ -36,18 +36,36 @@ CONTROL_FILES = frozenset({
 AUDIT_PROGRESS_EVERY = 100_000
 
 
-def is_control_path(path: str | os.PathLike[str], root: str | os.PathLike[str]) -> bool:
-    """Return whether *path* is a runtime control file or lives under a control directory."""
-    try:
-        relative = Path(path).absolute().relative_to(Path(root).absolute())
-    except ValueError:
-        return False
+def _is_control_relative(relative: Path) -> bool:
     if not relative.parts:
         return True
     if relative.as_posix() in CONTROL_FILES:
         return True
     parts = relative.parts
     return len(parts) >= 3 and parts[0] == "runtime" and parts[1] in RUNTIME_CONTROL_DIR_NAMES
+
+
+def is_control_path(path: str | os.PathLike[str], root: str | os.PathLike[str]) -> bool:
+    """Return whether *path* is a runtime control file or lives under a control directory.
+
+    Judged twice: on the lexical path, and on the path with every link on it
+    resolved.  A directory link elsewhere in the task that lands on a control
+    directory (``output/state-link -> ../runtime/state``) therefore makes a
+    write below it a control-file write, which keeps the per-path guard.
+    """
+    root_path = Path(root).expanduser()
+    try:
+        lexical = Path(path).expanduser().absolute().relative_to(root_path.absolute())
+    except ValueError:
+        lexical = None
+    if lexical is not None and _is_control_relative(lexical):
+        return True
+    root_resolved = root_path.resolve(strict=False)
+    try:
+        resolved = Path(path).expanduser().resolve(strict=False).relative_to(root_resolved)
+    except ValueError:
+        return False
+    return _is_control_relative(resolved)
 
 
 def _lexical_absolute(value: str | os.PathLike[str]) -> Path:
@@ -204,26 +222,54 @@ def _absolute(value: str | os.PathLike[str], root: Path) -> Path:
     return path if path.is_absolute() else root / path
 
 
+_MAX_LINK_HOPS = 40
+
+
 def _path_links(target: Path, root: Path, root_resolved: Path) -> list[dict[str, Any]]:
-    """Return every symlink component between *root* and *target*."""
+    """Return every symlink the kernel would follow between *root* and *target*.
+
+    The chain is walked hop by hop: after the first link the remaining
+    components are looked up again below its target, so a second link that is
+    only reachable through the first one is named too, in resolution order.
+    """
     links: list[dict[str, Any]] = []
     try:
-        relative = target.relative_to(root)
+        relative = _lexical_absolute(target).relative_to(_lexical_absolute(root))
     except ValueError:
         return links
-    current = root
-    for part in relative.parts:
-        current = current / part
-        if current.is_symlink():
-            entry = classify_link(current, root_resolved) if _is_under(current, root_resolved) else {
-                "path": current.relative_to(root).as_posix(),
-                "target": os.readlink(current),
-                "resolved": str(current.resolve(strict=False)),
-                "scope": _link_scope(current, root_resolved),
+    current = root_resolved.joinpath(*relative.parts)
+    seen: set[str] = set()
+    for _ in range(_MAX_LINK_HOPS):
+        try:
+            parts = current.relative_to(root_resolved).parts
+        except ValueError:
+            break
+        hit: Path | None = None
+        rest: tuple[str, ...] = ()
+        walked = root_resolved
+        for index, part in enumerate(parts):
+            walked = walked / part
+            if walked.is_symlink():
+                hit = walked
+                rest = parts[index + 1:]
+                break
+        if hit is None or str(hit) in seen:
+            break
+        seen.add(str(hit))
+        raw_target = os.readlink(hit)
+        try:
+            entry = classify_link(hit, root_resolved)
+        except ValueError:
+            entry = {
+                "path": str(hit), "target": raw_target,
+                "resolved": str(hit.resolve(strict=False)), "scope": _link_scope(hit, root_resolved),
             }
-            entry["path"] = current.relative_to(root).as_posix()
-            entry["absolute"] = str(current)
-            links.append(entry)
+        entry["absolute"] = str(hit)
+        links.append(entry)
+        # Continue from the link's own target (one hop), not from the fully
+        # resolved landing, so a second link below that target is visited too.
+        immediate = Path(raw_target) if Path(raw_target).is_absolute() else hit.parent / raw_target
+        current = Path(os.path.normpath(str(immediate))).joinpath(*rest)
     return links
 
 
@@ -313,7 +359,7 @@ def check_operation(operation: str, root: str | os.PathLike[str], paths: Iterabl
         "paths": [],
         "links": [],
         "notes": [],
-        "question": None,
+        "symlink_question": None,
         "warnings": [],
     }
     if not covered:
@@ -330,7 +376,7 @@ def check_operation(operation: str, root: str | os.PathLike[str], paths: Iterabl
         result["message"] = refusal_message(result)
     result["notes"] = [_link_note(operation, link) for link in result["links"]]
     if result["links"]:
-        result["question"] = QUESTION
+        result["symlink_question"] = QUESTION
     return result
 
 

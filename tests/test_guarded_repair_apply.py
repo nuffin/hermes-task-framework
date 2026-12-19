@@ -1152,9 +1152,16 @@ def test_receipt_and_evidence_paths_guard_before_sentinel_reads(tmp_path, monkey
     before = _ordinary_bytes(root)
     _refuse_sentinel_reads(monkeypatch, evidence_sentinel)
 
-    with pytest.raises((PathSecurityError, RuntimeIntegrityError)):
-        readback_runtime(root)
+    # Evidence reached through a link is no longer refused (maintainer ruling:
+    # record the link, never read its target).  The readback names the link
+    # with its scope, says the digest was not verified, and asks the question;
+    # the sentinel behind it is still never read.
+    snapshot = readback_runtime(root)
 
+    assert [(item["path"], item["scope"]) for item in snapshot["symlinks"]] == [
+        ("runtime/evidence/evidence.txt", "outside")]
+    assert snapshot["symlink_question"] and snapshot["evidence_links"][0]["digest_verified"] is False
+    assert any("未跟随" in note and "链接 → " in note for note in snapshot["symlink_notes"])
     assert evidence_sentinel.read_bytes() == b"EVIDENCE-SENTINEL-BYTES\n"
     assert _ordinary_bytes(root) == before
 

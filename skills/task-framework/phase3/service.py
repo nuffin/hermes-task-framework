@@ -491,7 +491,9 @@ class GuardedMutationService:
         snapshot = self._read()
         links = list(snapshot.get("symlinks", []))
         return {"command": "describe", "code": "OK", "mode": "Q", "snapshot": snapshot,
-                "symlinks": links, "symlink_question": snapshot.get("symlink_question"),
+                "symlinks": links, "symlink_notes": list(snapshot.get("symlink_notes", [])),
+                "symlink_question": snapshot.get("symlink_question"),
+                "evidence_links": list(snapshot.get("evidence_links", [])),
                 "pre_digest": content_digest(_snapshot_files(self.root)), "post_digest": content_digest(_snapshot_files(self.root)),
                 "mutation_applied": False, "readback": True, "exit_code": 0}
 
@@ -502,7 +504,7 @@ class GuardedMutationService:
         return {"command": "symlink-check", "code": "OK" if ok else "PATH_ESCAPE", "mode": "Q", "ok": ok,
                 "report": report, "symlinks": report["symlinks"], "rejected": report["rejected"],
                 "counts": report["counts"], "scanned": report["scanned"],
-                "question": QUESTION if report["symlinks"] else None,
+                "symlink_question": QUESTION if report["symlinks"] else None,
                 "mutation_applied": False, "readback": True, "write_set": [],
                 "exit_code": 0 if ok else exit_code_for("PATH_ESCAPE")}
 

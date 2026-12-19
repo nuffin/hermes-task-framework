@@ -1,7 +1,10 @@
 """Symlink checks run per operation; the whole-tree check is an explicit command."""
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -10,9 +13,10 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "task-framework"))
 
-from phase2.mutation import MutationService  # noqa: E402
+import phase2.runtime as runtime_module  # noqa: E402
+from phase2.mutation import MutationService, _refresh_index  # noqa: E402
 from phase2.contracts import exit_code_for  # noqa: E402
-from phase2.runtime import PathSecurityError, _assert_task_tree, _atomic_write, readback_runtime  # noqa: E402
+from phase2.runtime import EventStore, PathSecurityError, _atomic_write, readback_runtime  # noqa: E402
 from phase3.cli import main as cli_main  # noqa: E402
 from phase3.registry import list_commands  # noqa: E402
 from phase3.service import GuardedMutationService  # noqa: E402
@@ -32,6 +36,9 @@ from symlink_policy import (  # noqa: E402
 )
 from test_child_create_integration import ACTOR, contract, request  # noqa: E402
 
+FULL_ACTOR = {"session_id": "s", "dispatch_id": "d", "process_id": "p", "process_start_time": "start",
+              "boot_generation": "boot", "budget_snapshot": {"tokens": 100}}
+
 
 def bootstrapped(tmp_path: Path, task_id: str = "link-task") -> Path:
     root = tmp_path / "task"
@@ -44,6 +51,34 @@ def link(root: Path, relative: str, target: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.symlink_to(target)
     return path
+
+
+def task_with_bound_evidence(tmp_path: Path) -> tuple[Path, GuardedMutationService, Path]:
+    """Bootstrap, dispatch step-1, and bind runtime/evidence/evidence.txt through execution-record."""
+    root = tmp_path / "task"
+    service = GuardedMutationService(root)
+    service.bootstrap({
+        "schema": "task-contract", "version": "v1", "task_id": "evidence-task", "title": "E", "description": "test",
+        "execution_state": "PENDING", "acceptance_state": "PENDING", "epoch": 0, "auto_complete": False,
+        "steps": ["step-1"],
+    }, steps=[{"step_id": "step-1", "title": "Execute", "objective": "execute", "execution_mode": "FLAT",
+               "brief_role": {"unit_kind": "deliverable", "terminal": True}, "work_type": "code", "assigned_level": "L1",
+               "inputs": ["contract"], "outputs": ["result"], "acceptance": ["result is readable"]}], actor=FULL_ACTOR)
+    service.dispatch(actor=FULL_ACTOR, expected_epoch=0, payload={"step_id": "step-1"})
+    evidence_path = root / "runtime" / "evidence" / "evidence.txt"
+    evidence_path.write_bytes(b"ordinary-evidence\n")
+    # The in-task twin exists before the INDEX is built, so swapping the bound
+    # file for a link to it changes no INDEX entry but the link itself.
+    evidence_path.with_name("evidence-real.txt").write_bytes(b"ordinary-evidence\n")
+    _refresh_index(root)
+    digest = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+    evidence = {"schema": "evidence", "version": "v1", "evidence_id": "evidence-1", "task_id": "evidence-task",
+                "step_id": "step-1", "epoch": 0,
+                "attempt_id": service.describe()["snapshot"]["state"]["attempt_id"],
+                "path": "runtime/evidence/evidence.txt", "digest": digest, "readback_digest": digest, "kind": "readback"}
+    recorded = service.execution_record("SUCCEEDED", actor=FULL_ACTOR, evidence=[evidence])
+    assert recorded["mutation_applied"] is True and service.describe()["code"] == "OK"
+    return root, service, evidence_path
 
 
 def test_child_create_succeeds_when_another_subtask_holds_a_non_input_link(tmp_path: Path):
@@ -144,43 +179,61 @@ def test_write_through_an_in_task_link_lands_inside_and_is_noted(tmp_path: Path)
     assert (root / "output" / "plain.txt").read_text(encoding="utf-8") == "p\n"
 
 
-@pytest.mark.parametrize("relative, link_dir", [
-    ("task-contract.yaml", None),
-    ("INDEX", None),
-    ("runtime/state/state.yaml", "runtime/state"),
-    ("runtime/state/events.jsonl", "runtime/state"),
-    ("runtime/receipts/r.json", "runtime/receipts"),
-    ("runtime/steps/x/BRIEF.yaml", "runtime/steps"),
-    ("runtime/INDEX.md", None),
-    ("TASK.md", None),
+@pytest.mark.parametrize("relative, link_dir, alias", [
+    ("task-contract.yaml", None, None),
+    ("INDEX", None, None),
+    ("runtime/state/state.yaml", "runtime/state", None),
+    ("runtime/state/events.jsonl", "runtime/state", None),
+    ("runtime/receipts/r.json", "runtime/receipts", None),
+    ("runtime/steps/x/BRIEF.yaml", "runtime/steps", None),
+    ("runtime/INDEX.md", None, None),
+    ("TASK.md", None, None),
+    # A directory link outside the control tree that lands on a control directory.
+    ("runtime/state/events.jsonl", None, "output/state-link"),
 ])
-def test_control_files_keep_the_per_path_rule_even_with_root(tmp_path: Path, relative: str, link_dir: str | None):
+def test_control_files_keep_the_per_path_rule_even_with_root(tmp_path: Path, relative: str, link_dir: str | None, alias: str | None):
     root = bootstrapped(tmp_path)
-    target = root / relative
+    original = root / relative
+    if alias is not None:
+        original.parent.mkdir(parents=True, exist_ok=True)
+        if not original.exists():
+            original.write_text("original\n", encoding="utf-8")
+        alias_path = root / alias
+        alias_path.parent.mkdir(parents=True, exist_ok=True)
+        alias_path.symlink_to(os.path.relpath(original.parent, alias_path.parent), target_is_directory=True)
+        target = alias_path / original.name
+        assert target.parent.resolve() == original.parent
+    else:
+        target = original
     assert is_control_path(target, root) is True
-    if link_dir is None:
+    if alias is None and link_dir is None:
         # An in-task link as the leaf of a control file.
         target.parent.mkdir(parents=True, exist_ok=True)
-        original = target.with_name(target.name + ".real")
+        moved = target.with_name(target.name + ".real")
         if target.exists():
-            target.rename(original)
+            target.rename(moved)
         else:
-            original.write_text("original\n", encoding="utf-8")
-        before = original.read_bytes()
-        target.symlink_to(original.name)
-    else:
+            moved.write_text("original\n", encoding="utf-8")
+        original = moved
+        target.symlink_to(moved.name)
+    elif alias is None:
         # An in-task link as a directory component of a control file.
         real = root / (link_dir + "-real")
         (root / link_dir).mkdir(parents=True, exist_ok=True)
         (root / link_dir).rename(real)
         (root / link_dir).symlink_to(real.name, target_is_directory=True)
+        original = real / Path(relative).name
+    before = original.read_bytes() if original.exists() else None
 
     with pytest.raises(PathSecurityError):
         _atomic_write(target, "replaced\n", root=root)
 
     assert drain_write_notes() == []
-    if link_dir is None:
-        assert target.is_symlink() and original.read_bytes() == before
+    assert (original.read_bytes() if original.exists() else None) == before
+    if alias is None and link_dir is None:
+        assert target.is_symlink()
+    elif alias is not None:
+        assert (root / alias).is_symlink()
 
 
 def test_describe_is_not_blocked_and_reports_only_the_links_it_touched(tmp_path: Path):
@@ -210,7 +263,7 @@ def test_describe_is_not_blocked_and_reports_only_the_links_it_touched(tmp_path:
     assert [item["path"] for item in touched] == ["output/out-link.txt"]
     read = check_operation("read", root, [root / "input/in-link.txt", root / "output/out-link.txt"])
     assert read["decision"] == "allow"
-    assert read["question"] == QUESTION
+    assert read["symlink_question"] == QUESTION
     assert "已跟随" in read["notes"][0] and "未跟随" in read["notes"][1]
 
 
@@ -248,7 +301,9 @@ def test_symlink_check_command_is_the_explicit_whole_tree_audit(tmp_path: Path, 
     assert cli_main(["--root", str(root), "symlink-check"]) == 0
     clean = json.loads(capsys.readouterr().out)
     assert clean["command"] == "symlink-check" and clean["ok"] is True
-    assert clean["mutation_applied"] is False and clean["symlinks"] == [] and clean["question"] is None
+    assert clean["mutation_applied"] is False and clean["symlinks"] == [] and clean["symlink_question"] is None
+    # The JSON exit_code agrees with the process exit code (0 here, PATH_ESCAPE below).
+    assert clean["exit_code"] == 0
     assert "symlink-check" in list_commands()
 
     (root / "output" / "link.txt").symlink_to(outside)
@@ -259,17 +314,16 @@ def test_symlink_check_command_is_the_explicit_whole_tree_audit(tmp_path: Path, 
     report = json.loads(capsys.readouterr().out)
     assert report["ok"] is False and report["code"] == "PATH_ESCAPE"
     assert report["mutation_applied"] is False
+    assert report["exit_code"] == exit_code_for("PATH_ESCAPE") == 2
     assert [item["path"] for item in report["rejected"]] == ["output/dangling.txt", "output/link.txt"]
     assert {item["path"]: item["scope"] for item in report["symlinks"]} == {
         "input/alias.txt": SCOPE_IN_TASK, "output/dangling.txt": SCOPE_DANGLING, "output/link.txt": SCOPE_OUTSIDE,
     }
     assert report["counts"] == {"in-task": 1, "outside": 1, "dangling": 1}
     assert report["scanned"] >= len(report["symlinks"])
-    assert report["question"] == QUESTION
+    assert report["symlink_question"] == QUESTION
     audit = audit_task(root)
     assert audit["ok"] is False and audit["counts"] == report["counts"]
-    with pytest.raises(PathSecurityError):
-        _assert_task_tree(root)
 
 
 def test_audit_classifies_while_walking_and_reports_progress(tmp_path: Path, monkeypatch):
@@ -284,19 +338,21 @@ def test_audit_classifies_while_walking_and_reports_progress(tmp_path: Path, mon
     real_walk = symlink_policy.iter_scoped_paths_unsorted
     real_entry = symlink_policy._entry
     walked: list[int] = []
-    classified: list[int] = []
-    interleaved = True
+    walked_at_classification: list[int] = []
 
     def counting_walk(task_root):
         for path in real_walk(task_root):
             walked.append(1)
             yield path
+        # One regular entry yielded after the real walk, so no link can be the
+        # last thing the walk produced: a link classified only after the walk
+        # ended would see walked == scanned.
+        walked.append(1)
+        yield task_root / "TASK.md"
 
     def counting_entry(path, task_root):
-        # A link must be classified before the walk yields further entries.
-        nonlocal interleaved
-        interleaved = interleaved and sum(walked) >= len(classified) + 1
-        classified.append(1)
+        # Record how far the walk had got when this link was classified.
+        walked_at_classification.append(len(walked))
         return real_entry(path, task_root)
 
     monkeypatch.setattr(symlink_policy, "iter_scoped_paths_unsorted", counting_walk)
@@ -305,8 +361,12 @@ def test_audit_classifies_while_walking_and_reports_progress(tmp_path: Path, mon
 
     report = symlink_policy.audit_task(root, progress=lines.append, progress_every=2)
 
-    assert interleaved and len(classified) == 3
-    assert sum(walked) == report["scanned"] >= 3
+    assert len(walked_at_classification) == 3
+    # Every link was classified while the walk was still running: the number of
+    # entries produced so far is strictly below the final count.  An
+    # implementation that first collects the whole tree into a list classifies
+    # every link only after the walk ended, with walked == scanned.
+    assert max(walked_at_classification) < report["scanned"] == len(walked)
     assert lines == [n for n in range(2, report["scanned"] + 1, 2)]
     assert report["counts"] == {"in-task": 1, "outside": 1, "dangling": 1}
     assert report["counts"]["in-task"] + report["counts"]["outside"] + report["counts"]["dangling"] == len(report["symlinks"])
@@ -352,7 +412,7 @@ def test_uncovered_operation_is_allowed_with_warning_and_question(tmp_path: Path
     assert verdict["covered"] is False
     assert verdict["decision"] == "allow"
     assert verdict["warnings"] and "未覆盖" in verdict["warnings"][0]
-    assert verdict["question"] == QUESTION
+    assert verdict["symlink_question"] == QUESTION
     assert verdict["links"][0]["scope"] == SCOPE_OUTSIDE
 
 
@@ -368,4 +428,132 @@ def test_create_refuses_an_existing_target_and_an_escaping_one(tmp_path: Path):
 
     assert conflict["decision"] == "refuse" and any("already exists" in r for r in conflict["paths"][0]["reasons"])
     assert escaping["decision"] == "refuse" and escaping["paths"][0]["scope"] == SCOPE_OUTSIDE
-    assert fresh["decision"] == "allow" and fresh["question"] is None
+    assert fresh["decision"] == "allow" and fresh["symlink_question"] is None
+
+
+@pytest.mark.parametrize("link_scope", [SCOPE_IN_TASK, SCOPE_OUTSIDE])
+def test_bound_evidence_that_is_a_link_is_recorded_not_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link_scope: str):
+    root, service, evidence_path = task_with_bound_evidence(tmp_path)
+    target = evidence_path.with_name("evidence-real.txt")
+    if link_scope == SCOPE_OUTSIDE:
+        target = tmp_path / "outside-evidence.txt"
+    target.write_bytes(evidence_path.read_bytes())
+    evidence_path.unlink()
+    evidence_path.symlink_to(target.name if link_scope == SCOPE_IN_TASK else target)
+    original_read = Path.read_bytes
+
+    def guarded(path, *args, **kwargs):
+        # The link itself is recorded, never read through or digested.
+        if path == evidence_path:
+            raise AssertionError("evidence link was read through")
+        return original_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_bytes", guarded)
+    assert EventStore(root).read_events()[2]["event_type"] == "EXECUTION_RECORDED"
+
+    described = service.describe()
+    snapshot = readback_runtime(root)
+
+    assert described["code"] == "OK" and described["mutation_applied"] is False
+    assert [(item["path"], item["scope"]) for item in described["symlinks"]] == [("runtime/evidence/evidence.txt", link_scope)]
+    assert described["symlink_question"] == QUESTION
+    note = next(item for item in described["symlink_notes"] if "证据摘要记为" in item and "runtime/evidence/evidence.txt" in item)
+    assert f"链接 → {os.readlink(evidence_path)}" in note
+    assert ("已跟随" if link_scope == SCOPE_IN_TASK else "未跟随") in note
+    record = snapshot["evidence_links"][0]
+    assert record["path"] == "runtime/evidence/evidence.txt" and record["kind"] == "link"
+    assert record["digest_verified"] is False and record["digest"] is None
+    assert snapshot["symlink_question"] == QUESTION
+    assert evidence_path.is_symlink() and original_read(target) == b"ordinary-evidence\n"
+
+
+def test_leaf_link_inside_the_task_is_written_through_and_kept(tmp_path: Path):
+    root = bootstrapped(tmp_path)
+    real = root / "output" / "real.txt"
+    real.write_text("before\n", encoding="utf-8")
+    leaf = root / "output" / "leaf.txt"
+    leaf.symlink_to("real.txt")
+    inode = real.stat().st_ino
+
+    links = _atomic_write(leaf, "payload\n", root=root)
+
+    assert real.read_text(encoding="utf-8") == "payload\n"
+    assert leaf.is_symlink() and os.readlink(leaf) == "real.txt"
+    assert real.stat().st_ino == inode
+    assert [(item["path"], item["scope"]) for item in links] == [("output/leaf.txt", SCOPE_IN_TASK)]
+    assert drain_write_notes() == links
+
+
+def test_leaf_link_outside_the_task_is_refused_and_target_untouched(tmp_path: Path):
+    root = bootstrapped(tmp_path)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside\n", encoding="utf-8")
+    leaf = root / "output" / "leaf.txt"
+    leaf.symlink_to(outside)
+
+    with pytest.raises(PathSecurityError) as refused:
+        _atomic_write(leaf, "payload\n", root=root)
+
+    assert "output/leaf.txt" in str(refused.value) and str(outside) in str(refused.value)
+    assert outside.read_text(encoding="utf-8") == "outside\n" and leaf.is_symlink()
+    assert drain_write_notes() == []
+
+
+def test_dangling_leaf_link_is_refused_and_not_created(tmp_path: Path):
+    root = bootstrapped(tmp_path)
+    leaf = root / "output" / "leaf.txt"
+    leaf.symlink_to("missing.txt")
+
+    with pytest.raises(PathSecurityError) as refused:
+        _atomic_write(leaf, "payload\n", root=root)
+
+    assert "dangling" in str(refused.value) and "output/leaf.txt" in str(refused.value)
+    assert leaf.is_symlink() and not (root / "output" / "missing.txt").exists()
+    assert drain_write_notes() == []
+
+
+def test_write_rechecks_the_directory_after_open_so_a_swap_cannot_redirect_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root = bootstrapped(tmp_path)
+    swap = root / "output" / "swap"
+    swap.mkdir()
+    outside_dir = tmp_path / "outside-dir"
+    outside_dir.mkdir()
+    real_check = runtime_module.check_operation
+
+    def swapping_check(operation, task_root, paths=()):
+        verdict = real_check(operation, task_root, paths)
+        # Swap the directory for an outside link in the window after the check.
+        shutil.rmtree(swap)
+        swap.symlink_to(outside_dir, target_is_directory=True)
+        return verdict
+
+    monkeypatch.setattr(runtime_module, "check_operation", swapping_check)
+    target = root / "output" / "swap" / "x.txt"
+    with pytest.raises(PathSecurityError):
+        _atomic_write(target, "payload\n", root=root)
+    assert list(outside_dir.iterdir()) == []
+    assert not target.exists() and swap.is_symlink()
+    assert drain_write_notes() == []
+
+
+def test_refusal_names_every_link_on_the_resolution_chain(tmp_path: Path):
+    root = bootstrapped(tmp_path)
+    outside = tmp_path / "outside-dir"
+    outside.mkdir()
+    (root / "output" / "l1").symlink_to("l2", target_is_directory=True)
+    (root / "output" / "l2").symlink_to(outside, target_is_directory=True)
+
+    verdict = check_operation("write", root, [root / "output" / "l1" / "x.txt"])
+
+    assert verdict["decision"] == "refuse"
+    assert [item["path"] for item in verdict["paths"][0]["links"]] == ["output/l1", "output/l2"]
+    assert "output/l1 → l2" in verdict["message"] and "output/l2 → " in verdict["message"]
+    assert str(outside / "x.txt") in verdict["message"]
+    # The chain is walked from the first link; an in-task second hop is named too.
+    (root / "output" / "l2").unlink()
+    (root / "output" / "l2").symlink_to("real", target_is_directory=True)
+    (root / "output" / "real").mkdir()
+    inside = check_operation("write", root, [root / "output" / "l1" / "x.txt"])
+    assert inside["decision"] == "allow"
+    assert [item["path"] for item in inside["paths"][0]["links"]] == ["output/l1", "output/l2"]
+    assert inside["paths"][0]["resolved"] == str(root / "output" / "real" / "x.txt")
