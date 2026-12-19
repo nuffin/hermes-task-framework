@@ -451,13 +451,8 @@ def _path_has_link(candidate: str | Path, root: Path) -> bool:
     return False
 
 
-def _validate_raw_paths(value: Any, root: Path, *, allow_links: bool = False) -> None:
-    """Validate path-bearing event/receipt/artifact values against *root*.
-
-    ``allow_links`` is for replay and readback: a path that runs through a
-    link is not refused there (the read records the link instead); a write
-    keeps refusing it.
-    """
+def _iter_raw_paths(value: Any) -> Iterator[str | Path]:
+    """Yield every path-bearing value of an event or a receipt (the keys ``_validate_raw_paths`` judges)."""
     if isinstance(value, Mapping):
         for key, item in value.items():
             # Runtime/model provenance may name external configuration or a
@@ -468,22 +463,49 @@ def _validate_raw_paths(value: Any, root: Path, *, allow_links: bool = False) ->
             if isinstance(key, str) and isinstance(item, (str, Path)) and (
                 key in _PATH_KEYS or key.endswith("_path")
             ):
-                candidate = item if Path(item).is_absolute() else root / item
-                if allow_links and _path_has_link(candidate, root):
-                    pass
-                else:
-                    assert_safe_path(candidate, root=root, allow_missing=True)
+                yield item
             elif isinstance(key, str) and key in {"read_paths", "write_paths"} and isinstance(item, list):
                 for entry in item:
                     if isinstance(entry, (str, Path)):
-                        candidate = entry if Path(entry).is_absolute() else root / entry
-                        if allow_links and _path_has_link(candidate, root):
-                            continue
-                        assert_safe_path(candidate, root=root, allow_missing=True)
-            _validate_raw_paths(item, root, allow_links=allow_links)
+                        yield entry
+            yield from _iter_raw_paths(item)
     elif isinstance(value, list):
         for item in value:
-            _validate_raw_paths(item, root, allow_links=allow_links)
+            yield from _iter_raw_paths(item)
+
+
+def _raw_path_candidate(raw: str | Path, root: Path) -> Path:
+    path = Path(raw)
+    return path if path.is_absolute() else root / path
+
+
+def _validate_raw_paths(value: Any, root: Path, *, allow_links: bool = False) -> None:
+    """Validate path-bearing event/receipt/artifact values against *root*.
+
+    ``allow_links`` is for replay and readback: a path that runs through a
+    link is not refused there; the readback records the link instead
+    (``_linked_raw_paths``, reported under ``symlinks`` with the question).
+    A write keeps refusing it.
+    """
+    for raw in _iter_raw_paths(value):
+        candidate = _raw_path_candidate(raw, root)
+        if not (allow_links and _path_has_link(candidate, root)):
+            assert_safe_path(candidate, root=root, allow_missing=True)
+
+
+def _linked_raw_paths(value: Any, root: Path) -> list[Path]:
+    """Return the path-bearing values of *value* that run through a link below *root*.
+
+    Replay and readback allow them and only record them: the target behind the
+    link is not read and no digest of it is compared; the readback names the
+    links under ``symlinks`` with a note and the question.
+    """
+    found: list[Path] = []
+    for raw in _iter_raw_paths(value):
+        candidate = _raw_path_candidate(raw, root)
+        if _path_has_link(candidate, root):
+            found.append(candidate)
+    return found
 
 
 def _lock_path(root: Path) -> Path:
@@ -580,6 +602,17 @@ def _lands_under(path: Path, root: Path) -> bool:
     return True
 
 
+def _absolute_under(path: str | Path, root: Path) -> Path:
+    """Make *path* absolute below *root* before it is judged or written.
+
+    A relative path with ``root`` means the same path whatever the working
+    directory is: judged and written below the task, never below the cwd.
+    """
+    root_path = Path(root).expanduser()
+    target = Path(path).expanduser()
+    return target if target.is_absolute() else root_path / target
+
+
 def _write_judged(path: Path, text: str, root: Path) -> list[dict[str, Any]]:
     """Write a non-control target under *root* after the per-operation decision.
 
@@ -589,7 +622,10 @@ def _write_judged(path: Path, text: str, root: Path) -> list[dict[str, Any]]:
     component is opened with ``O_NOFOLLOW`` relative to that descriptor; and
     the descriptor of what was opened is checked again before a byte is
     written.  A symlink leaf that resolves inside the task is followed: the
-    target file is rewritten in place (same inode) and the link stays.
+    target file is rewritten in place (same inode) and the link stays.  The
+    path arrives absolute below the task (``_atomic_write`` makes it so
+    before judging it), so a relative leaf link is seen as a link whatever
+    the working directory is.
     """
     decision = check_operation("write", root, [path])
     enforce(decision)
@@ -666,9 +702,13 @@ def _atomic_write(path: Path, text: str, *, root: Path | None = None) -> list[di
     resolving inside the task is followed (target rewritten in place, link
     kept); a target that resolves outside the task or crosses a dangling link
     is refused before anything is written, naming the path, every link of the
-    chain, and the landing.  See ``_write_judged`` for how the write itself is
-    anchored to the verified directory.
+    chain, and the landing.  With *root* a relative path is made absolute
+    below the task first, so the control-file judgment and the write see the
+    same path whatever the working directory is.  See ``_write_judged`` for
+    how the write itself is anchored to the verified directory.
     """
+    if root is not None:
+        path = _absolute_under(path, root)
     if root is None or is_control_path(path, root):
         assert_safe_path(path, allow_missing=True, require_regular=True)
     else:
@@ -1998,15 +2038,21 @@ def _readback_runtime_unlocked(
     root_path = _path(root)
     if allow_stale_index:
         check_index = False
-    # Links are reported only on the paths this readback really reads (manifests,
-    # state, contract, briefs, projections, receipts, evidence), never from the
-    # tree walk that feeds the INDEX check.
+    # Links are reported on the paths this readback reads (manifests, state,
+    # contract, briefs, projections, receipts, evidence) and on the paths it
+    # only records (evidence reached through a link, paths named by events and
+    # receipts that run through a link, INDEX entries that became links), never
+    # from the tree walk that feeds the INDEX check.  One note per link.
     touched: list[Path] = [root_path / "task-contract.yaml", root_path / _SOURCE_MANIFEST,
                            root_path / "runtime" / "state" / "events.jsonl"]
     contract = _read_contract(root_path)
     manifest = _read_source_manifest(root_path, contract)
     store = EventStore(root_path)
     events = store.read_events()
+    # A path an event names that runs through a link is recorded, never read.
+    raw_linked: list[Path] = []
+    for event in events:
+        raw_linked.extend(_linked_raw_paths(event, root_path))
     state_path = root_path / "runtime" / "state.yaml"
     touched.append(state_path)
     try:
@@ -2058,6 +2104,7 @@ def _readback_runtime_unlocked(
         if check_projection_manifest else None
     )
     index_error: str | None = None
+    link_entries: set[str] = set()
     _guarded_path(index_path, root=root_path, allow_missing=True, require_regular=True)
     try:
         _guarded_path(index_path, root=root_path, allow_missing=False, require_regular=True)
@@ -2075,10 +2122,11 @@ def _readback_runtime_unlocked(
         indexed = {entry for entry in entries
                    if is_canonical_task_path(root_path / entry, root_path)}
         file_set = set(files)
-        # An indexed entry that is a link now is neither stale nor digested:
-        # the readback reports it under ``symlinks`` instead, and the next
-        # reindex drops it from INDEX (which lists regular files only).
-        link_entries = {entry for entry in indexed if (root_path / entry).is_symlink()}
+        # An indexed entry reached through a link (its leaf, or any directory
+        # above it) is neither stale nor digested: the readback reports the
+        # link under ``symlinks`` with the question instead, and the next
+        # reindex drops the entry from INDEX (which lists regular files only).
+        link_entries = {entry for entry in indexed if _path_has_link(root_path / entry, root_path)}
         missing_from_index = file_set - indexed
         stale_index_entries = indexed - file_set - link_entries
         expected_digests = {entry: content_digest((root_path / entry).read_bytes()) for entry in files}
@@ -2091,6 +2139,7 @@ def _readback_runtime_unlocked(
             raise
         index_error = str(exc)
         index = {}
+    touched.extend(root_path / entry for entry in link_entries)
     import re
     _guarded_path(task_path, root=root_path, allow_missing=False, require_regular=True)
     task_text = task_path.read_text(encoding="utf-8")
@@ -2116,6 +2165,8 @@ def _readback_runtime_unlocked(
                 _guarded_path(receipt_path, root=root_path, allow_missing=False, require_regular=True)
                 receipt = _check_receipt(json.loads(receipt_path.read_text(encoding="utf-8")))
                 _validate_raw_paths(receipt, root_path, allow_links=True)
+                # A path the receipt names that runs through a link is recorded, never read.
+                raw_linked.extend(_linked_raw_paths(receipt, root_path))
             except (OSError, ValueError, TypeError) as exc:
                 raise RuntimeIntegrityError(f"invalid receipt {receipt_path.name}: {exc}") from exc
             source_event = events_by_digest.get(receipt["source_digest"])
@@ -2146,7 +2197,9 @@ def _readback_runtime_unlocked(
                     raise RuntimeIntegrityError(f"receipt attempt binding mismatch: {receipt_path.name}")
             receipt_values.append(copy.deepcopy(receipt))
     evidence_links: list[dict[str, Any]] = []
-    evidence_notes: list[str] = []
+    # What the readback did about one link is appended to that link's own note
+    # (keyed by link path), so every link is named exactly once.
+    suffixes: dict[str, list[str]] = {}
     touched_links: dict[str, dict[str, Any]] = {}
     for event in events:
         evidence_values = list(event.get("evidence") or [])
@@ -2177,9 +2230,8 @@ def _readback_runtime_unlocked(
                     record["digest_verified"] = False
                     evidence_links.append(record)
                     for link in read_verdict["links"]:
-                        evidence_notes.append(
-                            link_note("read", link)
-                            + f"；证据摘要记为 {record['summary']}，未摘要目标内容，digest 未校验")
+                        suffixes.setdefault(link["path"], []).append(
+                            f"；证据摘要记为 {record['summary']}（证据 {record['path']}），未摘要目标内容，digest 未校验")
                     continue
                 assert_safe_path(candidate, root=root_path, allow_missing=False, require_regular=True)
                 _guarded_path(candidate, root=root_path, allow_missing=False, require_regular=True)
@@ -2202,10 +2254,32 @@ def _readback_runtime_unlocked(
     touched.extend(root_path / "runtime" / "steps" / step_id / "BRIEF.yaml" for step_id in steps)
     touched.extend((task_path, metadata_path, index_path, root_path / _PROJECTION_MANIFEST,
                     root_path / ".mutation-journal.json", root_path / _RECOVERY, root_path / _RECOVERY_HISTORY))
+    touched.extend(raw_linked)
     for link in links_on_paths(root_path, touched):
         touched_links.setdefault(link["path"], link)
     scoped_links = list(touched_links.values())
-    scoped_notes = [link_note("read", link) for link in scoped_links] + evidence_notes
+
+    def _named(value: Path) -> str:
+        try:
+            return value.relative_to(root_path).as_posix()
+        except ValueError:
+            return str(value)
+
+    raw_names: dict[str, set[str]] = {}
+    for candidate in raw_linked:
+        for link in links_on_paths(root_path, [candidate]):
+            raw_names.setdefault(link["path"], set()).add(_named(candidate))
+    for link_path, names in raw_names.items():
+        suffixes.setdefault(link_path, []).append(
+            "；事件或收据里的路径 " + "、".join(sorted(names)) + " 经过它，重放与读回只记录，没有读它、没有比 digest")
+    index_names: dict[str, set[str]] = {}
+    for entry in sorted(link_entries):
+        for link in links_on_paths(root_path, [root_path / entry]):
+            index_names.setdefault(link["path"], set()).add(entry)
+    for link_path, names in index_names.items():
+        suffixes.setdefault(link_path, []).append(
+            "；INDEX 里仍列着 " + "、".join(sorted(names)) + "，本次没有读、没有比 digest，下一次 reindex 会把它们从 INDEX 去掉")
+    scoped_notes = [link_note("read", link) + "".join(suffixes.get(link["path"], [])) for link in scoped_links]
     result = {"root": str(root_path), "contract": copy.deepcopy(contract), "state": copy.deepcopy(state),
               "events": copy.deepcopy(events), "steps": copy.deepcopy(steps), "files": files,
               "symlinks": scoped_links, "symlink_notes": scoped_notes,
