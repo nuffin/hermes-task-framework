@@ -10,6 +10,7 @@ Load this reference for command selection, exact parser spelling, Q/W classifica
 | `repair-dry-run` | Q/IMPLEMENTED | no event or receipt; refusal/readback boundary |
 | `repair-check`, `repair-fill-plan` | guarded read-only Q/IMPLEMENTED; CLI available | literal exposed commands; no ordinary state, projection, event, receipt, cache, or temporary-file writes; fill-plan separates inspect-only findings from authorized writes |
 | `reindex --mode Q` | Q/IMPLEMENTED | read-only; no migration, index write, cleanup, or cache update |
+| `symlink-check` | Q/IMPLEMENTED; read-only | explicit whole-tree link audit (`symlink_policy.audit_task`); no event, receipt, index, cache, or temporary-file writes; lists every in-scope link with in-task / outside / dangling counts; a rejected link answers `PATH_ESCAPE` with exit code 2 on this machine. The audit keeps the stricter historical classification (an absolute link is rejected even when its target lies inside the task), which `describe`, `child-create`, repair, readback, and the write decision let through |
 | `repair-apply` | guarded W/IMPLEMENTED; CLI available | exact plan/CAS/identity; canonical projection regeneration, repair receipt/evidence, and post-readback recovery cleanup |
 | `reindex-apply` | guarded W/IMPLEMENTED; CLI available | exact plan/CAS/identity; INDEX-only canonical projection regeneration, repair receipt/evidence, and post-readback journal handling |
 | `bootstrap` | W/IMPLEMENTED | `CREATED` / bootstrap receipt |
