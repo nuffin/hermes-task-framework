@@ -6288,6 +6288,9 @@ def test_leaf13_task_root_and_input_tree_unchanged(tmp_path):
     assert _snapshot_tree(task) == before
     # A refused preflight (unreadable input member) also leaves the
     # task root and input tree byte- and mode-identical.
+    # Record the mode first: the fixture file is created under the process
+    # umask (0o664 under umask 0002), so a literal restore would not match.
+    data_csv_mode = stat.S_IMODE(os.lstat(task / "input" / "data.csv").st_mode)
     (task / "input" / "data.csv").chmod(0o000)
     try:
         before_denied = _snapshot_tree(task)
@@ -6301,7 +6304,7 @@ def test_leaf13_task_root_and_input_tree_unchanged(tmp_path):
         _assert_member13_refusal(failure2, "INPUT_UNREADABLE")
         assert _snapshot_tree(task) == before_denied
     finally:
-        (task / "input" / "data.csv").chmod(0o644)
+        (task / "input" / "data.csv").chmod(data_csv_mode)
     assert _snapshot_tree(task) == before
 
 

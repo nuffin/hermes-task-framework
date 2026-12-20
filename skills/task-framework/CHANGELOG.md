@@ -1,5 +1,11 @@
 # Changelog — task-framework
 
+## 2026-12-20 18:06:34 — v1.6.8
+
+### fix: the leaf-13 unchanged-tree test restores the recorded file mode instead of a literal 0o644
+- `tests/test_legacy_upgrade_source_capture.py::test_leaf13_task_root_and_input_tree_unchanged` chmods `input/data.csv` to `0o000` to force the `INPUT_UNREADABLE` refusal and restored it in `finally` with the literal `0o644`. The fixture file is created under the process umask (`0o664` under umask `0002`, `0o644` under `0022`), so under umask `0002` the restored mode did not match the `before` snapshot and the final `assert _snapshot_tree(task) == before` failed (`420` vs `436`); the case passed only under umask `0022`. The test now records `stat.S_IMODE(os.lstat(path).st_mode)` before the `0o000` chmod and restores that value in `finally`. No production code changed.
+- Tests: the single case passes under umask `0002` and under umask `0022`; the full suite under umask `0002` is 1083 passed, 7 subtests passed (0 failed); `python3 -m compileall -q skills/task-framework` exits 0.
+
 ## 2026-12-20 07:32:07 — v1.6.7
 
 ### fix: symlink checks run per operation instead of scanning the whole task tree before every lock
