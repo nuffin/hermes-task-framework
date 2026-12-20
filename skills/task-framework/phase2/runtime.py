@@ -2011,7 +2011,18 @@ def _dispatch_attempt_binding(
             raise RuntimeIntegrityError("canonical DISPATCHED attempt task_id mismatches task")
         if attempt.get("epoch") not in (None, event.get("epoch")):
             raise RuntimeIntegrityError("canonical DISPATCHED attempt epoch mismatches event")
-        if attempt.get("dispatch_id") not in (None, payload.get("dispatch_id")):
+        # The dispatch id is bound when the payload top level and the nested
+        # attempt agree.  Either one alone is a complete binding: the legacy
+        # ``status`` writer recorded it only inside ``attempt`` (and in the
+        # event identity), the ``dispatch`` writer records it in both places.
+        # Two present values that differ are a real binding conflict.
+        attempt_dispatch_id = attempt.get("dispatch_id")
+        if attempt_dispatch_id is not None and (
+                not isinstance(attempt_dispatch_id, str) or not attempt_dispatch_id):
+            raise RuntimeIntegrityError("canonical DISPATCHED attempt dispatch_id is invalid")
+        payload_dispatch_id = payload.get("dispatch_id")
+        if (attempt_dispatch_id is not None and payload_dispatch_id is not None
+                and attempt_dispatch_id != payload_dispatch_id):
             raise RuntimeIntegrityError("canonical DISPATCHED attempt dispatch_id mismatches event")
         if attempt.get("actor") not in (None, event.get("actor", {})):
             raise RuntimeIntegrityError("canonical DISPATCHED attempt actor mismatches event")

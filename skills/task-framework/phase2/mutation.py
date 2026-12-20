@@ -879,6 +879,11 @@ class MutationService:
                                              "process_id": actor_value.get("process_id"),
                                              "actor": dict(actor_value)}
                 if actor_value.get("dispatch_id") is not None:
+                    # Bind the dispatch id at the payload top level as well as
+                    # in the nested attempt (the ``dispatch`` writer already
+                    # does), so the reader's top-level/attempt agreement rule
+                    # holds for every DISPATCHED event the framework writes.
+                    payload_value["dispatch_id"] = actor_value["dispatch_id"]
                     payload_value["attempt"]["dispatch_id"] = actor_value["dispatch_id"]
             if kind in {"EXECUTION_RECORDED", "REVIEW_RECORDED"} and not payload_value.get("attempt_id") and current["state"].get("attempt_id"):
                 payload_value["attempt_id"] = current["state"]["attempt_id"]

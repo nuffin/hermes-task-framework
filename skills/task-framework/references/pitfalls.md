@@ -10,6 +10,8 @@ Do not edit `TASK.md`, `TASKS.md`, `INDEX`, metadata, README, changelog, inbox, 
 
 Missing required provider/model provenance, author/reviewer/process identity, evidence, changed CAS, ambiguous root, path escape, parse failure, or readback conflict is a structured refusal or `PENDING`/`UNKNOWN`. Dispatch/invocation metadata is optional and advisory only; absence or change never rejects a valid operation. Never invent defaults, broaden scope, retry silently, roll back facts, or claim success.
 
+The same holds for a canonical `DISPATCHED` event: its dispatch id is bound when the payload top level and the nested `attempt` agree — either one alone is a complete binding, two present values that differ are a binding conflict — so a legacy `status` event whose id sits only inside `attempt` is repaired by guarded `repair-apply` / `reindex-apply` like any other; never edit the event or clean up by hand.
+
 ## Do not use destructive or raw workarounds
 
 Raw rename/migration, copy-then-delete, delete/recreate, direct cleanup, and unguarded `rm -rf` are prohibited current instructions. The historical `task_reset --hard`/clean-up pattern is retained only as a prohibited correction; legacy reset is a zero-write `NOT_IMPLEMENTED` refusal. No old wrapper becomes canonical because it is convenient.

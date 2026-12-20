@@ -320,6 +320,11 @@ def _repair_receipt_source(snapshot: Mapping[str, Any]) -> tuple[Mapping[str, An
     DISPATCHED event, not from whichever event happens to be last.  A stream
     without a DISPATCHED event retains the historical unbound receipt
     behavior, using its last event only as the source identity.
+
+    The dispatch id of that event is bound when its payload top level and
+    its nested ``attempt`` agree; either one alone is a complete binding
+    (``_dispatch_attempt_binding``), so a legacy ``status`` event that
+    recorded the id only inside ``attempt`` binds like a ``dispatch`` event.
     """
     events = snapshot.get("events", [])
     if not isinstance(events, list):
