@@ -6,7 +6,10 @@ task root or is dangling.  Reads never refuse: links inside the task are
 followed, other links are recorded, and the result ends with one question
 (default: nothing is excluded).  Every result names only the links the
 operation really touched, never a census of the tree; the whole-tree check is
-the explicit ``symlink-check`` command and locks no longer run it.
+the explicit ``symlink-check`` command and locks no longer run it.  That audit
+keeps the stricter historical classification: an absolute link is rejected there
+even when its target lies inside the task, which the per-operation decision
+lets through (the old check is kept as is, as a named command).
 """
 from __future__ import annotations
 
@@ -114,7 +117,9 @@ def links_on_paths(root: str | os.PathLike[str], paths: Iterable[str | os.PathLi
     """Return the links met on the paths one operation really touched.
 
     This is what a read or a write reports: the links on the files it read or
-    wrote (manifests, state, contract, control files, written files), not a
+    wrote (manifests, state, contract, control files, written files) and on the
+    paths it only recorded without reading (INDEX entries reached through a
+    link, paths named by events and receipts that run through a link), not a
     walk of the whole task tree.
     """
     root_path = Path(root).expanduser()
@@ -146,6 +151,11 @@ def _contained(path: Path, root: Path) -> bool:
     return _is_under(path, root)
 
 
+# Historical classifier of the whole-tree audit (``audit_task``, the
+# ``symlink-check`` command): an absolute target is rejected even when it lies
+# inside the task, which the per-operation ``check_operation`` lets through.
+# Kept stricter on purpose (the old whole-tree check stays as it was); do not
+# align it with ``check_operation``.
 def _entry(path: Path, task_root: Path) -> dict[str, Any]:
     relative = path.relative_to(task_root).as_posix()
     raw_target = os.readlink(path)

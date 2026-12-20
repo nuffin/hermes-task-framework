@@ -63,7 +63,7 @@ def _snapshot_files(root: Path) -> dict[str, str]:
     values: dict[str, str] = {}
     for path in iter_scoped_paths(root):
         if path.is_symlink():
-            continue  # links are reported by the readback, never read here
+            continue  # links are never read here; the readback lists only the links it touched
         if path.is_file() and ".runtime.lock" not in str(path):
             values[str(path.relative_to(root))] = content_digest(path.read_bytes())
     return values

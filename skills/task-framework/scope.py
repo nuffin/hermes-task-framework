@@ -25,8 +25,9 @@ TRANSIENT_FILE_SUFFIXES = frozenset({".pyc", ".pyo", ".pyd", ".swp"})
 # symlink-checked, and not a task deliverable.  A directory below ``runtime/``
 # is a tool environment when it is named in ``TOOL_ENVIRONMENT_DIR_NAMES`` or
 # contains the regular marker file ``TOOL_ENVIRONMENT_MARKER_FILE``.  The same
-# shape elsewhere (``input/``, ``output/``, beside the contract) stays in scope
-# and keeps the fail-closed symlink refusal.
+# shape elsewhere (``input/``, ``output/``, beside the contract) stays in scope:
+# its links are refused only as write targets and are listed by the explicit
+# ``symlink-check`` audit.
 TOOL_ENVIRONMENT_PARENT_DIR = "runtime"
 TOOL_ENVIRONMENT_MARKER_FILE = "pyvenv.cfg"
 TOOL_ENVIRONMENT_DIR_NAMES = frozenset({"node_modules"})
@@ -192,7 +193,8 @@ def iter_scoped_paths(root: Path) -> Iterable[Path]:
     package-manager workspaces before scope validation sees them.  ``os.walk``
     with ``followlinks=False`` lets us prune those directories top-down while
     still yielding a symlink located in a canonical directory.  Canonical
-    symlinks therefore remain visible to the fail-closed integrity checks.
+    symlinks therefore remain visible to the integrity checks (the per-operation
+    write decision and the explicit ``symlink-check`` audit).
     Tool environments below ``runtime/`` are pruned the same way, so their
     interpreter links are never yielded as canonical symlinks.
     """
