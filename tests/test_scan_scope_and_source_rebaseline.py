@@ -20,9 +20,9 @@ from phase2.mutation import MutationService  # noqa: E402
 from phase2.repair import _files, _root_digest, repair_fill_plan  # noqa: E402
 from phase2.runtime import PathSecurityError, _index_value, _read_contract, readback_runtime  # noqa: E402
 from phase2.validator import canonicalize, content_digest  # noqa: E403
-from phase3.registry import command_contract, list_commands  # noqa: E402
+from phase3.registry import command_contract, get_command, list_commands  # noqa: E402
 from phase3.service import GuardedMutationService, _snapshot_files, invoke  # noqa: E402
-from symlink_policy import audit_task  # noqa: E402
+from symlink_policy import audit_task, list_task_links  # noqa: E402
 
 
 def actor(name: str) -> dict:
@@ -162,6 +162,26 @@ def test_parent_traversal_does_not_grow_with_the_subtasks_tree(tmp_path):
     assert len(_snapshot_files(root)) == len(_files(root))
     assert not any(name.startswith("subtasks/") for name in _snapshot_files(root))
 
+def test_root_subtasks_link_is_not_pruned_and_is_still_audited(tmp_path):
+    root = tmp_path / "task"
+    service = make_service(root)
+    outside = tmp_path / "outside"
+    write(outside / "secret.txt", "secret\n")
+    (root / "subtasks").symlink_to(outside)  # the parent's own entry, pointing out of the task
+
+    found = names(root)
+    assert "subtasks" in found  # a link of the pruned name is not a directory: it is not pruned
+    assert not any(name.startswith("subtasks/") for name in found)  # and it is never descended into
+    report = audit_task(root)
+    assert report["ok"] is False
+    assert [entry["path"] for entry in report["rejected"]] == ["subtasks"]
+    assert [entry["path"] for entry in list_task_links(root)] == ["subtasks"]
+    assert invoke(service, "symlink-check")["code"] == "PATH_ESCAPE"
+    # Detection only: no file is read through the link, so no digest or INDEX entry changes.
+    assert "subtasks" not in _snapshot_files(root) and "subtasks" not in _files(root)
+    assert "subtasks" not in _index_value(root, _read_contract(root))["entries"]
+    assert service_describe_ok(root)
+
 
 # --- requirement 2: a drifted source manifest is re-recorded by a guarded command
 
@@ -291,6 +311,75 @@ def test_apply_requires_an_approved_current_plan(tmp_path):
     assert (root / "runtime/state/source-manifest.json").read_bytes() == manifest_bytes
     assert not (root / ".mutation-journal.json").exists() and not (root / "needs_recovery.json").exists()
 
+def test_index_stays_valid_when_a_mutation_follows_a_rebaseline(tmp_path):
+    root = tmp_path / "task"
+    service = make_service(root)
+    drift_brief(root)
+    assert apply_rebaseline(service, invoke(service, "source-rebaseline")["plan"])["code"] == "OK"
+    receipts = sorted(p.name for p in (root / "runtime" / "receipts").glob("receipt-source-rebaseline-*.json"))
+    assert receipts  # the re-record receipt is on disk: every later INDEX rewrite must keep leaving it out
+    dispatched = invoke(service, "dispatch", actor=actor("after-rebaseline"), result_id="after-rebaseline")
+    # A success result carries no ``code`` at all; every refusal routed through
+    # ``invoke`` does.  Before the fix this dispatch answered BLOCKED "INDEX
+    # entries are stale" because the re-record receipt had entered INDEX.
+    assert "code" not in dispatched and dispatched["mutation_applied"] is True and dispatched["readback"] is True, dispatched
+    index = json.loads((root / "INDEX").read_text(encoding="utf-8"))
+    assert not [entry for entry in index["entries"] if "receipt-source-rebaseline-" in entry]
+    assert readback_runtime(root)["index_valid"] is True
+    described = invoke(service, "describe")
+    assert described["code"] == "OK" and described["snapshot"]["index_valid"] is True
+
+def test_mutation_on_a_drifted_source_names_the_drift_and_leaves_no_recovery(tmp_path):
+    root = tmp_path / "task"
+    service = make_service(root)
+    drift_brief(root)
+    brief = root / "runtime" / "steps" / "step-1" / "BRIEF.yaml"
+    manifest = json.loads((root / "runtime/state/source-manifest.json").read_text(encoding="utf-8"))
+    events = (root / "runtime/state/events.jsonl").read_bytes()
+    receipts = sorted(p.name for p in (root / "runtime" / "receipts").iterdir())
+    refused = invoke(service, "dispatch", actor=actor("drifted"), result_id="drifted")
+    assert refused["code"] == "BLOCKED" and refused["mutation_applied"] is False
+    details = refused["details"]
+    assert details["reason"] == "SOURCE_DRIFT" and details["next_command"] == "source-rebaseline"
+    assert [item["path"] for item in details["source_drift"]] == ["runtime/steps/step-1/BRIEF.yaml"]
+    entry = details["source_drift"][0]
+    assert entry["recorded_digest"] == manifest["sources"]["runtime/steps/step-1/BRIEF.yaml"]
+    assert entry["current_digest"] == content_digest(brief.read_bytes())
+    assert "source-rebaseline" in details["hint"]
+    # Nothing was written: no event, no receipt, no recovery marker, no journal.
+    assert (root / "runtime/state/events.jsonl").read_bytes() == events
+    assert sorted(p.name for p in (root / "runtime" / "receipts").iterdir()) == receipts
+    assert not (root / "needs_recovery.json").exists()
+    assert not (root / ".mutation-journal.json").exists()
+    assert not (root / ".mutation-recovery-history.jsonl").exists()
+    # so the guarded re-record runs at once instead of RECOVERY_REQUIRED
+    applied = apply_rebaseline(service, invoke(service, "source-rebaseline")["plan"])
+    assert applied["code"] == "OK", applied
+    assert invoke(service, "describe")["code"] == "OK"
+
+def test_child_create_on_a_drifted_source_names_the_drift_and_leaves_no_recovery(tmp_path):
+    # The child-create writer reads the parent through Phase 2's own
+    # ``_mutation_readback``, not through ``_mutation_read``: it is the original
+    # pain point of requirement 2 and must answer exactly like dispatch.
+    root = tmp_path / "task"
+    service = make_service(root)
+    drift_brief(root)
+    request = {"schema": "child-create-request", "version": "v1", "request_id": "request-child",
+               "parent_task_id": "scope-task", "expected_parent_epoch": 0, "expected_parent_revision": 1,
+               "child_contract": {**contract("scope-task-child"), "steps": []}, "child_step_briefs": []}
+    refused = invoke(service, "child-create", request=request, actor=actor("creator"))
+    assert refused["code"] == "BLOCKED" and refused["mutation_applied"] is False
+    details = refused["details"]
+    assert details["reason"] == "SOURCE_DRIFT" and details["next_command"] == "source-rebaseline"
+    assert [item["path"] for item in details["source_drift"]] == ["runtime/steps/step-1/BRIEF.yaml"]
+    assert "source-rebaseline" in details["hint"]
+    assert not (root / "needs_recovery.json").exists() and not (root / ".mutation-journal.json").exists()
+    assert not (root / "subtasks").exists()
+    # once re-recorded, the same request creates the child
+    assert apply_rebaseline(service, invoke(service, "source-rebaseline")["plan"])["code"] == "OK"
+    created = invoke(service, "child-create", request=request, actor=actor("creator"))
+    assert "code" not in created and created["mutation_applied"] is True, created
+
 
 INTERRUPTED_APPLY = textwrap.dedent("""
     import json, os, sys
@@ -381,6 +470,7 @@ def test_command_is_registered_and_reachable_from_the_cli(tmp_path, capsys):
     spec = command_contract("source-rebaseline")
     assert spec["mode"] == "W" and spec["implementation"] == "IMPLEMENTED" and spec["cli_available"] is True
     assert spec["canonical_event"] is False and spec["receipt_kind"] == "repair"
+    assert get_command("source-rebaseline").args == ("task", "apply", "plan", "plan-digest", "approval", "actor")  # the CLI passes the actor like every other W command
     assert "runtime/state/source-manifest.json" in spec["write_paths"] and "task-contract.yaml" not in spec["write_paths"]
     from phase3.cli import main as cli_main
     drift_brief(root)
@@ -431,10 +521,28 @@ def test_runtime_scan_exclusions_are_empty_by_default_and_remove_declared_dirs(t
     declare(["scratch", "linkdir"])
     assert "runtime/linkdir" in names(root)
 
-    for bad in (["state"], ["steps/x"], ["../x"], [""], "scratch"):
+    for bad in (["state"], ["steps/x"], ["../x"], [""], "scratch", [" scratch"], ["scratch "], ["a\u0000b"]):
         declare(bad)
         with pytest.raises(PathSecurityError):
             scope.read_scan_exclusions(root)
     write(root / "runtime" / "scan-exclusions.json", "{not json")
     with pytest.raises(PathSecurityError):
         names(root)
+
+def test_scan_exclusions_declaration_must_be_a_regular_file(tmp_path):
+    root = tmp_path / "task"
+    make_service(root)
+    write(root / "runtime" / "scratch" / "x.txt")
+    declaration = root / "runtime" / "scan-exclusions.json"
+    document = {"schema": "task-scan-exclusions", "version": "v1", "runtime_dirs": ["scratch"]}
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps(document) + "\n", encoding="utf-8")
+    declaration.symlink_to(outside)  # a link in place of the declaration is never followed
+    with pytest.raises(PathSecurityError):
+        scope.read_scan_exclusions(root)
+    with pytest.raises(PathSecurityError):
+        names(root)  # refused by every traversal: nothing below scratch/ is hidden
+    declaration.unlink()
+    declaration.mkdir()
+    with pytest.raises(PathSecurityError):
+        scope.read_scan_exclusions(root)  # nor is a directory of that name

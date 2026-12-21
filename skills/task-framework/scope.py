@@ -41,9 +41,11 @@ RUNTIME_CONTROL_DIR_NAMES = frozenset({"state", "steps", "evidence", "receipts"}
 # its own task root with its own traversal, manifest, INDEX, snapshot, and link
 # audit, so the parent's canonical scope stops at that one directory: it is not
 # traversed, read, digested, snapshotted, or symlink-checked from the parent.
-# Only the root-level directory of this name is pruned; the same name at a
-# deeper level is an ordinary directory and stays in scope.  The INDEX result is
-# unchanged because INDEX already listed no path with a ``subtasks`` component.
+# Only the root-level real directory of this name is pruned; a link of that
+# name is the parent's own entry and stays in scope for the link audit (it is
+# never followed).  The same name at a deeper level is an ordinary directory
+# and stays in scope.  The INDEX result is unchanged because INDEX already
+# listed no path with a ``subtasks`` component.
 ROOT_PRUNED_DIR_NAMES = frozenset({"subtasks"})
 
 # A task may declare directories directly below its ``runtime/`` as process
@@ -190,12 +192,18 @@ def read_scan_exclusions(root: Path) -> frozenset[str]:
     """Return the ``runtime/`` directory names the task declares out of scope.
 
     An absent declaration is an empty set.  A malformed declaration, a name that
-    is not a plain directory name, or a framework-owned control name (``state``,
-    ``steps``, ``evidence``, ``receipts``) is refused: the declaration removes
-    directories from every integrity check, so it must be exact and can never
-    hide framework state.
+    is not a plain directory name (padded, NUL-carrying, path-like), or a
+    framework-owned control name (``state``, ``steps``, ``evidence``,
+    ``receipts``) is refused: the declaration removes directories from every
+    integrity check, so it must be exact and can never hide framework state.
+    The declaration itself must be a regular file like the contract and the
+    source manifest: a link in its place is refused, never followed.
     """
     path = root / SCAN_EXCLUSIONS_PARENT_DIR / SCAN_EXCLUSIONS_FILE
+    # Import lazily because phase2.runtime imports this module's traversal API.
+    from phase2.runtime import assert_safe_path
+
+    assert_safe_path(path, root=root, allow_missing=True, require_regular=True)
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
@@ -211,6 +219,7 @@ def read_scan_exclusions(root: Path) -> frozenset[str]:
     names = value.get("runtime_dirs")
     if not isinstance(names, list) or any(
         not isinstance(name, str) or not name or name in {".", ".."} or "/" in name or "\\" in name
+        or name.strip() != name or "\0" in name
         or name in RUNTIME_CONTROL_DIR_NAMES or name == SCAN_EXCLUSIONS_FILE
         for name in names
     ):
@@ -254,6 +263,8 @@ def iter_scoped_paths(root: Path) -> Iterable[Path]:
     interpreter links are never yielded as canonical symlinks.  The root-level
     ``subtasks`` directory (``ROOT_PRUNED_DIR_NAMES``) is pruned too: child
     tasks are independent task roots and are never traversed from the parent.
+    Only a real directory is pruned; a link of that name stays in scope like
+    any other link and is audited.
     """
     yield from sorted(iter_scoped_paths_unsorted(root))
 
@@ -274,7 +285,10 @@ def iter_scoped_paths_unsorted(root: Path) -> Iterator[Path]:
         at_runtime = excluded_runtime_dirs and Path(current) == runtime_dir
         dirnames[:] = sorted(
             name for name in dirnames
-            if not (at_root and name in ROOT_PRUNED_DIR_NAMES)
+            # The root-level subtasks directory is pruned only when it is a
+            # real directory; a link of that name is the parent's own entry and
+            # stays in scope for the link audit like any other link.
+            if not (at_root and name in ROOT_PRUNED_DIR_NAMES and _is_real_directory(Path(current) / name))
             # A declared workspace is pruned only when it is a real directory;
             # a link of that name stays in scope like any other link.
             and not (at_runtime and name in excluded_runtime_dirs and _is_real_directory(Path(current) / name))

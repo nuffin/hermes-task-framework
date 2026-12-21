@@ -24,6 +24,7 @@ from .runtime import (
     assert_safe_path,
     _guarded_path,
     bootstrap_task,
+    _is_repair_receipt,
     content_digest,
     file_lock,
     readback_runtime,
@@ -38,6 +39,7 @@ from .validator import (
     validate_policy,
     validate_typed_target,
 )
+from .source_rebaseline import source_drift, source_drift_details
 from scope import iter_scoped_paths
 
 
@@ -136,13 +138,15 @@ def _refresh_index(root: Path) -> None:
     if root.is_symlink():
         raise RuntimeIntegrityError(f"symlink index root refused: {root}")
     # Links are skipped, never read: the INDEX lists regular files only.
+    # Operation receipts are left out by the one predicate the readback side
+    # uses (``runtime._is_repair_receipt``), never by a prefix list copied here:
+    # a receipt family the reader knew and this writer did not made every later
+    # mutation of a re-recorded task leave a stale INDEX.
     entries = sorted(str(p.relative_to(root)) for p in iter_scoped_paths(root)
                      if not p.is_symlink() and p.is_file()
                      and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl"}
                      and ".runtime.lock" not in str(p) and "subtasks" not in p.relative_to(root).parts
-                     and not (p.relative_to(root).parts[:2] == ("runtime", "receipts")
-                               and (p.name.startswith("repair-") or p.name.startswith("receipt-repair-")
-                                    or p.name.startswith("receipt-reindex-apply-"))))
+                     and not _is_repair_receipt(p, root))
     contract_path = root / "task-contract.yaml"
     assert_safe_path(contract_path, root=root, allow_missing=False, require_regular=True)
     contract = validate_document("task-contract", contract_path.read_text(encoding="utf-8"))
@@ -772,6 +776,12 @@ class MutationService:
         except MetadataIntegrityError:
             raise
         except (OSError, ValueError, RuntimeError) as exc:
+            if isinstance(exc, RuntimeIntegrityError) and "canonical source drift" in str(exc):
+                # The drift refusal was raised before anything was written: it is
+                # an actionable refusal, not a recovery condition, so it carries
+                # the drifted files and the guarded re-record command like the
+                # Phase 3 readback instead of a bare code.
+                raise MutationRejected("BLOCKED", str(exc), details=source_drift_details(source_drift(self.root))) from exc
             raise MutationRejected("BLOCKED", f"canonical readback failed; recovery required: {exc}") from exc
 
     @staticmethod

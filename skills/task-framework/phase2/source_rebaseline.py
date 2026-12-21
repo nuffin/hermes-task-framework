@@ -131,6 +131,29 @@ def source_drift(root: str | Path) -> dict[str, Any]:
     return report
 
 
+def source_drift_details(report: Mapping[str, Any]) -> dict[str, Any]:
+    """Turn a refused canonical readback into an actionable BLOCKED payload.
+
+    One builder for every readback that can be refused for source drift (the
+    Phase 3 ``_read``/``_mutation_read`` and the Phase 2 ``_mutation_readback``
+    the child-create writer reads the parent through), so every refusal names
+    the same files, digests, and the guarded command that re-records them.
+    """
+    drifted = [item["path"] for item in report.get("drift", [])]
+    refused = [item["path"] for item in report.get("refused", [])]
+    if drifted:
+        hint = (f"run `{NEXT_COMMAND}` on this task to list the drifted sources (dry run, writes nothing), then "
+                f"`{NEXT_COMMAND} --apply` with the dry-run plan and an approval carrying its plan_digest to re-record them")
+    else:
+        hint = (f"`{NEXT_COMMAND}` re-records step briefs only; "
+                + ("the contract drift must be resolved by its owner (restore the recorded bytes or use the guarded lifecycle)" if refused
+                   else "no re-recordable source differs, so the manifest itself must be inspected"))
+    return {"reason": "SOURCE_DRIFT", "command": NEXT_COMMAND, "next_command": NEXT_COMMAND,
+            "manifest_path": report.get("manifest_path"), "manifest_modified": report.get("manifest_modified"),
+            "source_drift": list(report.get("drift", [])), "refused": list(report.get("refused", [])),
+            "manifest_error": report.get("error"), "hint": hint}
+
+
 def _action(action: str, path: str, expected_digest: str | None) -> dict[str, Any]:
     return {"schema": "repair-write", "version": "v1", "action": action, "path": path,
             "operation": "update", "owner": "runtime-reducer" if action == "rebuild-index" else "source-rebaseline",

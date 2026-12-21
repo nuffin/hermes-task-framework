@@ -20,7 +20,7 @@ from phase2.repair import _canonical_snapshot, repair_apply as phase2_repair_app
 from phase2.repair import _reindex_apply_guarded, _repair_apply_guarded
 from phase2.repair import repair_apply, repair_check, repair_dry_run, repair_fill_plan, reindex_query
 from phase2.source_rebaseline import source_rebaseline as phase2_source_rebaseline
-from phase2.source_rebaseline import NEXT_COMMAND as _SOURCE_REBASELINE_COMMAND, source_drift
+from phase2.source_rebaseline import source_drift, source_drift_details as _source_drift_details
 from phase2.runtime import (
     MetadataIntegrityError,
     PathSecurityError,
@@ -72,23 +72,9 @@ def _snapshot_files(root: Path) -> dict[str, str]:
     return values
 
 
-def _source_drift_details(report: Mapping[str, Any]) -> dict[str, Any]:
-    """Turn a refused canonical readback into an actionable BLOCKED payload."""
-    drifted = [item["path"] for item in report.get("drift", [])]
-    refused = [item["path"] for item in report.get("refused", [])]
-    if drifted:
-        hint = (f"run `{_SOURCE_REBASELINE_COMMAND}` on this task to list the drifted sources (dry run, writes nothing), then "
-                f"`{_SOURCE_REBASELINE_COMMAND} --apply` with the dry-run plan and an approval carrying its plan_digest to re-record them")
-    else:
-        hint = (f"`{_SOURCE_REBASELINE_COMMAND}` re-records step briefs only; "
-                + ("the contract drift must be resolved by its owner (restore the recorded bytes or use the guarded lifecycle)" if refused
-                   else "no re-recordable source differs, so the manifest itself must be inspected"))
-    return {"reason": "SOURCE_DRIFT", "command": _SOURCE_REBASELINE_COMMAND, "next_command": _SOURCE_REBASELINE_COMMAND,
-            "manifest_path": report.get("manifest_path"), "manifest_modified": report.get("manifest_modified"),
-            "source_drift": list(report.get("drift", [])), "refused": list(report.get("refused", [])),
-            "manifest_error": report.get("error"), "hint": hint}
-
-
+# The source-drift BLOCKED payload is built once, in
+# phase2.source_rebaseline.source_drift_details, and shared with the Phase 2
+# readback the child-create writer uses; _read attaches it below.
 def _actor(actor: Mapping[str, Any] | None) -> dict[str, Any]:
     value = dict(actor or {})
     if not value.get("session_id"):
@@ -386,6 +372,13 @@ class GuardedMutationService:
             self._mark_recovery(exc)
             raise Phase3Error("BLOCKED", f"canonical readback failed; recovery required: {exc}") from exc
         except (OSError, ValueError, RuntimeError) as exc:
+            if isinstance(exc, Phase3Error) and exc.details.get("reason") == "SOURCE_DRIFT":
+                # The drift refusal was raised before anything was written and
+                # already names the files, both digests, and the guarded
+                # command that re-records them: it is an actionable refusal,
+                # not a recovery condition, so no recovery facts are left
+                # behind and the re-record can run at once.
+                raise
             if self._is_stale_index_error(exc) and self._is_drift_only():
                 # Routine drift: nothing was written and a guarded reindex
                 # repairs it, so no recovery facts are left behind.
