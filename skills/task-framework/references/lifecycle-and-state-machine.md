@@ -8,6 +8,8 @@ The lifecycle starts by resolving the authorized root/target and complete identi
 
 The named W operations and their current event bindings are: `bootstrap` → `CREATED`/bootstrap receipt; canonical `status` and `dispatch` → `DISPATCHED`; `accept` → `ACCEPTED`; `reopen` → `REOPENED`; `continue` → `CREATED` with continuation binding; `abandon` → `ABANDONED`; `execution-record` → `EXECUTION_RECORDED`; `review-record` → `REVIEW_RECORDED`; `revision-request` → `REVISION_REQUESTED`; `final-review` → `FINAL_REVIEW_RECORDED`; and `supersede` → `SUPERSEDED`. `reconcile` is protected delegation, not a `RECONCILE` runtime event: successful forwarding records the actual execution or review event/receipt, and failure is quarantined.
 
+When the everyday wording of these states is unclear, the suite-level glossary is authoritative: the section 「状态与变迁」 (states and transitions) of `docs/glossary.md` at the root of the personal suite repository `hermes-personal-suite`, which gives the meaning of each state and the state-machine transition diagram. Whenever the task state machine (execution states, events, transition rules) changes, the 「状态与变迁」 section of that glossary must be updated in the same change: both sides change together, never only one.
+
 ## Completion and review
 
 `completion-check` determines eligibility from verified contract/state and is read-only. Completion is not implicit success. `final-review` is an acceptance record bound to final artifact path, artifact digest, readback digest, scope, review receipt, and reviewer identity. An artifact not read back and bound to the receipt is not accepted.
