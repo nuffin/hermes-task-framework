@@ -94,6 +94,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("repair-dry-run"); p.add_argument("--plan", required=True); p.add_argument("--plan-digest", required=True)
     p = sub.add_parser("repair-apply"); p.add_argument("--plan", required=True); p.add_argument("--plan-digest", required=True); p.add_argument("--approval", required=True)
     p = sub.add_parser("reindex-apply"); p.add_argument("--plan", required=True); p.add_argument("--plan-digest", required=True); p.add_argument("--approval", required=True)
+    p = sub.add_parser("source-rebaseline"); p.add_argument("--apply", action="store_true"); p.add_argument("--plan"); p.add_argument("--plan-digest"); p.add_argument("--approval")
     for name in ("dispatch", "accept", "continue", "abandon", "reopen"):
         p = sub.add_parser(name); p.add_argument("--expected-epoch", type=int); p.add_argument("--result-id");
         if name in {"reopen", "continue"}: p.add_argument("--continues-from", required=True)
@@ -119,7 +120,7 @@ def main(argv: list[str] | None = None) -> int:
         actor_commands = {"bootstrap", "child-create", "status", "dispatch", "accept", "continue",
                           "abandon", "reopen", "execution-record", "review-record",
                           "reconcile", "revision-request", "final-review", "supersede",
-                          "repair-apply", "reindex-apply"}
+                          "repair-apply", "reindex-apply", "source-rebaseline"}
         actor_value = None
         if args.command in actor_commands:
             try:
@@ -148,6 +149,14 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "completion-check": result = invoke(service, "completion-check")
         elif args.command == "reindex":
             result = invoke(service, "reindex", mode=args.mode)
+        elif args.command == "source-rebaseline":
+            try:
+                plan = json.loads(Path(args.plan).read_text(encoding="utf-8")) if args.plan else None
+                approval = json.loads(Path(args.approval).read_text(encoding="utf-8")) if args.approval else None
+            except (OSError, json.JSONDecodeError, TypeError) as exc:
+                result = error_result("SCHEMA_INVALID", str(exc))
+            else:
+                result = invoke(service, "source-rebaseline", apply=args.apply, plan=plan, plan_digest=args.plan_digest, approval=approval, actor=actor_value)
         elif args.command == "status": result = invoke(service, "status", new_status=args.status, actor=actor_value, expected_epoch=args.expected_epoch, result_id=args.result_id, reason=args.reason)
         elif args.command in {"repair-check", "repair-fill-plan", "repair-dry-run", "repair-apply", "reindex-apply"}:
             try:

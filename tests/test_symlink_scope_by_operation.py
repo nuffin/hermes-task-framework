@@ -105,12 +105,16 @@ def test_child_create_succeeds_when_another_subtask_holds_a_non_input_link(tmp_p
     described = GuardedMutationService(root).describe()
     assert described["code"] == "OK"
     assert described["mutation_applied"] is False
-    # describe never read that link, so it reports none; the explicit listing names it.
+    # describe never read that link, so it reports none; the parent's explicit
+    # listing and audit do not cover the root-level ``subtasks`` tree either
+    # (every child is its own task root), so only that tree's own audit names it.
     assert described["symlinks"] == [] and described["symlink_question"] is None
-    assert {item["path"]: item["scope"] for item in list_task_links(root)} == {
-        "subtasks/existing-child/output/link.txt": SCOPE_OUTSIDE,
+    assert list_task_links(root) == [] and audit_task(root)["rejected"] == []
+    holder = root / "subtasks" / "existing-child"
+    assert {item["path"]: item["scope"] for item in list_task_links(holder)} == {
+        "output/link.txt": SCOPE_OUTSIDE,
     }
-    assert audit_task(root)["rejected"][0]["path"] == "subtasks/existing-child/output/link.txt"
+    assert audit_task(holder)["rejected"][0]["path"] == "output/link.txt"
 
 
 def test_write_through_a_link_that_leaves_the_task_is_refused_before_writing(tmp_path: Path):

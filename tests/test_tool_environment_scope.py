@@ -116,7 +116,9 @@ def test_links_outside_tool_environments_remain_visible_are_listed_and_audited(t
     "output/pack-env",
     "tools/pack-env",
     "input/pack-env",
-    "subtasks/child/output/pack-env",
+    # ``subtasks/<child>/...`` is not a case here any more: the root-level
+    # ``subtasks`` tree is pruned as a whole (see
+    # test_scan_scope_and_source_rebaseline.py), not exempted as an environment.
 ])
 def test_tool_environments_outside_runtime_gain_no_exemption_and_are_audited(tmp_path: Path, relative: str):
     root = bootstrapped(tmp_path)

@@ -1439,7 +1439,8 @@ def _is_repair_receipt(path: Path, root: Path) -> bool:
         return False
     return (len(relative.parts) == 3 and relative.parts[:2] == ("runtime", "receipts")
             and (relative.name.startswith("repair-") or relative.name.startswith("receipt-repair-")
-                 or relative.name.startswith("receipt-reindex-apply-")))
+                 or relative.name.startswith("receipt-reindex-apply-")
+                 or relative.name.startswith("receipt-source-rebaseline-")))
 
 
 def _validate_index_projection(root: Path, contract: Mapping[str, Any]) -> None:

@@ -19,9 +19,12 @@ from phase2.mutation import MutationRejected, MutationService, _refresh_index
 from phase2.repair import _canonical_snapshot, repair_apply as phase2_repair_apply, reindex as phase2_reindex
 from phase2.repair import _reindex_apply_guarded, _repair_apply_guarded
 from phase2.repair import repair_apply, repair_check, repair_dry_run, repair_fill_plan, reindex_query
+from phase2.source_rebaseline import source_rebaseline as phase2_source_rebaseline
+from phase2.source_rebaseline import NEXT_COMMAND as _SOURCE_REBASELINE_COMMAND, source_drift
 from phase2.runtime import (
     MetadataIntegrityError,
     PathSecurityError,
+    RuntimeIntegrityError,
     _INDEX_RECOVERY_CAPABILITY,
     _validated_step_briefs,
     _guarded_path,
@@ -61,12 +64,29 @@ def _snapshot_files(root: Path) -> dict[str, str]:
     if not root.exists():
         return {}
     values: dict[str, str] = {}
-    for path in iter_scoped_paths(root):
+    for path in iter_scoped_paths(root):  # the root-level subtasks tree is pruned: child tasks snapshot themselves
         if path.is_symlink():
             continue  # links are never read here; the readback lists only the links it touched
         if path.is_file() and ".runtime.lock" not in str(path):
             values[str(path.relative_to(root))] = content_digest(path.read_bytes())
     return values
+
+
+def _source_drift_details(report: Mapping[str, Any]) -> dict[str, Any]:
+    """Turn a refused canonical readback into an actionable BLOCKED payload."""
+    drifted = [item["path"] for item in report.get("drift", [])]
+    refused = [item["path"] for item in report.get("refused", [])]
+    if drifted:
+        hint = (f"run `{_SOURCE_REBASELINE_COMMAND}` on this task to list the drifted sources (dry run, writes nothing), then "
+                f"`{_SOURCE_REBASELINE_COMMAND} --apply` with the dry-run plan and an approval carrying its plan_digest to re-record them")
+    else:
+        hint = (f"`{_SOURCE_REBASELINE_COMMAND}` re-records step briefs only; "
+                + ("the contract drift must be resolved by its owner (restore the recorded bytes or use the guarded lifecycle)" if refused
+                   else "no re-recordable source differs, so the manifest itself must be inspected"))
+    return {"reason": "SOURCE_DRIFT", "command": _SOURCE_REBASELINE_COMMAND, "next_command": _SOURCE_REBASELINE_COMMAND,
+            "manifest_path": report.get("manifest_path"), "manifest_modified": report.get("manifest_modified"),
+            "source_drift": list(report.get("drift", [])), "refused": list(report.get("refused", [])),
+            "manifest_error": report.get("error"), "hint": hint}
 
 
 def _actor(actor: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -315,7 +335,14 @@ class GuardedMutationService:
         allow_stale_index = recovery_capability is _INDEX_RECOVERY_CAPABILITY
         if recovery_capability is not None and not allow_stale_index:
             raise Phase3Error("SCHEMA_INVALID", "invalid stale INDEX recovery capability")
-        return readback_runtime(self.root, allow_stale_index=allow_stale_index)
+        try:
+            return readback_runtime(self.root, allow_stale_index=allow_stale_index)
+        except RuntimeIntegrityError as exc:
+            if "canonical source drift" not in str(exc):
+                raise
+            # A drifted source is not a bare code: name the files, the recorded
+            # and current digests, and the guarded command that re-records them.
+            raise Phase3Error("BLOCKED", str(exc), details=_source_drift_details(source_drift(self.root))) from exc
 
     def _mark_recovery(self, error: BaseException) -> None:
         try:
@@ -1131,6 +1158,21 @@ class GuardedMutationService:
             )
         result = reindex_query(self.root)
         result.update({"command": "reindex", "mode": "Q", "exit_code": 0 if result.get("ok") else 1})
+        return result
+
+    def source_rebaseline(self, *, apply: bool = False, plan: Mapping[str, Any] | None = None,
+                          plan_digest: str | None = None, approval: Mapping[str, Any] | None = None,
+                          actor: Mapping[str, Any] | None = None,
+                          target: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Re-record drifted step briefs into the source manifest: dry run by default, apply only with an approved plan."""
+        spec = get_command("source-rebaseline")
+        _validate_target(self.root, target)
+        actor_value = self._identity(actor or {}) if apply else None
+        result = phase2_source_rebaseline(
+            self.root, apply=apply, plan=plan, plan_digest=plan_digest, approval=approval,
+            actor=actor_value, authorized_root=self.authorized_root,
+        )
+        result.setdefault("command", spec.name)
         return result
 
     def legacy_refusal(self, command: str, message: str | None = None) -> dict[str, Any]:

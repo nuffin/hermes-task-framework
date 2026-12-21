@@ -1,6 +1,7 @@
 """Explicit canonical task-tree scope rules."""
 from __future__ import annotations
 
+import json
 import os
 import stat
 from pathlib import Path
@@ -35,6 +36,28 @@ TOOL_ENVIRONMENT_DIR_NAMES = frozenset({"node_modules"})
 # planted marker cannot hide state, briefs, evidence, or receipts from the
 # manifest, INDEX, or readback checks.
 RUNTIME_CONTROL_DIR_NAMES = frozenset({"state", "steps", "evidence", "receipts"})
+
+# ``subtasks/`` directly below the task root holds child tasks.  Every child is
+# its own task root with its own traversal, manifest, INDEX, snapshot, and link
+# audit, so the parent's canonical scope stops at that one directory: it is not
+# traversed, read, digested, snapshotted, or symlink-checked from the parent.
+# Only the root-level directory of this name is pruned; the same name at a
+# deeper level is an ordinary directory and stays in scope.  The INDEX result is
+# unchanged because INDEX already listed no path with a ``subtasks`` component.
+ROOT_PRUNED_DIR_NAMES = frozenset({"subtasks"})
+
+# A task may declare directories directly below its ``runtime/`` as process
+# workspaces that take no part in the parent's traversal, digests, or
+# snapshots (checkout copies, drafts, scratch trees that are not tool
+# environments).  The declaration is the regular file
+# ``runtime/scan-exclusions.json``:
+# ``{"schema": "task-scan-exclusions", "version": "v1", "runtime_dirs": ["name", ...]}``.
+# Absent file means nothing is excluded and behaviour is unchanged.  A declared
+# directory is not protected: nothing below it is indexed, snapshotted,
+# repaired, or audited, so evidence must never live there.
+SCAN_EXCLUSIONS_PARENT_DIR = "runtime"
+SCAN_EXCLUSIONS_FILE = "scan-exclusions.json"
+SCAN_EXCLUSIONS_SCHEMA = "task-scan-exclusions"
 
 
 def relative_parts(path: Path, root: Path) -> tuple[str, ...]:
@@ -163,6 +186,38 @@ def _raise_path_security(message: str) -> NoReturn:
     raise PathSecurityError(message)
 
 
+def read_scan_exclusions(root: Path) -> frozenset[str]:
+    """Return the ``runtime/`` directory names the task declares out of scope.
+
+    An absent declaration is an empty set.  A malformed declaration, a name that
+    is not a plain directory name, or a framework-owned control name (``state``,
+    ``steps``, ``evidence``, ``receipts``) is refused: the declaration removes
+    directories from every integrity check, so it must be exact and can never
+    hide framework state.
+    """
+    path = root / SCAN_EXCLUSIONS_PARENT_DIR / SCAN_EXCLUSIONS_FILE
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return frozenset()
+    except OSError as exc:
+        _raise_path_security(f"unable to read scan exclusions declaration: {exc}")
+    try:
+        value = json.loads(raw)
+    except ValueError as exc:
+        _raise_path_security(f"invalid scan exclusions declaration: {exc}")
+    if not isinstance(value, dict) or value.get("schema") != SCAN_EXCLUSIONS_SCHEMA or value.get("version") != "v1":
+        _raise_path_security("scan exclusions declaration is not a v1 task-scan-exclusions document")
+    names = value.get("runtime_dirs")
+    if not isinstance(names, list) or any(
+        not isinstance(name, str) or not name or name in {".", ".."} or "/" in name or "\\" in name
+        or name in RUNTIME_CONTROL_DIR_NAMES or name == SCAN_EXCLUSIONS_FILE
+        for name in names
+    ):
+        _raise_path_security("scan exclusions runtime_dirs must list plain directory names below runtime/, never a framework control directory")
+    return frozenset(names)
+
+
 def _reject_symlinked_root_components(root: Path) -> Path:
     """Reject root aliases using raw component metadata before resolution."""
     raw = root.expanduser()
@@ -196,7 +251,9 @@ def iter_scoped_paths(root: Path) -> Iterable[Path]:
     symlinks therefore remain visible to the integrity checks (the per-operation
     write decision and the explicit ``symlink-check`` audit).
     Tool environments below ``runtime/`` are pruned the same way, so their
-    interpreter links are never yielded as canonical symlinks.
+    interpreter links are never yielded as canonical symlinks.  The root-level
+    ``subtasks`` directory (``ROOT_PRUNED_DIR_NAMES``) is pruned too: child
+    tasks are independent task roots and are never traversed from the parent.
     """
     yield from sorted(iter_scoped_paths_unsorted(root))
 
@@ -210,10 +267,18 @@ def iter_scoped_paths_unsorted(root: Path) -> Iterator[Path]:
     """
     raw_root = _reject_symlinked_root_components(root)
     root = raw_root.resolve(strict=True)
+    excluded_runtime_dirs = read_scan_exclusions(root)
+    runtime_dir = root / SCAN_EXCLUSIONS_PARENT_DIR
     for current, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        at_root = Path(current) == root
+        at_runtime = excluded_runtime_dirs and Path(current) == runtime_dir
         dirnames[:] = sorted(
             name for name in dirnames
-            if not _is_pruned_directory_name(name)
+            if not (at_root and name in ROOT_PRUNED_DIR_NAMES)
+            # A declared workspace is pruned only when it is a real directory;
+            # a link of that name stays in scope like any other link.
+            and not (at_runtime and name in excluded_runtime_dirs and _is_real_directory(Path(current) / name))
+            and not _is_pruned_directory_name(name)
             and not is_tool_environment_root(Path(current) / name, root)
         )
         entries = (Path(current) / name for name in (*dirnames, *sorted(filenames)))
@@ -224,7 +289,9 @@ __all__ = [
     "EXTERNAL_CHECKOUT_DIRS", "GIT_METADATA_DIR", "TRANSIENT_DIRECTORY_NAMES",
     "TRANSIENT_FILE_SUFFIXES", "TOOL_ENVIRONMENT_PARENT_DIR",
     "TOOL_ENVIRONMENT_MARKER_FILE", "TOOL_ENVIRONMENT_DIR_NAMES",
-    "RUNTIME_CONTROL_DIR_NAMES", "is_external_checkout_path", "is_git_metadata_path",
+    "RUNTIME_CONTROL_DIR_NAMES", "ROOT_PRUNED_DIR_NAMES", "SCAN_EXCLUSIONS_PARENT_DIR",
+    "SCAN_EXCLUSIONS_FILE", "SCAN_EXCLUSIONS_SCHEMA", "read_scan_exclusions",
+    "is_external_checkout_path", "is_git_metadata_path",
     "is_transient_path", "is_tool_environment_root", "is_tool_environment_path",
     "is_canonical_task_path", "iter_scoped_paths", "iter_scoped_paths_unsorted",
 ]
