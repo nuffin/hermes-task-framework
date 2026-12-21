@@ -444,12 +444,23 @@ def test_interrupted_apply_leaves_no_half_written_manifest(tmp_path, stage):
         assert [item["path"] for item in repair_plan["write_set"]] == ["INDEX"]
         bound = actor("repair")
         bound["task_root"] = str(root)
-        repaired = invoke(service, "repair-apply", plan=repair_plan, plan_digest=repair_plan["plan_digest"],
-                          approval={"approved": True, "plan_digest": repair_plan["plan_digest"], "actor_identity_digest": content_digest(bound),
-                                    "authorized_root": str(service.authorized_root), "scope": repair_plan["scope"]}, actor=bound)
-        assert repaired["code"] == "OK", repaired
+        # repair-apply never takes over this command's journal: it names the
+        # resume command and writes nothing (the journal stays open, no marker).
+        refused = invoke(service, "repair-apply", plan=repair_plan, plan_digest=repair_plan["plan_digest"],
+                         approval={"approved": True, "plan_digest": repair_plan["plan_digest"], "actor_identity_digest": content_digest(bound),
+                                   "authorized_root": str(service.authorized_root), "scope": repair_plan["scope"]}, actor=bound)
+        assert refused["code"] == "RECOVERY_REQUIRED", refused
+        assert f"source-rebaseline --apply --plan-digest {plan['plan_digest']}" in refused["message"]
+        assert json.loads((root / ".mutation-journal.json").read_text(encoding="utf-8"))["operation"] == "source-rebaseline"
+        assert not (root / "needs_recovery.json").exists()
+        # The same plan resumes: the manifest is already the new one, so the
+        # interrupted apply finishes from its journal instead of planning again.
+        resumed = apply_rebaseline(service, plan)
+        assert resumed["code"] == "OK", resumed
+        assert resumed["mutation_applied"] is True and resumed["resumed_from_phase"] == "prepared"
         assert invoke(service, "describe")["code"] == "OK"
         assert not (root / ".mutation-journal.json").exists()
+        assert len(list((root / "runtime" / "receipts").glob("receipt-source-rebaseline-*.json"))) == 1
 
 
 def test_open_recovery_facts_of_another_write_are_not_overwritten(tmp_path):

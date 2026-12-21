@@ -88,6 +88,32 @@ _MUTATION_JOURNAL = ".mutation-journal.json"
 _RECOVERY = "needs_recovery.json"
 _RECOVERY_HISTORY = ".mutation-recovery-history.jsonl"
 
+# Recovery-history lines written by the 2026-12-08 writer.  When the receipt of
+# a guarded apply collided with a same-named receipt, that writer preserved the
+# prior receipt bytes under stage ``receipt-collision`` before refusing.  The
+# current writer has no such stage, so without this table every strict readback
+# of such a task is refused at its first history line and no guarded writer
+# runs.  The table is closed like ``_LEGACY_REPAIR_OPERATIONS``: one stage,
+# one exact receipt-path shape (repair-apply / reindex-apply, 20 hex digits).
+# Every other check (schema, version, sequence, base64, raw and record digests,
+# unknown keys) applies to these lines unchanged; any other stage or path is
+# still refused.  Nothing is migrated and no history file is rewritten.
+_LEGACY_RECOVERY_HISTORY_STAGES: dict[str, str] = {
+    "receipt-collision": r"^runtime/receipts/receipt-(repair-apply|reindex-apply)-[0-9a-f]{20}\.json$",
+}
+_RECOVERY_HISTORY_ALLOWED_PATHS = frozenset({_RECOVERY, _MUTATION_JOURNAL})
+_RECOVERY_HISTORY_ALLOWED_STAGES = frozenset({"before-apply", "before-failure-marker", "before-failure-journal", "before-clear"})
+
+
+def _recovery_history_stage_path_ok(stage: Any, relative: Any) -> bool:
+    """Accept a current-writer stage with its two record paths, or one closed legacy pair."""
+    if not isinstance(stage, str) or not isinstance(relative, str):
+        return False
+    if stage in _RECOVERY_HISTORY_ALLOWED_STAGES:
+        return relative in _RECOVERY_HISTORY_ALLOWED_PATHS
+    pattern = _LEGACY_RECOVERY_HISTORY_STAGES.get(stage)
+    return pattern is not None and re.fullmatch(pattern, relative) is not None
+
 
 def _recovery_history_readback(root: Path) -> dict[str, Any]:
     """Read and validate the append-only recovery history as guarded evidence."""
@@ -101,8 +127,6 @@ def _recovery_history_readback(root: Path) -> dict[str, Any]:
     _guarded_path(path, root=root, allow_missing=False, require_regular=True)
     raw = path.read_bytes()
     entries: list[dict[str, Any]] = []
-    allowed_paths = {_RECOVERY, _MUTATION_JOURNAL}
-    allowed_stages = {"before-apply", "before-failure-marker", "before-failure-journal", "before-clear"}
     for number, line in enumerate(raw.splitlines(), 1):
         if not line.strip():
             raise RuntimeIntegrityError(f"blank recovery history line {number}")
@@ -120,7 +144,7 @@ def _recovery_history_readback(root: Path) -> dict[str, Any]:
             raise RuntimeIntegrityError(f"recovery history line {number} has an invalid version")
         if value["sequence"] != number or not isinstance(value["sequence"], int) or isinstance(value["sequence"], bool):
             raise RuntimeIntegrityError(f"recovery history sequence is not contiguous at line {number}")
-        if value["stage"] not in allowed_stages or value["path"] not in allowed_paths:
+        if not _recovery_history_stage_path_ok(value["stage"], value["path"]):
             raise RuntimeIntegrityError(f"recovery history line {number} has an invalid stage/path")
         if not isinstance(value["raw_base64"], str) or not isinstance(value["raw_digest"], str):
             raise RuntimeIntegrityError(f"recovery history line {number} has invalid raw evidence")

@@ -277,14 +277,21 @@ def _repair_receipt_stem(operation: str, source_digest: str) -> str:
     return f"receipt-{operation}-{source_digest[:20]}"
 
 
-def _plan_receipt_path(root: Path, operation: str, source_digest: str) -> str:
+def _plan_receipt_path(root: Path, operation: str, source_digest: str, *, attempt_id: str | None = None) -> str:
     """Pick the first free receipt path for this operation on this source event.
 
     One dispatch attempt may need more than one guarded reindex or repair
     (every ledger edit after a refresh makes INDEX stale again).  Each apply
     records its own receipt: the base name, then ``-2``, ``-3``, ... for later
-    applies.  Pre-attempt-id receipts keep the base name, which the readback's
-    legacy binding still requires; new receipts always carry the attempt id.
+    applies.  The suffix is derived from the receipts on disk, never from an
+    event: a task without a DISPATCHED event writes its receipts without an
+    attempt id, and its second apply takes ``-2`` like any other.
+
+    Pre-attempt-id receipts keep the base name, which the readback's legacy
+    binding still requires.  Such a receipt is recognized only when this apply
+    itself carries an attempt id (``attempt_id``): a receipt without one on a
+    task that has no dispatch attempt is an ordinary earlier apply's receipt
+    written by the current writer, not a legacy one to replay.
     """
     base = _repair_receipt_stem(operation, source_digest)
     first = root / "runtime" / "receipts" / f"{base}.json"
@@ -294,13 +301,14 @@ def _plan_receipt_path(root: Path, operation: str, source_digest: str) -> str:
     # A pre-attempt-id receipt under the base name is the interrupted apply
     # this plan resumes: keep the base name so the apply's replay check
     # reuses (or refuses) it instead of writing a second receipt.
-    try:
-        value = _read_json_object(first)
-        legacy = isinstance(value, Mapping) and "attempt_id" not in value
-    except (OSError, ValueError, TypeError):
-        legacy = False
-    if legacy:
-        return f"runtime/receipts/{base}.json"
+    if attempt_id is not None:
+        try:
+            value = _read_json_object(first)
+            legacy = isinstance(value, Mapping) and "attempt_id" not in value
+        except (OSError, ValueError, TypeError):
+            legacy = False
+        if legacy:
+            return f"runtime/receipts/{base}.json"
     candidate = f"{base}-2.json"
     suffix = 3
     while True:
@@ -539,9 +547,9 @@ def repair_fill_plan(
                     # when the triggering finding is recovery-only.
                     if not any(item["path"] == "INDEX" for item in actions):
                         actions.insert(0, _action(action="rebuild-index", path="INDEX", operation="update", owner="runtime-reducer", scope="canonical-index" if operation == "reindex-apply" else "task-root", expected_digest=current_index_digest))
-                    source_event, _ = _repair_receipt_source(snapshot)
+                    source_event, source_attempt = _repair_receipt_source(snapshot)
                     if source_event is not None:
-                        receipt_name = _plan_receipt_path(path, operation, content_digest(source_event))
+                        receipt_name = _plan_receipt_path(path, operation, content_digest(source_event), attempt_id=source_attempt)
                         system.append(_action(action="record-receipt", path=receipt_name, operation="create-or-replay", owner="repair-operation", scope="task-runtime", expected_digest=_digest_path(path, receipt_name)))
                     system.insert(0, _action(action="journal-transaction", path=_JOURNAL, operation="create-or-update", owner="mutation-recovery", scope="task-root", expected_digest=_digest_path(path, _JOURNAL)))
                     if not any(item["action"] == "clear-journal" for item in system):
@@ -697,6 +705,79 @@ def _preserve_recovery_record(root: Path, relative: str, *, stage: str) -> None:
         os.fsync(handle.fileno())
 
 
+def _record_apply_failure(
+    root: Path, journal_path: Path, journal_value: dict[str, Any], *,
+    operation: str, plan_digest: str | None, error: BaseException,
+) -> None:
+    """Write the durable fail-closed outcome of a failed guarded apply.
+
+    The recovery marker and the ``needs_recovery`` journal are the outcome;
+    preserving their prior bytes first is part of it, not a precondition.  A
+    preservation that itself fails (for example an unreadable recovery
+    history) is recorded verbatim in the marker's ``details.preserve_error``
+    and the marker and journal are written regardless, so a failed apply
+    never ends with nothing written.  This helper never raises: the caller
+    re-raises the apply's own exception.
+    """
+    failure: dict[str, Any] = {
+        "schema": "recovery", "version": "v1", "needs_recovery": True,
+        "error": str(error), "operation": operation, "plan_digest": plan_digest,
+    }
+    preserve_errors: list[str] = []
+    for relative, stage in ((_RECOVERY, "before-failure-marker"), (_JOURNAL, "before-failure-journal")):
+        try:
+            _preserve_recovery_record(root, relative, stage=stage)
+        except BaseException as exc:
+            preserve_errors.append(f"{relative} ({stage}): {type(exc).__name__}: {exc}")
+    if preserve_errors:
+        failure["details"] = {"preserve_error": "; ".join(preserve_errors)}
+    marker_errors: list[str] = []
+    try:
+        _atomic_write(root / _RECOVERY, canonicalize(failure) + "\n")
+    except BaseException as exc:
+        marker_errors.append(f"{_RECOVERY}: {type(exc).__name__}: {exc}")
+    journal_value["phase"] = "needs_recovery"
+    journal_value["error"] = str(error) + (f"; recovery marker could not be written ({'; '.join(marker_errors)})" if marker_errors else "")
+    try:
+        _atomic_write(journal_path, canonicalize(journal_value) + "\n")
+    except BaseException:
+        pass
+
+
+# The resume command of every guarded writer whose journal ``repair-apply`` and
+# ``reindex-apply`` may find open.  Closed: an operation outside it has no hint.
+_JOURNAL_RESUME_COMMANDS: dict[str, str] = {
+    "source-rebaseline": "source-rebaseline --apply --plan-digest {plan_digest} --approval <approval newly signed for that plan_digest>",
+}
+
+
+def _foreign_journal_refusal(root: Path) -> dict[str, Any] | None:
+    """Refuse a repair/reindex apply over another guarded writer's open journal.
+
+    Such a journal is that writer's own to finish: taking it over would write a
+    repair-kind receipt for a write it never made and lose the resume.  The
+    refusal names the resume command and writes nothing.
+    """
+    journal, _error = _recovery_value(root, _JOURNAL)
+    if journal is None:
+        return None
+    operation = journal.get("operation")
+    if not isinstance(operation, str) or not operation or operation in {"repair-apply", "reindex-apply"}:
+        return None
+    template = _JOURNAL_RESUME_COMMANDS.get(operation)
+    next_command = (template.format(plan_digest=journal.get("plan_digest")) if template is not None
+                    else f"finish the {operation} apply with its own command first")
+    return {
+        "ok": False, "code": "RECOVERY_REQUIRED", "mutation_applied": False, "readback": False, "write_set": [],
+        "message": (f"the open mutation journal belongs to `{operation}` (phase {journal.get('phase')}, "
+                    f"plan_digest {journal.get('plan_digest')}); repair-apply and reindex-apply never take over another "
+                    f"guarded write's journal; {next_command}; nothing was written"),
+        "journal": {"operation": operation, "phase": journal.get("phase"), "plan_digest": journal.get("plan_digest"),
+                    "root": journal.get("root")},
+        "next_command": next_command,
+    }
+
+
 def _apply_plan(
     root: Path,
     *,
@@ -735,6 +816,11 @@ def _apply_plan(
             raise RuntimeIntegrityError("reindex-apply write-set is broader than INDEX")
         _validate_root(root)
         with file_lock(root):
+            # Another guarded writer's open journal is that writer's to finish:
+            # refuse before any CAS check or write and name its resume command.
+            foreign = _foreign_journal_refusal(root)
+            if foreign is not None:
+                return foreign
             current_files = _files(root)
             current_root_digest = _root_digest(root, current_files)
             if current_root_digest != candidate["root_digest"]:
@@ -940,20 +1026,10 @@ def _apply_plan(
                 }
             except BaseException as exc:
                 # Never roll back canonical facts or delete evidence.  The
-                # marker and journal are the durable fail-closed outcome.
-                failure = {
-                    "schema": "recovery", "version": "v1", "needs_recovery": True,
-                    "error": str(exc), "operation": operation, "plan_digest": plan_digest,
-                }
-                try:
-                    _preserve_recovery_record(root, _RECOVERY, stage="before-failure-marker")
-                    _preserve_recovery_record(root, _JOURNAL, stage="before-failure-journal")
-                    _atomic_write(root / _RECOVERY, canonicalize(failure) + "\n")
-                    journal_value["phase"] = "needs_recovery"
-                    journal_value["error"] = str(exc)
-                    _atomic_write(journal_path, canonicalize(journal_value) + "\n")
-                except BaseException:
-                    pass
+                # marker and journal are the durable fail-closed outcome; a
+                # failed preservation is recorded in the marker, not allowed to
+                # keep it unwritten.
+                _record_apply_failure(root, journal_path, journal_value, operation=operation, plan_digest=plan_digest, error=exc)
                 raise
     except (OSError, RuntimeIntegrityError, ValueError, TypeError, KeyError) as exc:
         return {"ok": False, "code": "BLOCKED", "message": str(exc), "mutation_applied": False, "readback": False, "write_set": []}
