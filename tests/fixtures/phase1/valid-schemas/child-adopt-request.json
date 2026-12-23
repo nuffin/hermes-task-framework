@@ -1,0 +1,12 @@
+{
+  "schema": "child-adopt-request",
+  "version": "v1",
+  "request_id": "request-child-adopt",
+  "child_task_id": "child-fixture",
+  "reason": "update task placement",
+  "expected_child_epoch": 0,
+  "expected_child_revision": 1,
+  "target_parent_task_id": "new-parent",
+  "expected_target_parent_epoch": 0,
+  "expected_target_parent_revision": 2
+}

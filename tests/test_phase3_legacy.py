@@ -49,7 +49,11 @@ def test_legacy_manage_and_api_mutations_are_unified_noops(tmp_path, monkeypatch
     assert manage.cmd_reset(str(task)) is False
     assert manage.cmd_reindex() is False
     assert snapshot(task) == before
+    # task_api imports manage_task by its public name. An earlier module
+    # may have cached a different root before this test set the environment.
+    monkeypatch.setitem(sys.modules, "manage_task", manage)
     api = load(API, "phase3_api")
+    assert Path(api.manage_task.TASKS_ROOT) == tmp_path
     assert api.command_set_extension(str(task), "x", "k", "1")["mutation_applied"] is False
     assert api.command_reconcile(str(task), '{"result_id":"r1","status":"completed"}') ["mutation_applied"] is False
     assert snapshot(task) == before

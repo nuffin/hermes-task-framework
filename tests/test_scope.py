@@ -44,6 +44,39 @@ def test_transient_directories_are_pruned_before_symlinks_are_scanned(tmp_path: 
     )
 
 
+def test_only_runtime_scratch_and_lane_logs_are_volatile(tmp_path):
+    from test_guarded_repair_apply import make_service
+    from phase2.repair import repair_check
+
+    root = tmp_path / "task"
+    make_service(root)
+    for name in ("runtime/scratch/job/report.txt", "runtime/lanes/one/lane.log", "tmp/trace.log"):
+        file = root / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("volatile")
+        assert name not in scoped_names(root)
+    assert repair_check(root)["valid"]
+    readback_runtime(root)
+    for name in ("runtime/lanes/one/evidence.json", "runtime/evidence/lane.log",
+                 "output/scratch/log.txt", "runtime/steps/one/LOG.md"):
+        file = root / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("durable")
+        assert name in scoped_names(root)
+    assert not repair_check(root)["valid"]
+
+
+def test_lane_log_alias_remains_visible_to_explicit_link_audit(tmp_path):
+    root = tmp_path / "task"
+    log = root / "runtime/lanes/live/lane.log"
+    log.parent.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.write_text("outside")
+    log.symlink_to(outside)
+    assert "runtime/lanes/live/lane.log" in scoped_names(root)
+    assert inspect_task(root)["rejected"][0]["path"] == "runtime/lanes/live/lane.log"
+
+
 def test_transient_file_suffixes_are_ignored(tmp_path: Path):
     root = tmp_path / "task"
     root.mkdir()

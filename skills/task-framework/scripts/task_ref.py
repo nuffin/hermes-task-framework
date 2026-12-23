@@ -3,8 +3,12 @@
 Usage:
     from task_ref import resolve_ref, check_cycles, create_task_meta
 """
-import os, glob, json, secrets, datetime, re, sys, subprocess, shutil
+import os, json, secrets, datetime, re, sys, subprocess, shutil
 from pathlib import Path
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from task_discovery import hash_index, lookup
 
 
 # ── config resolution (shared with manage_task.py) ──
@@ -71,15 +75,11 @@ def resolve_ref(ref_str):
     parts = ref_str[4:].split('/', 1)
     hash_id = parts[0]
     output_name = parts[1] if len(parts) > 1 else None
-    candidates = sorted(Path(TASKS_ROOT).glob(f'*{hash_id}*'))
-    task_dir = next((p for p in candidates if p.is_dir() and not p.is_symlink()), None)
+    root_dir = Path(TASKS_ROOT)
+    task_dir = lookup(hash_index(root_dir), hash_id, root_dir)
     if task_dir is None:
         raise FileNotFoundError(f'Task with hash {hash_id} not found in {TASKS_ROOT}')
-    meta_path = task_dir / '.hermes-task.json'
-    if not meta_path.is_file():
-        raise FileNotFoundError(f'.hermes-task.json not found in {task_dir}')
-    with meta_path.open(encoding='utf-8') as f:
-        meta = json.load(f)
+    meta = _metadata(task_dir, hash_id)
     if output_name:
         if output_name not in meta.get('outputs', {}):
             raise KeyError(f'Output "{output_name}" not declared in {task_dir}/.hermes-task.json. '
@@ -93,22 +93,53 @@ def resolve_ref(ref_str):
         return str(output)
     return str(task_dir)
 
+def _metadata(task_dir, key):
+    path = task_dir / '.hermes-task.json'
+    if path.is_symlink():
+        raise ValueError(f'unsafe metadata link in {task_dir}')
+    if not path.exists():
+        # Guarded child-create does not require the legacy projection.
+        contract = task_dir / 'task-contract.yaml'
+        if not contract.is_symlink() and contract.is_file():
+            return {}
+        raise FileNotFoundError(f'.hermes-task.json not found in {task_dir}')
+    if not path.is_file():
+        raise ValueError(f'invalid task metadata in {task_dir}')
+    meta = json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(meta, dict) or meta.get('hash', key) != key:
+        raise ValueError(f'task hash mismatch in {task_dir}')
+    return meta
+
+
 def check_cycles(meta):
-    """Walk dependency graph, raise ValueError on cycles."""
-    seen = [meta['hash']]
-    stack = list(meta.get('dependencies', []))
+    """Only a back edge into the active path is a cycle, not a shared dependency."""
+    root = Path(TASKS_ROOT)
+    index = hash_index(root)
+    active = {meta['hash']: None}
+    done = set()
+    stack = [(meta['hash'], iter(meta.get('dependencies', [])))]
     while stack:
-        h = stack.pop()
-        if h in seen:
-            raise ValueError(f'Cycle detected: {h} already in path {" → ".join(seen)}')
-        seen.append(h)
-        matches = glob.glob(os.path.join(TASKS_ROOT, f'*{h}*'))
-        if matches:
-            dep_meta_path = os.path.join(matches[0], '.hermes-task.json')
-            if os.path.exists(dep_meta_path):
-                dep_meta = json.load(open(dep_meta_path))
-                stack.extend(dep_meta.get('dependencies', []))
+        current, children = stack[-1]
+        try:
+            key = next(children)
+        except StopIteration:
+            done.add(current)
+            del active[current]
+            stack.pop()
+            continue
+        if not isinstance(key, str):
+            raise ValueError('invalid dependency hash')
+        if key in active:
+            raise ValueError('Cycle detected: ' + ' → '.join([*active, key]))
+        if key in done:
+            continue
+        task_dir = lookup(index, key, root)
+        if task_dir is not None:
+            dependency = _metadata(task_dir, key)
+            active[key] = None
+            stack.append((key, iter(dependency.get('dependencies', []))))
     return True
+
 
 def create_task_meta(task_dir, name, dependencies=None, related=None, supersedes=None, board="default"):
     """Create .hermes-task.json in a task directory. Returns the hash.

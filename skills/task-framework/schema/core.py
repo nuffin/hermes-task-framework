@@ -113,7 +113,7 @@ WORK_TYPE_BRIEF_ROLES = {
 RECEIPT_KINDS = (
     "bootstrap", "draft", "review", "execution", "completion",
     "repair", "handoff", "recovery", "dispatch", "revision-request",
-    "final-review", "supersede", "child-create",
+    "final-review", "supersede", "child-create", "reparent", "child-attach", "child-detach", "subtree-relocate",
 )
 
 
@@ -169,26 +169,32 @@ def _task(data: Mapping[str, Any]) -> None:
                                    or isinstance(handoff[key], bool)
                                    or handoff[key] < 0):
                 raise ValidationError(f"handoff.{key} must be a non-negative integer")
-    binding = ("parent_task_id", "parent_root_relpath", "parent_link_id",
-               "parent_epoch", "parent_revision", "depth")
-    present = [key for key in binding if key in data]
-    if present and set(present) not in ({"parent_task_id"}, set(binding)):
+    present = _BINDING_FIELDS.intersection(data)
+    if present and present not in ({"parent_task_id"}, _BINDING_FIELDS):
         raise ValidationError("child binding fields must be supplied together")
-    if set(present) == set(binding):
-        if data["parent_task_id"] == data["task_id"]:
-            raise ValidationError("child parent_task_id must differ from task_id")
-        if not isinstance(data["parent_root_relpath"], str) or not data["parent_root_relpath"]:
-            raise ValidationError("parent_root_relpath must be non-blank")
-        relpath = data["parent_root_relpath"]
-        if relpath.startswith("/") or "\\" in relpath or "\x00" in relpath or any(part in {".", ".."} for part in relpath.split("/")):
-            raise ValidationError("parent_root_relpath must be a safe relative POSIX path")
-        if not isinstance(data["parent_link_id"], str) or not data["parent_link_id"]:
-            raise ValidationError("parent_link_id must be non-blank")
-        for key in ("parent_epoch", "parent_revision", "depth"):
-            if isinstance(data[key], bool) or not isinstance(data[key], int) or data[key] < 0:
-                raise ValidationError(f"{key} must be a non-negative integer")
-        if data["depth"] < 1:
-            raise ValidationError("child depth must be at least one")
+    if present == _BINDING_FIELDS:
+        _check_binding(data, data["task_id"])
+
+
+_BINDING_FIELDS = {"parent_task_id", "parent_root_relpath", "parent_link_id",
+                   "parent_epoch", "parent_revision", "depth"}
+
+
+def _check_binding(data: Mapping[str, Any], task_id: str) -> None:
+    if data["parent_task_id"] == task_id:
+        raise ValidationError("child parent_task_id must differ from task_id")
+    if not isinstance(data["parent_root_relpath"], str) or not data["parent_root_relpath"]:
+        raise ValidationError("parent_root_relpath must be non-blank")
+    relpath = data["parent_root_relpath"]
+    if relpath.startswith("/") or "\\" in relpath or "\x00" in relpath or any(part in {".", ".."} for part in relpath.split("/")):
+        raise ValidationError("parent_root_relpath must be a safe relative POSIX path")
+    if not isinstance(data["parent_link_id"], str) or not data["parent_link_id"]:
+        raise ValidationError("parent_link_id must be non-blank")
+    for key in ("parent_epoch", "parent_revision", "depth"):
+        if isinstance(data[key], bool) or not isinstance(data[key], int) or data[key] < 0:
+            raise ValidationError(f"{key} must be a non-negative integer")
+    if data["depth"] < 1:
+        raise ValidationError("child depth must be at least one")
 
 
 def _nonblank(value: Any, field: str) -> None:
@@ -211,6 +217,21 @@ def _depth_confirmation(data: Mapping[str, Any]) -> None:
     for key in ("parent_epoch", "parent_revision", "confirmed_depth"):
         if isinstance(data.get(key), bool) or not isinstance(data.get(key), int) or data[key] < 0:
             raise ValidationError(f"{key} must be a non-negative integer")
+
+
+def _reparent_request(data: Mapping[str, Any]) -> None:
+    """Validate only caller facts; the locked service supplies placement and bindings."""
+    _nonblank(data["reason"], "reason")
+    if "depth_confirmation" in data:
+        _depth_confirmation(data["depth_confirmation"])
+    for key, value in data.items():
+        if key.endswith("_id"):
+            _nonblank(value, key)
+            if value in {".", ".."} or any(ch in value for ch in ("/", "\\", "\x00")):
+                raise ValidationError(f"{key} must be an identifier, not a path")
+        elif key.startswith("expected_") or key == "subtree_confirmation":
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValidationError(f"{key} must be a non-negative integer")
 
 
 def _child_create_request(data: Mapping[str, Any]) -> None:
@@ -257,9 +278,137 @@ def _child_create_request(data: Mapping[str, Any]) -> None:
         _depth_confirmation(marker)
 
 
-def _child_created_event(data: Mapping[str, Any]) -> None:
-    if data.get("event_type") != "CHILD_CREATED":
+def _task_location(path: Any) -> list[str]:
+    _nonblank(path, "root_relpath")
+    parts = path.split("/")
+    if ("\\" in path or "\x00" in path or any(p in {"", ".", ".."} for p in parts)
+            or len(parts) % 2 != 1 or any(p != "subtasks" for p in parts[1::2])):
+        raise ValidationError("invalid task location in REPARENTED")
+    return parts
+
+
+def _history_endpoint(payload, side, point, task_id, attached):
+    edge = payload[side + "_binding"]
+    endpoint = payload[point]
+    if not isinstance(edge, dict) or set(edge) != (_BINDING_FIELDS if attached else set()):
+        raise ValidationError(f"REPARENTED {side}_binding does not match operation")
+    if not isinstance(endpoint, dict) or set(endpoint) != {"parent_task_id", "root_relpath"}:
+        raise ValidationError(f"REPARENTED {point} must identify a parent and task location")
+    parts = _task_location(endpoint["root_relpath"])
+    if attached:
+        _nonblank(edge["parent_task_id"], "parent_task_id")
+        _nonblank(edge["parent_link_id"], "parent_link_id")
+        _check_binding(edge, task_id)
+    if (endpoint["parent_task_id"] != edge.get("parent_task_id")
+            or payload[side + "_parent_link_id"] != edge.get("parent_link_id")
+            or len(parts) != 2 * edge.get("depth", 0) + 1
+            or "/".join(parts[:-2]) != edge.get("parent_root_relpath", "")):
+        raise ValidationError(f"REPARENTED {point} contradicts {side}_binding")
+    return endpoint["root_relpath"]
+
+
+def _reparented_event(data: Mapping[str, Any]) -> None:
+    payload = data["payload"]
+    required = {"operation", "request_id", "reason", "from", "to", "old_parent_link_id",
+                "new_parent_link_id", "old_binding", "new_binding", "subtree"}
+    if set(payload) != required or "step_id" in data or "attempt_id" in data:
+        raise ValidationError("REPARENTED must be a task-level event with exact payload keys")
+    operation = payload["operation"]
+    if operation not in ("child-adopt", "child-move", "child-promote"):
+        raise ValidationError("invalid REPARENTED operation")
+    _reparent_request({"request_id": payload["request_id"], "child_task_id": data["task_id"],
+                       "reason": payload["reason"]})
+    source = _history_endpoint(payload, "old", "from", data["task_id"], operation != "child-adopt")
+    target = _history_endpoint(payload, "new", "to", data["task_id"], operation != "child-promote")
+    actor = data.get("actor")
+    if not actor or data.get("identity") != actor:
+        raise ValidationError("REPARENTED requires matching actor and identity")
+    _nonblank(actor.get("session_id"), "actor.session_id")
+    if payload["new_binding"]:
+        identity = {"operation": operation, "request_id": payload["request_id"],
+                    "child_task_id": data["task_id"], "parent_task_id": payload["to"]["parent_task_id"]}
+        if (payload["new_parent_link_id"] != "child-link-" + canonical_digest(identity)[:24]
+                or payload["new_parent_link_id"] == payload["old_parent_link_id"]):
+            raise ValidationError("REPARENTED must bind a fresh link to the request")
+    subtree = payload["subtree"]
+    if (not isinstance(subtree, dict) or set(subtree) != {"count", "descendants"}
+            or not isinstance(subtree["descendants"], list) or type(subtree["count"]) is not int
+            or subtree["count"] != len(subtree["descendants"])):
+        raise ValidationError("invalid REPARENTED subtree inventory")
+    seen_ids = {data["task_id"]}
+    seen_paths = set()
+    for item in subtree["descendants"]:
+        if not isinstance(item, dict) or set(item) != {"task_id", "old_root_relpath", "new_root_relpath"}:
+            raise ValidationError("invalid REPARENTED descendant")
+        _nonblank(item["task_id"], "descendant.task_id")
+        old = item["old_root_relpath"]
+        _task_location(old)
+        if (not old.startswith(source + "/subtasks/") or item["new_root_relpath"] != target + old[len(source):]
+                or old in seen_paths or item["task_id"] in seen_ids):
+            raise ValidationError("inconsistent REPARENTED descendant")
+        seen_paths.add(old)
+        seen_ids.add(item["task_id"])
+
+
+def _placement_event(data):
+    body = data["payload"]
+    kind = data["event_type"]
+    if not data.get("actor") or data.get("actor") != data.get("identity") or {"step_id", "attempt_id"} & data.keys():
+        raise ValidationError("invalid placement identity")
+    _nonblank(data["actor"].get("session_id"), "actor.session_id")
+    common = {"operation", "request_id", "reason", "moving_task_id"}
+    if not common <= body.keys() or body["operation"] not in ("child-adopt", "child-move", "child-promote", "task-relocate"):
+        raise ValidationError("invalid placement operation")
+    _reparent_request({key: body[key] for key in common})
+    if kind == "SUBTREE_RELOCATED":
+        if set(body) != common | {"old_binding", "new_binding", "old_root_relpath", "new_root_relpath"}:
+            raise ValidationError("invalid relocation payload")
+        top = body["moving_task_id"] == data["task_id"]
+        if top and body["operation"] != "task-relocate":
+            raise ValidationError("top-level relocation cannot change parent")
+        for side in ("old", "new"):
+            edge = body[side + "_binding"]
+            parts = _task_location(body[side + "_root_relpath"])
+            if not isinstance(edge, dict) or set(edge) != (set() if top else _BINDING_FIELDS):
+                raise ValidationError("invalid relocation binding")
+            if not top:
+                _check_binding(edge, data["task_id"])
+            if len(parts) != 2 * edge.get("depth", 0) + 1 or "/".join(parts[:-2]) != edge.get("parent_root_relpath", ""):
+                raise ValidationError("inconsistent relocation depth or parent")
+        if any(body["old_binding"].get(k) != body["new_binding"].get(k)
+               for k in _BINDING_FIELDS - {"depth", "parent_root_relpath"}):
+            raise ValidationError("relocation cannot change an existing edge")
         return
+    attaching = kind == "CHILD_ATTACHED"
+    if (set(body) != common | {"parent", "child", "parent_link_id", "child_event_digest"}
+            or body["operation"] not in ("child-move", "child-adopt" if attaching else "child-promote")):
+        raise ValidationError("invalid change of edge")
+    parent, child = body["parent"], body["child"]
+    if (not isinstance(parent, dict) or not isinstance(child, dict)
+            or set(parent) != {"task_id", "root_relpath", "epoch", "revision_before", "revision_after"}
+            or set(child) != {"task_id", "root_relpath", "depth"}
+            or child["task_id"] != body["moving_task_id"] or child["task_id"] == data["task_id"]
+            or parent["task_id"] != data["task_id"] or parent["epoch"] != data["epoch"]
+            or any(type(parent[k]) is not int or parent[k] < 0 for k in ("epoch", "revision_before", "revision_after"))
+            or parent["revision_after"] != parent["revision_before"] + 1
+            or type(child["depth"]) is not int or len(_task_location(child["root_relpath"])) != 2 * child["depth"] + 1
+            or _task_location(child["root_relpath"])[:-2] != _task_location(parent["root_relpath"])):
+        raise ValidationError("invalid placement edge or CAS")
+    _nonblank(body["parent_link_id"], "parent_link_id")
+    if not isinstance(body["child_event_digest"], str) or len(body["child_event_digest"]) != 64:
+        raise ValidationError("invalid child event digest")
+
+
+def _runtime_event(data: Mapping[str, Any]) -> None:
+    if data["event_type"] in {"CHILD_ATTACHED", "CHILD_DETACHED", "SUBTREE_RELOCATED"}:
+        return _placement_event(data)
+    if data["event_type"] == "REPARENTED":
+        _reparented_event(data)
+    elif data["event_type"] == "CHILD_CREATED":
+        _child_created_event(data)
+
+
+def _child_created_event(data: Mapping[str, Any]) -> None:
     payload = data.get("payload")
     if not isinstance(payload, dict):
         raise ValidationError("CHILD_CREATED payload must be an object")
@@ -446,6 +595,10 @@ def _path(data: Mapping[str, Any]) -> None:
 
 def _typed_target(data: Mapping[str, Any]) -> None:
     _path(data)
+    if data.get("operation") == "reparent" and (
+            data.get("target_type") != "directory" or data.get("capability") != "task.write"
+            or data.get("scope") != "task-subtasks" or not data.get("path", "").startswith("/")):
+        raise ValidationError("reparent requires an absolute task-subtasks directory and task.write")
     if data.get("target_type") == "file" and not data.get("path", "").startswith("/"):
         raise ValidationError("file target path must be absolute")
 
@@ -549,11 +702,11 @@ def _definitions() -> tuple[SchemaDefinition, ...]:
     }, ("task_id", "epoch", "execution_state", "acceptance_state")), _state_pair))
     defs.append(SchemaDefinition("runtime-event", "v1", _common({
         "event_id": _ID, "task_id": _ID, "step_id": _ID, "epoch": _field("integer"),
-        "event_type": _field("string", enum=("CREATED", "CHILD_CREATED", "DISPATCHED", "ACCEPTED", "EXECUTION_RECORDED", "REVIEW_RECORDED", "REVISION_REQUESTED", "FINAL_REVIEW_RECORDED", "BLOCKED", "REOPENED", "CONTINUED", "ABANDONED", "SUPERSEDED", "RECOVERY")),
+        "event_type": _field("string", enum=("CREATED", "CHILD_CREATED", "REPARENTED", "CHILD_ATTACHED", "CHILD_DETACHED", "SUBTREE_RELOCATED", "DISPATCHED", "ACCEPTED", "EXECUTION_RECORDED", "REVIEW_RECORDED", "REVISION_REQUESTED", "FINAL_REVIEW_RECORDED", "BLOCKED", "REOPENED", "CONTINUED", "ABANDONED", "SUPERSEDED", "RECOVERY")),
         "occurred_at": _TEXT, "actor": _field("object"), "payload": _field("object"),
         "source_digest": _DIGEST, "attempt_id": _ID, "identity": _field("object"),
         "evidence": _arr(_any()),
-    }, ("event_id", "task_id", "epoch", "event_type", "occurred_at", "payload", "source_digest")), _child_created_event))
+    }, ("event_id", "task_id", "epoch", "event_type", "occurred_at", "payload", "source_digest")), _runtime_event))
     defs.append(SchemaDefinition("receipt", "v1", _common({
         "receipt_id": _ID, "task_id": _ID, "step_id": _ID, "epoch": _field("integer"),
         "kind": _field("string", enum=RECEIPT_KINDS),
@@ -568,6 +721,23 @@ def _definitions() -> tuple[SchemaDefinition, ...]:
         "depth_confirmation": _field("object", nullable=True),
     }, ("request_id", "parent_task_id", "expected_parent_epoch", "expected_parent_revision",
         "child_contract", "child_step_briefs")), _child_create_request))
+    for operation in ("child-adopt", "child-move", "child-promote", "task-relocate"):
+        fields = {
+            "request_id": _ID, "child_task_id": _ID, "reason": _TEXT,
+            "expected_child_epoch": _field("integer"), "expected_child_revision": _field("integer"),
+        }
+        if operation in ("child-move", "child-promote"):
+            fields.update(expected_source_parent_epoch=_field("integer"),
+                          expected_source_parent_revision=_field("integer"))
+        if operation in ("child-adopt", "child-move"):
+            fields.update(target_parent_task_id=_ID, expected_target_parent_epoch=_field("integer"),
+                          expected_target_parent_revision=_field("integer"))
+        required = tuple(fields)
+        fields["subtree_confirmation"] = _field("integer")
+        if operation in ("child-adopt", "child-move"):
+            fields["depth_confirmation"] = _field("object")
+        defs.append(SchemaDefinition(f"{operation}-request", "v1", _common(fields, required),
+                                     _reparent_request))
     defs.append(SchemaDefinition("evidence", "v1", _common({
         "evidence_id": _ID, "task_id": _ID, "step_id": _ID, "epoch": _field("integer"),
         "kind": _field("string", enum=("artifact", "readback", "test", "review", "command")),
@@ -577,7 +747,7 @@ def _definitions() -> tuple[SchemaDefinition, ...]:
     }, ("evidence_id", "task_id", "epoch", "kind", "path", "digest", "readback_digest")), _path))
     defs.append(SchemaDefinition("typed-target", "v1", _common({
         "target_type": _field("string", enum=("file", "directory", "task", "step", "external")),
-        "path": _field("string"), "operation": _field("string", enum=("read", "create", "update", "append", "delete")),
+        "path": _field("string"), "operation": _field("string", enum=("read", "create", "update", "append", "delete", "reparent")),
         "capability": _TEXT, "scope": _field("string"), "canonicalization": _TEXT,
     }, ("target_type", "path", "operation")), _typed_target))
     defs.append(SchemaDefinition("yolo-dispatch", "v1", _common({

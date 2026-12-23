@@ -14,8 +14,8 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from phase2.contracts import exit_code_for
-from phase2.mutation import MutationRejected, MutationService, _refresh_index
+from phase2.contracts import EXIT_DOMAIN, exit_code_for
+from phase2.mutation import EventCommittedError, MutationRejected, MutationService, _refresh_index
 from phase2.repair import _canonical_snapshot, repair_apply as phase2_repair_apply, reindex as phase2_reindex
 from phase2.repair import _reindex_apply_guarded, _repair_apply_guarded
 from phase2.repair import repair_apply, repair_check, repair_dry_run, repair_fill_plan, reindex_query
@@ -387,10 +387,12 @@ class GuardedMutationService:
             raise Phase3Error("BLOCKED", f"canonical readback failed; recovery required: {exc}") from exc
 
     def _result(self, command: str, before: dict[str, str], value: Mapping[str, Any], *, mutation: bool) -> dict[str, Any]:
-        post = _snapshot_files(self.root)
         result = copy.deepcopy(dict(value))
-        if mutation:
+        if not mutation:
+            post = _snapshot_files(self.root)
+        else:
             try:
+                post = _snapshot_files(self.root)
                 readback = self._read()
                 event = result.get("event")
                 receipt = result.get("receipt")
@@ -409,12 +411,12 @@ class GuardedMutationService:
                     raise Phase3Error("BLOCKED", "receipt is not bound to the canonical event")
                 if stored.get("readback_digest") != stored.get("digest"):
                     raise Phase3Error("BLOCKED", "receipt readback digest is invalid")
-            except Phase3Error as exc:
-                self._mark_recovery(exc)
-                raise
-            except (OSError, RuntimeError, ValueError, KeyError) as exc:
-                self._mark_recovery(exc)
-                raise Phase3Error("BLOCKED", f"mutation readback failed; recovery required: {exc}") from exc
+            except (Phase3Error, OSError, RuntimeError, ValueError, KeyError) as exc:
+                try:
+                    self._mark_recovery(exc)
+                except Phase3Error as marker_error:
+                    raise EventCommittedError(f"{exc}; {marker_error}") from exc
+                raise EventCommittedError(f"mutation readback failed: {exc}") from exc
         result.update({"command": command, "pre_digest": content_digest(before), "post_digest": content_digest(post), "mutation_applied": mutation, "readback": True})
         # Links this operation really crossed: the ones the writes went through
         # (recorded by _atomic_write), not a census of the task tree.
@@ -504,8 +506,53 @@ class GuardedMutationService:
         # Query status is data-only: it never acquires a writer lock or creates
         # artifacts, but an ineligible result must still return a non-zero
         # status so shell callers cannot mistake it for completion.
-        result.update({"command": "completion-check", "mode": "Q", "exit_code": 0 if result["eligible"] else 11, "readback": True, "mutation_applied": False})
+        result.update({"command": "completion-check", "mode": "Q", "exit_code": 0 if result["eligible"] else EXIT_DOMAIN, "readback": True, "mutation_applied": False})
         return result
+
+    def child_adopt(self, request, *, actor, target_authorized_root=None, target_parent=None):
+        from phase2.placement import place
+        return place(self, "child-adopt", request, self._identity(actor),
+                     target_authorized_root=target_authorized_root, target_parent=target_parent)
+
+    def child_move(self, request, *, actor, target_authorized_root=None, target_parent=None):
+        from phase2.placement import place
+        return place(self, "child-move", request, self._identity(actor),
+                     target_authorized_root=target_authorized_root, target_parent=target_parent)
+
+    def child_promote(self, request, *, actor, target_authorized_root=None, target_parent=None):
+        from phase2.placement import place
+        return place(self, "child-promote", request, self._identity(actor),
+                     target_authorized_root=target_authorized_root, target_parent=target_parent)
+
+    def task_relocate(self, request, *, actor, target_authorized_root=None, target_parent=None):
+        from phase2.placement import place
+        return place(self, "task-relocate", request, self._identity(actor),
+                     target_authorized_root=target_authorized_root, target_parent=target_parent)
+
+    def reference_migration_plan(self, **kwargs):
+        from phase2.placement_references import preview
+        return preview(self, **kwargs)
+
+    def reference_migrate(self, **kwargs):
+        from phase2.placement_references import apply
+        return apply(self, **kwargs)
+
+    def reparent_recovery_plan(self, **kwargs):
+        from phase2.placement_recovery import preview
+        return preview(self, **kwargs)
+
+    def reparent_resume(self, **kwargs):
+        from phase2.placement_recovery import recover
+        return recover(self, "reparent-resume", **kwargs)
+
+    def reparent_rollback(self, **kwargs):
+        from phase2.placement_recovery import recover
+        return recover(self, "reparent-rollback", **kwargs)
+
+    def reparent_check(self, request, *, target_authorized_root=None, target_parent=None):
+        from phase2.reparent import reparent_check
+        return reparent_check(self.root, self.authorized_root, request,
+                              target_authorized_root=target_authorized_root, target_parent=target_parent)
 
     def describe(self) -> dict[str, Any]:
         snapshot = self._read()
@@ -1114,7 +1161,7 @@ class GuardedMutationService:
             authorized_root=self.authorized_root,
         )
 
-    def repair(self, mode: str, *, plan: Mapping[str, Any] | None = None, plan_digest: str | None = None, approval: Mapping[str, Any] | None = None, actor: Mapping[str, Any] | None = None, target: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    def repair(self, mode: str, *, operation: str = "repair-apply", plan: Mapping[str, Any] | None = None, plan_digest: str | None = None, approval: Mapping[str, Any] | None = None, actor: Mapping[str, Any] | None = None, target: Mapping[str, Any] | None = None) -> dict[str, Any]:
         def finish(value: Mapping[str, Any], command: str, mode_name: str) -> dict[str, Any]:
             result = dict(value)
             if result.get("ok") is False and result.get("code") != "OK":
@@ -1131,10 +1178,20 @@ class GuardedMutationService:
             report = repair_check(self.root)
             return finish(report, "repair --check", "Q")
         if mode == "fill-plan":
-            return finish(repair_fill_plan(self.root, authorized_root=self.authorized_root), "repair --fill-plan", "Q")
+            if operation not in ("repair-apply", "reindex-apply"):
+                raise Phase3Error("SCHEMA_INVALID", "unknown repair plan operation")
+            value = repair_fill_plan(self.root, authorized_root=self.authorized_root, operation=operation)
+            if value.get("ok") is False:
+                return finish(value, "repair --fill-plan", "Q")
+            # The plan itself is the wire payload. A query envelope would invalidate its digest.
+            return value
         if mode == "dry-run":
             if plan is None or plan_digest is None:
                 raise Phase3Error("SCHEMA_INVALID", "dry-run requires plan and plan_digest")
+            if not isinstance(plan, Mapping):
+                raise Phase3Error("SCHEMA_INVALID", "dry-run requires a plan object")
+            if plan.get("authorized_root") != str(self.authorized_root):
+                raise Phase3Error("TARGET_NOT_AUTHORIZED", "plan authorization root differs from service root")
             return finish(repair_dry_run(self.root, plan, plan_digest), "repair --dry-run", "Q")
         if mode == "apply":
             return self.repair_apply(
@@ -1184,6 +1241,9 @@ def invoke(service: GuardedMutationService, command: str, **kwargs: Any) -> dict
             kwargs["mode"] = command.removeprefix("repair-")
         result = method(**kwargs)
         return result
+    except EventCommittedError as exc:
+        return error_result("RECOVERY_REQUIRED", f"event appended; recover before retry: {exc}",
+                            mutation_applied=True, details={"event_appended": True, "command": command})
     except Phase3Error as exc:
         return error_result(exc.code, str(exc), mutation_applied=False, exit_code=exc.exit_code, details=exc.details)
     except MutationRejected as exc:

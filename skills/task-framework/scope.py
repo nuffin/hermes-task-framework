@@ -92,8 +92,25 @@ def is_transient_path(path: Path, root: Path) -> bool:
     parts = relative_parts(path, root)
     return bool(
         TRANSIENT_DIRECTORY_NAMES.intersection(parts)
+        or _volatile_runtime_entry(parts, root)
         or path.name.endswith(tuple(TRANSIENT_FILE_SUFFIXES))
     )
+
+
+def _volatile_runtime_entry(parts: tuple[str, ...], root: Path) -> bool:
+    """Exclude volatile bytes, not symlinks that the explicit audit must see."""
+    if ".." in parts or not (parts[:2] == ("runtime", "scratch") or (
+            len(parts) == 4 and parts[:2] == ("runtime", "lanes") and parts[3] == "lane.log")):
+        return False
+    entry = root
+    for part in parts:
+        entry /= part
+        try:
+            if stat.S_ISLNK(os.lstat(entry).st_mode):
+                return False
+        except FileNotFoundError:
+            return True  # an obsolete INDEX entry for removed volatile material
+    return True
 
 
 def _is_regular_file(path: Path) -> bool:

@@ -3,7 +3,14 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
+
+# Standalone consumers add scripts/ alone; resolve the shared policy and
+# its scope rules from this checkout, not the caller's working directory.
+_FRAMEWORK_ROOT = str(Path(__file__).resolve().parents[1])
+if _FRAMEWORK_ROOT not in sys.path:
+    sys.path.insert(0, _FRAMEWORK_ROOT)
 
 from scope import is_canonical_task_path, iter_scoped_paths
 from symlink_policy import _entry, audit_task

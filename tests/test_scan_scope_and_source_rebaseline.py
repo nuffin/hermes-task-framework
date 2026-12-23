@@ -97,12 +97,12 @@ def test_root_subtasks_pruned_only_at_root(tmp_path):
     write(root / "subtasks" / "child" / "runtime" / "x.txt")
     write(root / "subtasks" / "child" / "task-contract.yaml", "child\n")
     write(root / "output" / "subtasks" / "keep.txt")  # the same name deeper down stays in scope
-    write(root / "runtime" / "scratch" / "f.txt")
+    write(root / "runtime" / "work" / "f.txt")
     write(root / "output" / "a.txt")
 
     found = names(root)
     assert not any(name.startswith("subtasks/") for name in found)
-    assert {"output/subtasks/keep.txt", "runtime/scratch/f.txt", "output/a.txt"} <= found
+    assert {"output/subtasks/keep.txt", "runtime/work/f.txt", "output/a.txt"} <= found
 
     snap = _snapshot_files(root)
     assert not any(name.startswith("subtasks/") for name in snap)
@@ -508,28 +508,28 @@ def test_command_is_registered_and_reachable_from_the_cli(tmp_path, capsys):
 def test_runtime_scan_exclusions_are_empty_by_default_and_remove_declared_dirs(tmp_path):
     root = tmp_path / "task"
     make_service(root)
-    write(root / "runtime" / "scratch" / "draft" / "x.txt")
+    write(root / "runtime" / "workspace" / "draft" / "x.txt")
     write(root / "runtime" / "pr-checkout" / "y.txt")
     write(root / "runtime" / "notes.txt")
     before = names(root)
-    assert {"runtime/scratch/draft/x.txt", "runtime/pr-checkout/y.txt", "runtime/notes.txt"} <= before
+    assert {"runtime/workspace/draft/x.txt", "runtime/pr-checkout/y.txt", "runtime/notes.txt"} <= before
     assert scope.read_scan_exclusions(root) == frozenset()  # no declaration: behaviour unchanged
 
     def declare(names_list) -> None:
         write(root / "runtime" / "scan-exclusions.json",
               json.dumps({"schema": "task-scan-exclusions", "version": "v1", "runtime_dirs": names_list}) + "\n")
 
-    declare(["scratch", "pr-checkout"])
+    declare(["workspace", "pr-checkout"])
     after = names(root)
-    assert after == (before - {"runtime/scratch", "runtime/scratch/draft", "runtime/scratch/draft/x.txt",
+    assert after == (before - {"runtime/workspace", "runtime/workspace/draft", "runtime/workspace/draft/x.txt",
                                "runtime/pr-checkout", "runtime/pr-checkout/y.txt"}) | {"runtime/scan-exclusions.json"}
     snap = _snapshot_files(root)
-    assert not any(name.startswith(("runtime/scratch/", "runtime/pr-checkout/")) for name in snap)
+    assert not any(name.startswith(("runtime/workspace/", "runtime/pr-checkout/")) for name in snap)
     assert {"runtime/scan-exclusions.json", "runtime/notes.txt"} <= set(snap)
-    assert not any(name.startswith("runtime/scratch/") for name in _files(root))
+    assert not any(name.startswith("runtime/workspace/") for name in _files(root))
 
     (root / "runtime" / "linkdir").symlink_to(tmp_path)  # a link of a declared name is not a workspace: it stays in scope
-    declare(["scratch", "linkdir"])
+    declare(["workspace", "linkdir"])
     assert "runtime/linkdir" in names(root)
 
     for bad in (["state"], ["steps/x"], ["../x"], [""], "scratch", [" scratch"], ["scratch "], ["a\u0000b"]):

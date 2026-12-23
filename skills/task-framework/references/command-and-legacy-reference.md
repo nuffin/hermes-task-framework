@@ -7,6 +7,7 @@ Load this reference for command selection, exact parser spelling, Q/W classifica
 | Command | Mode/status | Event/receipt or result boundary |
 |---|---|---|
 | `commands`, `contract`, `completion-check`, `describe` | Q/IMPLEMENTED | no event or receipt; coherent readback |
+| `reparent-check` | Q/IMPLEMENTED | placement, snapshots, link and device checks only; no move or approval |
 | `repair-dry-run` | Q/IMPLEMENTED | no event or receipt; refusal/readback boundary |
 | `repair-check`, `repair-fill-plan` | guarded read-only Q/IMPLEMENTED; CLI available | literal exposed commands; no ordinary state, projection, event, receipt, cache, or temporary-file writes; fill-plan separates inspect-only findings from authorized writes |
 | `reindex --mode Q` | Q/IMPLEMENTED | read-only; no migration, index write, cleanup, or cache update |
@@ -40,14 +41,53 @@ A failed apply never ends with nothing written: the failure branch writes `needs
 
 Recovery-history lines written by the 2026-12-08 writer (`stage: receipt-collision`, `path: runtime/receipts/receipt-(repair-apply|reindex-apply)-<20 hex>.json`) are read again since 1.6.11 through a closed table; every other check (sequence, base64, raw and record digests, unknown keys) is unchanged for them and any other stage or path is still refused. Nothing is migrated: do not edit `.mutation-recovery-history.jsonl`.
 
+## Preview a placement (no writes)
+
+From `skills/task-framework/` run:
+
+```sh
+python -m phase3.cli --root "$CHILD" --authorized-root "$SOURCE_TASKS" reparent-check "$REQUEST_JSON" \
+  --target-authorized-root "$DEST_TASKS" --target-parent "$PARENT"
+```
+
+`CHILD` is the existing task directory. The two roots are task collections, not task directories. Omit the target root for same-root operations. `--target-parent` is an optional existing directory hint, checked against the request identity and target root. Without the hint, the target ID must resolve uniquely inside that root. Never pass a parent for promotion or a root-only move. Request fixtures live in `tests/fixtures/phase1/valid-schemas/` at repository level:
+
+- `child-adopt-request.json` — top-level to child.
+- `child-move-request.json` — direct child to another parent.
+- `child-promote-request.json` — child to top-level.
+- `task-relocate-request.json` — top-level to top-level in a different root.
+
+Supply actual IDs and CAS values. The JSON request cannot choose a destination path. When the response is `CONFIRMATION_REQUIRED`, inspect `details.descendant_count` before passing the count as `subtree_confirmation`. No depth permission is implied. `binding_preview` is informational: it contains all six server-derived fields for an attachment or an empty object for a top-level destination. The new parent revision is the observed revision before attachment. A request cannot supply any binding field, contract, or preview. The transaction must re-read the affected trees under exclusive leases and derive its own candidate; never install the preview.
+
+`event_preview` lists affected task IDs, relationship event kinds, revisions and unchanged lifecycle states. These are not committed events. For `REPARENTED`, `old_binding` and `new_binding` are detached snapshots of the six fields (`parent_task_id`, `parent_root_relpath`, `parent_link_id`, `parent_epoch`, `parent_revision`, `depth`). Adoption starts at `{}`; promotion ends at `{}`; a move has two complete bindings. Root-only relocation is not a parent change.
+
+With an actor, the internal transaction preparer derives the child event from the locked contracts, not the preview. Its payload also records the operation, request ID, reason, logical `from`/`to` locations, link IDs and descendant inventory. Replay checks the old binding against `CREATED` or the preceding `REPARENTED` and advances the revision once without changing lifecycle states. Readback compares the most recent new binding with the contract. Earlier events are never rewritten. Standalone append is refused; this is not a migration command.
+
+`required_targets` describes needed scope, not a grant. `root_indexes_stale` predicts post-move invalidation. `transport` is a preview: different devices require copy and verification, and a later `EXDEV` may still occur even if the device numbers agree. A link requiring rewriting or an external hard link on a cross-device move blocks the preview. The query does not change any link, create a recovery marker, grant approval, or expose a migration writer. A successful query is not evidence of an executed move.
+
+## Existing task placement and reference migration
+
+Use the matching `child-adopt`, `child-move`, `child-promote` or `task-relocate` writer with the same request as the preflight. Each writer checks the operation, actor, versions and authorization again. `reparent-recovery-plan` is read-only; `reparent-resume` and `reparent-rollback` require approval of the exact plan. `reference-migration-plan` and `reference-migrate` are separate from task movement. See [the placement and recovery protocol](migration-and-archive.md) for arguments, confirmation semantics and failure handling.
+
 ## Refusal and registry-only surfaces
 
 `set-extension`, `reset`, and `run` remain registry-only W/`NOT_IMPLEMENTED` refusal surfaces. `repair-apply` and `reindex-apply` are guarded W operations, not direct projection shortcuts: they require an approved exact plan, plan digest/CAS, authorized root/scope, complete actor identity, typed write-set, receipt/evidence, and byte/digest/replay readback.
+
+### Repair and reindex: one decision per plan
+
+Run `python -m phase3.cli --root TASK --authorized-root ROOT` from the skill directory, followed by one command below. Use a work directory outside TASK for the plan and external approval; adding either to the indexed tree changes the snapshot.
+
+1. `repair-fill-plan` emits the exact plan on stdout. Save those bytes to PLAN. For INDEX only, use `repair-fill-plan --operation reindex-apply`. Read `plan_digest` as DIGEST. Never edit or rewrap PLAN.
+2. `repair-dry-run --plan PLAN --plan-digest DIGEST` checks the plan against the current task. Inspect every ordinary and system write; an inspect-only finding is not permission to mutate.
+3. `repair-apply --plan PLAN --plan-digest DIGEST --approval -` (or `reindex-apply` for the INDEX-only plan) emits a single JSON request on stderr and waits for one JSON line on stdin. The external human or authorized scheduler must compare the root, operation, digest, scope and live executor binding with the intended request. To grant it, send exactly `approved` (boolean true), `plan_digest`, `actor_identity_digest`, `authorized_root`, `scope` from the approved decision. The CLI does not approve its own request. Refusal, EOF or mismatch fails closed. An external JSON path instead of `-` remains supported for a pre-bound executor. The controller owns access to the approval channel; the local CLI does not authenticate the person at the keyboard.
+4. Check `readback`, the persisted receipt, and `repair-check`. An identical approved retry can return the original verified receipt with `replayed=true`, no writes. A failed transaction is not a replayable success: inspect its journal and use a fresh guarded recovery plan. Never move recovery files by hand.
+
+A lifecycle failure with `RECOVERY_REQUIRED` and `details.event_appended=true` means an event is already durable. Recover and inspect the event stream; do not resend the transition. Pure pre-write INDEX drift remains `BLOCKED`: refresh the INDEX before retrying. `runtime/scratch/`, `runtime/lanes/<lane>/lane.log` and task `tmp/` are volatile, never evidence stores. Keep durable evidence under `runtime/evidence/` or `output/`.
 
 The literal parser names are `repair-check`, `repair-fill-plan`, `repair-dry-run`, `repair-apply`, and `reindex-apply`. Do not substitute the unverified human-facing spellings `repair --check`, `repair --fill-plan`, `repair --dry-run`, or `repair --apply`.
 
 ## Legacy distinction
 
-Canonical Phase 3 `status` is a guarded W transition and must not be rejected as legacy. Do not call the old `scripts/manage_task.py` or another direct legacy status writer. Legacy `status`, `reset`, `update-index`, and legacy `reindex` writer paths are refusal, compatibility, or delegation surfaces, not implicit writers. `TASK.md`, `TASKS.md`, and `INDEX` remain projections/navigation rather than command authority.
+Canonical Phase 3 `status` is a guarded W transition and must not be rejected as legacy. `scripts/manage_task.py status` is a compatibility forward to the same guarded service and exit-code mapping, never a second status writer. Legacy `status`, `reset`, `update-index`, and legacy `reindex` writer paths are refusal, compatibility, or delegation surfaces, not implicit writers. `TASK.md`, `TASKS.md`, and `INDEX` remain projections/navigation rather than command authority.
 
 Return to [SKILL.md](../SKILL.md), or load [execution-and-runner.md](execution-and-runner.md) for runner/refusal behavior.

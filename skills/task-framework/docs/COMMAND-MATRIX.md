@@ -4,6 +4,13 @@ The task contract and replayed `runtime/state/events.jsonl` own state. `TASK.md`
 
 | Command | Mode | Writes | Event | Receipt | Exit | Legacy | Readback |
 |---|---|---|---|---|---|---|---|
+| `reparent-check` | Q | none | none | none | 0 / refusal | forward | affected trees and CAS |
+| `child-adopt`, `child-move`, `child-promote` | W | placement, binding, projections | REPARENTED, applicable CHILD_DETACHED / CHILD_ATTACHED, descendant SUBTREE_RELOCATED | reparent and participating tree receipts | 0 / refusal | refuse | all trees and edges |
+| `task-relocate` | W | placement and projections | SUBTREE_RELOCATED | reparent, subtree-relocate | 0 / refusal | refuse | both collections |
+| `reparent-recovery-plan` | Q | none | none | none | 0 / refusal | forward | observations and plan digest |
+| `reparent-resume`, `reparent-rollback` | W | approved recovery | missing events or inverse placement | bound placement receipts | 0 / refusal | refuse | strict replay |
+| `reference-migration-plan` | Q | none | none | none | 0 / refusal | forward | scoped external file list |
+| `reference-migrate` | W | approved text targets only | none | original placement receipt as input | 0 / refusal | refuse | per-file digest |
 | `completion-check` | Q | none | none | none | 0 eligible / 13 blocked | forward | coherent `snapshot_id` |
 | `describe` | Q | none | none | none | 0 / nonzero on refusal | forward | coherent snapshot |
 | `repair-check` | Q | none | none | none | 0 valid / 13 blocked | forward | report + `snapshot_id` |

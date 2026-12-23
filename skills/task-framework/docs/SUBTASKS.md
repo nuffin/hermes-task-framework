@@ -24,7 +24,19 @@ still create an older direct child tree with legacy metadata. It is not the
 canonical writer and must not be used to claim a `CHILD_CREATED` relation.
 Legacy fields such as `parent_hash`, `parent_path`, `is_subtask`, and `depth` are
 compatibility metadata only. The canonical CLI/API spelling is the registry's
-single `child-create` operation.
+`child-create` operation for a new task. For an existing canonical task, run
+`reparent-check` and then `child-adopt`, `child-move`, `child-promote` or
+`task-relocate` with the matching request. Do not create a second copy of the
+child contract. The framework computes new bindings and updates every descendant
+whose depth or parent path changed. Existing `.hermes-task.json` projections
+retain unrelated fields and reflect the current parent. A promotion removes the
+old parent hash/path and sets `is_subtask` false and `depth` zero. A verified
+child in a `task_api.py describe` parent view carries `canonical: true`.
+
+The live edge is determined by replaying creation, attachment and detachment,
+not by looking for any historical `CHILD_CREATED`. Keep the directory name and
+`ref:<hash6>` intact. For count and depth permissions, recovery and independent
+reference changes see [migration and archive](../references/migration-and-archive.md).
 
 ```bash
 python3 skills/task-framework/scripts/cli.py --root <parent-root> child-create <request.json>

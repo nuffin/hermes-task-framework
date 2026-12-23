@@ -43,6 +43,10 @@ from .source_rebaseline import source_drift, source_drift_details
 from scope import iter_scoped_paths
 
 
+class EventCommittedError(OSError):
+    """An append succeeded but transaction finalization did not."""
+
+
 class MutationRejected(RuntimeError):
     def __init__(self, code: str, message: str, *, details: Mapping[str, Any] | None = None) -> None:
         self.code = code
@@ -208,11 +212,9 @@ def _assert_no_child_recovery(root: Path) -> None:
 def _canonical_child_task_id_exists(parent: Mapping[str, Any], root: Path,
                                     child_task_id: str) -> bool:
     """Reject an identity already attached, even when the request key changes."""
-    for event in parent.get("events", []):
-        payload = event.get("payload") or {}
-        child = payload.get("child") or {}
-        if event.get("event_type") == "CHILD_CREATED" and child.get("task_id") == child_task_id:
-            return True
+    from .runtime import active_edges
+    if child_task_id in active_edges(parent.get("events", [])):
+        return True
     subtasks = root / "subtasks"
     _guarded_path(subtasks, root=root, allow_missing=True)
     if not subtasks.exists():
@@ -407,6 +409,20 @@ def _transaction(root: Path, action, *, allow_child_journal: bool = False,
                     "schema": "recovery", "version": "v1", "needs_recovery": True,
                     "error": str(exc), "child_create_journal": str(child_journal_path),
                 }, sort_keys=True) + "\n")
+            elif event_after.startswith(event_before) and event_after != event_before:
+                # Decide under the transaction lock, never from a later marker:
+                # another caller may have created that marker. Never truncate events.
+                try:
+                    _journal(root, {"schema": "mutation-journal", "version": "v1",
+                                    "phase": "needs_recovery", "root": str(root),
+                                    "before_digest": before_digest, "error": str(exc)})
+                    _atomic_write(recovery_path, json.dumps({
+                        "schema": "recovery", "version": "v1", "needs_recovery": True,
+                        "error": str(exc)}, sort_keys=True) + "\n")
+                except (OSError, RuntimeIntegrityError) as marker_error:
+                    raise EventCommittedError(f"{exc}; recovery marker failed: {marker_error}") from exc
+                if isinstance(exc, Exception):
+                    raise EventCommittedError(str(exc)) from exc
             elif isinstance(exc, MetadataIntegrityError):
                 # A malformed projection is itself durable evidence that the
                 # tree cannot be trusted. Preserve every original byte, then
@@ -491,17 +507,15 @@ class MutationService:
             parent_snapshot = readback_runtime(parent_root)
         except Exception as exc:
             raise MutationRejected("CHILD_BINDING_CONFLICT", f"canonical parent readback failed: {exc}") from exc
-        candidates = [event for event in parent_snapshot["events"]
-                      if event.get("event_type") == "CHILD_CREATED"
+        from .runtime import active_edges
+        candidates = [event for event in active_edges(parent_snapshot["events"]).values()
+                      if event.get("event_type") in {"CHILD_CREATED", "CHILD_ATTACHED"}
                       and (event.get("payload") or {}).get("parent_link_id") == contract["parent_link_id"]
                       and ((event.get("payload") or {}).get("child") or {}).get("task_id") == task_id]
         if len(candidates) != 1:
             raise MutationRejected("CHILD_BINDING_CONFLICT", "canonical parent edge is missing or ambiguous")
         event = candidates[0]
-        event_child = (event.get("payload") or {}).get("child") or {}
-        actual_relpath = root.relative_to(self.authorized_root).as_posix()
-        if event_child.get("root_relpath") != actual_relpath:
-            raise MutationRejected("CHILD_BINDING_CONFLICT", "canonical parent edge path does not match child root")
+        # Cross-tree readback accounts for intervening descendant relocations.
         try:
             readback_child_binding(
                 parent_root, root, event, authorized_root=self.authorized_root

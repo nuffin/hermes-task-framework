@@ -15,7 +15,7 @@ _FRAMEWORK_ROOT = Path(__file__).resolve().parents[1]
 if str(_FRAMEWORK_ROOT) not in sys.path:
     sys.path.insert(0, str(_FRAMEWORK_ROOT))
 from phase2.contracts import result_exit
-from phase2.runtime import readback_child_binding, readback_runtime
+from phase2.runtime import active_edges, readback_child_binding, readback_runtime
 from scope import is_canonical_task_path, is_external_checkout_path, iter_scoped_paths
 from phase3 import error_result
 
@@ -100,6 +100,12 @@ def resolve(identifier: str) -> Path:
         return path
     all_paths = [Path(value).resolve() for value in manage_task._find_discovered_task_dirs()]
     exact = [path for path in all_paths if path.name == identifier and canonical(path)]
+    if not exact and re.fullmatch(r"[a-z0-9]{6}", identifier):
+        matches = [path for path in all_paths
+                   if manage_task._task_hash_from_dir(path) == identifier and canonical(path)]
+        if matches:
+            nested = [path for path in matches if path.parent.name == "subtasks"]
+            exact = nested or matches
     if not exact:
         for path in all_paths:
             if not canonical(path):
@@ -139,9 +145,8 @@ def describe_path(task_dir: Path) -> dict:
         except Exception as exc:
             raise ValueError(f"canonical child readback failed for {child}: {exc}") from exc
         child_contract = child_snapshot["contract"]
-        candidates = [event for event in snapshot["events"]
-                      if event.get("event_type") == "CHILD_CREATED"
-                      and ((event.get("payload") or {}).get("child") or {}).get("task_id") == child_contract.get("task_id")]
+        edge = active_edges(snapshot["events"]).get(child_contract.get("task_id"))
+        candidates = [edge] if edge else []
         if len(candidates) != 1:
             # Compatibility-only read: legacy manager-created children may have
             # a parent_task_id projection but no canonical CHILD_CREATED edge.
@@ -155,23 +160,19 @@ def describe_path(task_dir: Path) -> dict:
                                  "canonical": False, "compatibility": True})
             continue
         event = candidates[0]
-        payload = event.get("payload") or {}
-        parent_binding = payload.get("parent") or {}
-        parent_relpath = parent_binding.get("root_relpath")
+        # A moved subtree retains the original parent event and its historical path.
+        parent_relpath = child_contract.get("parent_root_relpath")
         authorized_root = _authorized_root_for(task_dir, parent_relpath)
         if authorized_root is None or not isinstance(parent_relpath, str):
             continue
         try:
             if (authorized_root / parent_relpath).resolve() != task_dir:
                 continue
-            expected_child_relpath = child_path.relative_to(authorized_root).as_posix()
-            if payload["child"].get("root_relpath") != expected_child_relpath:
-                continue
             readback_child_binding(task_dir, child_path, event, authorized_root=authorized_root)
         except (OSError, RuntimeError, ValueError):
             continue
         children.append({"hash": manage_task._task_hash_from_dir(child) or child_contract.get("task_id"),
-                         "path": str(child_path), "name": child_path.name})
+                         "path": str(child_path), "name": child_path.name, "canonical": True})
     parent_info = None
     if contract.get("parent_task_id"):
         parent_path = None
@@ -182,7 +183,8 @@ def describe_path(task_dir: Path) -> dict:
             if authorized_root is not None and (authorized_root / parent_relpath).resolve() == candidate.resolve() and candidate.is_dir():
                 parent_path = str(candidate)
         parent_info = {
-            "hash": contract.get("parent_task_id", "").rsplit("-", 1)[-1],
+            "hash": ((manage_task._task_hash_from_dir(parent_path) if parent_path else None)
+                     or contract.get("parent_task_id", "").rsplit("-", 1)[-1]),
             "path": parent_path,
         }
     return {

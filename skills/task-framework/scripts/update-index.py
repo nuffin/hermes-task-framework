@@ -332,6 +332,63 @@ def write_tasks_md(tasks_root):
     path = _write_index_atomically(tasks_root, 'TASKS.md', content)
     return path, len(content)
 
+def refresh_collection(tasks_root, lease_fd, *, sync_writer=False):
+    """Refresh both views from one scan under the collection's writer lease."""
+    from pathlib import Path
+    import stat
+    root = Path(tasks_root).absolute()
+    if any(p.is_symlink() for p in (root, *root.parents)) or not root.is_dir():
+        raise ValueError("unsafe task collection")
+    if lease_fd is None:
+        if os.name == 'posix':
+            raise ValueError("missing collection lease")
+        return _refresh_views(root)
+    import fcntl
+    # The synchronization script owns a lease beside the collection. A
+    # canonical task mutation owns the lease inside it. Neither caller may
+    # create the other's lock (especially not in a temporary Git checkout).
+    held, other = (root.parent, root) if sync_writer else (root, root.parent)
+    name = '.task-framework-runtime.lock'
+    lock = (held / name).lstat()
+    if not stat.S_ISREG(lock.st_mode) or lock.st_nlink != 1 or not os.path.samestat(lock, os.fstat(lease_fd)):
+        raise ValueError("collection lease mismatch")
+    try:
+        adjacent = (other / name).lstat()
+    except FileNotFoundError:
+        return _refresh_views(root)
+    if not stat.S_ISREG(adjacent.st_mode) or adjacent.st_nlink != 1:
+        raise ValueError("unsafe adjacent writer lock")
+    fd = os.open(other / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not os.path.samestat(adjacent, info) or info.st_nlink != 1:
+            raise ValueError("unsafe adjacent writer lock")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("task writer lock busy") from exc
+        if not os.path.samestat(info, (other / name).lstat()):
+            raise ValueError("writer lease changed")
+        return _refresh_views(root)
+    finally:
+        os.close(fd)
+
+
+def _refresh_views(root):
+    import stat
+    tasks = gather_tasks(str(root))
+    results = []
+    for name, content in (("README.md", gen_readme(tasks)), ("TASKS.md", gen_tasks_md(tasks, str(root)))):
+        path = _write_index_atomically(str(root), name, content)
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stream.read() != content.encode():
+                raise ValueError("root index readback mismatch")
+        results.append((path, len(content)))
+    return results, len(tasks)
+
+
 def _build_parser():
     """Command line: no arguments regenerates both indexes; every other token must be a known flag."""
     parser = argparse.ArgumentParser(
@@ -360,14 +417,21 @@ def main(argv=None):
         sys.exit(1)
 
     from task_write_lock import task_writer_lock
-    with task_writer_lock(tasks_root):
-        p1, s1 = write_readme(tasks_root)
-        p2, s2 = write_tasks_md(tasks_root)
-    tasks = gather_tasks(tasks_root)
+    # Preserve the checkpoint-sync lease; refresh_collection also checks canonical writers.
+    from pathlib import Path
+    root = Path(tasks_root).absolute()
+    if root.name == 'subtasks' or any(p.is_symlink() for p in (root, *root.parents)):
+        _build_parser().error("expected a real top-level collection")
+    try:
+        with task_writer_lock(root) as lease:
+            ((p1, s1), (p2, s2)), count = refresh_collection(tasks_root, lease, sync_writer=True)
+    except (ValueError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     print("Updated:")
     print(f"  {p1}  ({s1}B)")
     print(f"  {p2}  ({s2}B)")
-    print(f"  Found {len(tasks)} active tasks")
+    print(f"  Found {count} active tasks")
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

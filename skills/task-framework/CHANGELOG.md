@@ -1,5 +1,11 @@
 # Changelog — task-framework
 
+## Unreleased — canonical placement and recovery
+
+- Add read-only placement checks, adoption, transfer, promotion and root-only relocation, including Linux cross-mount verification and guarded recovery. Preserve task identities, execution/acceptance states, event history and independent receipts.
+- Refresh existing compatibility projections and nested task lookup. Rebuild collection views separately after commit. Scan and update explicitly authorized external references only through separate commands.
+- Harden guarded repair replay, receipt reservation and plan-specific authorization; report already-committed lifecycle failures as recovery required. Older readers must be upgraded before opening streams with placement events.
+
 ## 2026-12-22 02:22:00 — v1.6.11
 
 ### fix: a 2026-12-08 recovery history is read again, a failed apply always leaves its marker, and source-rebaseline finishes its own open journal

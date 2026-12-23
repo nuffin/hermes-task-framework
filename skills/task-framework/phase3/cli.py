@@ -11,16 +11,17 @@ from pathlib import Path
 from typing import Any
 
 from phase2.contracts import result_exit
+from phase2.validator import content_digest
 
 try:
     from .identity import build_identity
     from .registry import command_contract, list_commands
-    from .service import GuardedMutationService, error_result, invoke
+    from .service import GuardedMutationService, Phase3Error, error_result, invoke
 except ImportError:  # direct script execution compatibility
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from phase3.identity import build_identity
     from phase3.registry import command_contract, list_commands
-    from phase3.service import GuardedMutationService, error_result, invoke
+    from phase3.service import GuardedMutationService, Phase3Error, error_result, invoke
 
 
 def _actor(args: argparse.Namespace) -> dict[str, Any]:
@@ -67,6 +68,78 @@ def _typed_evidence(values: list[str]) -> list[dict[str, Any]]:
     return evidence
 
 
+def _external_json(path, service):
+    from phase2.runtime import assert_safe_path
+    from schema import parse_json
+    location = Path(path).absolute()
+    if location.is_relative_to(service.root) or location.resolve().is_relative_to(service.root):
+        raise ValueError("plan and approval files must be outside the task")
+    if location.is_symlink() or any(p.is_symlink() for p in location.parents):
+        raise ValueError("linked plan or approval file")
+    try:
+        return parse_json(assert_safe_path(location, allow_missing=False, require_regular=True).read_text(encoding="utf-8"))
+    except RuntimeError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def _external_decision(args: argparse.Namespace, service: GuardedMutationService,
+                       plan: object, actor: dict[str, Any]) -> Any:
+    """Keep the actual executor alive while an external controller decides.
+
+    The request is not an approval. The guarded writer still validates the
+    decision, full identity, scope and CAS after the external wait.
+    """
+    if not isinstance(plan, dict) or plan.get("operation") != args.command:
+        raise ValueError("approval request requires a matching operation")
+    body = dict(plan)
+    if (body.pop("plan_digest", None) != args.plan_digest or content_digest(body) != args.plan_digest
+            or plan.get("root") != str(service.root)
+            or plan.get("authorized_root") != str(service.authorized_root)):
+        raise ValueError("approval request does not match plan digest or authorized paths")
+    request = {"schema": "repair-approval-request", "version": "v1",
+               "operation": args.command, "root": str(service.root),
+               "authorized_root": str(service.authorized_root), "scope": plan.get("scope"),
+               "plan_digest": args.plan_digest, "actor_identity_digest": content_digest(actor)}
+    print(json.dumps(request, sort_keys=True), file=sys.stderr, flush=True)
+    return json.loads(sys.stdin.readline())
+
+
+def _depth_verifier(args, service, raw, actor):
+    """Ask outside the writer lease. Check the approved snapshot again inside it."""
+    from phase2.repair import _approval_ok
+    from phase2.reparent import confirmation_facts
+    from schema import parse_json
+
+    options = dict(target_authorized_root=args.target_authorized_root, target_parent=args.target_parent)
+    preview = invoke(service, "reparent-check", request=raw, **options)
+    if not preview.get("ok") or preview["operation"] != args.command:
+        return None  # ordinary validation or an already-committed replay
+    marker = parse_json(raw).get("depth_confirmation")
+    question = preview["confirmation_question"]
+    if not marker or "target_depth" not in question:
+        return None
+    digest = content_digest(preview)
+    scope = "placement-depth"
+    challenge = dict(schema="placement-depth-approval-request", version="v1", operation=args.command,
+                     root=str(service.root), authorized_root=str(service.authorized_root), scope=scope,
+                     target_authorized_root=preview["target_authorized_root"], destination=preview["destination"],
+                     plan_digest=digest, actor_identity_digest=content_digest(actor),
+                     request_digest=preview["request_digest"], depth_confirmation=marker,
+                     confirmation_question=question)
+    print(json.dumps(challenge, sort_keys=True), file=sys.stderr, flush=True)
+    decision = parse_json(sys.stdin.readline())
+    if not isinstance(decision, dict):
+        raise ValueError("external depth decision must be an object")
+    facts = confirmation_facts(question, decision.pop("answer", None))
+
+    def verify(current):
+        return (current == marker and facts.get("target_depth") == marker["confirmed_depth"]
+                and facts.get("parent_task_id") == marker["parent_task_id"]
+                and _approval_ok(decision, digest, actor, str(service.authorized_root), scope)
+                and content_digest(invoke(service, "reparent-check", request=raw, **options)) == digest)
+    return verify
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="phase3", description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
@@ -85,15 +158,42 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("bootstrap"); p.add_argument("contract_json"); p.add_argument("--result-id", default="bootstrap"); p.add_argument("--repository-policy", default=os.environ.get("HERMES_REPOSITORY_BOOTSTRAP_POLICY"))
     p = sub.add_parser("child-create"); p.add_argument("request_json")
     p = sub.add_parser("status"); p.add_argument("status"); p.add_argument("--reason", default=""); p.add_argument("--expected-epoch", type=int); p.add_argument("--result-id")
+    for name in ("reparent-check", "child-adopt", "child-move", "child-promote", "task-relocate"):
+        p = sub.add_parser(name)
+        p.add_argument("request_json", type=Path)
+        p.add_argument("--target-authorized-root", type=Path)
+        p.add_argument("--target-parent", type=Path)
+        if name in {"child-adopt", "child-move"}:
+            p.add_argument("--depth-approval", choices=("-",), help="ask an external controller on stderr/stdin")
+    for name in ("reparent-recovery-plan", "reparent-resume", "reparent-rollback",
+                 "reference-migration-plan", "reference-migrate"):
+        p = sub.add_parser(name)
+        if name.startswith("reference-"):
+            p.add_argument("--external-root", type=Path, required=True)
+            p.add_argument("--receipt-id", required=True)
+        else:
+            p.add_argument("--target-authorized-root", type=Path)
+            p.add_argument("--request-id", required=True)
+        if name == "reparent-recovery-plan":
+            p.add_argument("--action", choices=("reparent-resume", "reparent-rollback"), required=True)
+        if not name.endswith("-plan"):
+            p.add_argument("--plan", type=Path, required=True)
+            p.add_argument("--plan-digest", required=True)
+            p.add_argument("--approval", required=True)
     sub.add_parser("describe")
     sub.add_parser("symlink-check")
     sub.add_parser("completion-check")
     p = sub.add_parser("reindex"); p.add_argument("--mode", default="Q", choices=("Q",))
-    for name in ("repair-check", "repair-fill-plan"):
-        sub.add_parser(name)
+    sub.add_parser("repair-check")
+    p = sub.add_parser("repair-fill-plan")
+    p.add_argument("--operation", choices=("repair-apply", "reindex-apply"), default="repair-apply")
     p = sub.add_parser("repair-dry-run"); p.add_argument("--plan", required=True); p.add_argument("--plan-digest", required=True)
-    p = sub.add_parser("repair-apply"); p.add_argument("--plan", required=True); p.add_argument("--plan-digest", required=True); p.add_argument("--approval", required=True)
-    p = sub.add_parser("reindex-apply"); p.add_argument("--plan", required=True); p.add_argument("--plan-digest", required=True); p.add_argument("--approval", required=True)
+    for name in ("repair-apply", "reindex-apply"):
+        p = sub.add_parser(name)
+        p.add_argument("--plan", required=True)
+        p.add_argument("--plan-digest", required=True)
+        p.add_argument("--approval", required=True,
+                       help="external approval JSON path, or - to request a decision on stderr and read one JSON line from stdin")
     p = sub.add_parser("source-rebaseline"); p.add_argument("--apply", action="store_true"); p.add_argument("--plan"); p.add_argument("--plan-digest"); p.add_argument("--approval")
     for name in ("dispatch", "accept", "continue", "abandon", "reopen"):
         p = sub.add_parser(name); p.add_argument("--expected-epoch", type=int); p.add_argument("--result-id");
@@ -117,7 +217,7 @@ def main(argv: list[str] | None = None) -> int:
         try: result = command_contract(args.name)
         except KeyError as exc: result = error_result("SCHEMA_INVALID", str(exc))
     else:
-        actor_commands = {"bootstrap", "child-create", "status", "dispatch", "accept", "continue",
+        actor_commands = {"reference-migrate", "reparent-resume", "reparent-rollback", "child-adopt", "child-move", "child-promote", "task-relocate", "bootstrap", "child-create", "status", "dispatch", "accept", "continue",
                           "abandon", "reopen", "execution-record", "review-record",
                           "reconcile", "revision-request", "final-review", "supersede",
                           "repair-apply", "reindex-apply", "source-rebaseline"}
@@ -129,7 +229,12 @@ def main(argv: list[str] | None = None) -> int:
                 result = error_result("IDENTITY_MISMATCH", str(exc), mutation_applied=False)
                 print(json.dumps(result, ensure_ascii=False, sort_keys=True, default=str))
                 return result_exit(result)
-        service = GuardedMutationService(args.root, authorized_root=args.authorized_root)
+        try:
+            service = GuardedMutationService(args.root, authorized_root=args.authorized_root)
+        except Phase3Error as exc:
+            result = error_result(exc.code, str(exc), details=exc.details, exit_code=exc.exit_code)
+            print(json.dumps(result, sort_keys=True))
+            return result_exit(result)
         if args.command == "bootstrap":
             try:
                 contract = json.loads(Path(args.contract_json).read_text(encoding="utf-8"))
@@ -144,6 +249,41 @@ def main(argv: list[str] | None = None) -> int:
                 result = error_result("SCHEMA_INVALID", str(exc))
             else:
                 result = invoke(service, "child-create", request=request, actor=actor_value)
+        elif args.command in {"reparent-check", "child-adopt", "child-move", "child-promote", "task-relocate"}:
+            try:
+                raw = args.request_json.read_text(encoding="utf-8")
+                if getattr(args, "depth_approval", None) == "-":
+                    if actor_value is None:
+                        raise ValueError("executor required")
+                    service.core.authorization_verifier = _depth_verifier(args, service, raw, actor_value)
+            except (OSError, ValueError) as exc:
+                result = error_result("SCHEMA_INVALID", str(exc))
+            else:
+                result = invoke(service, args.command, request=raw,
+                                **({} if args.command == "reparent-check" else {"actor": actor_value}),
+                                target_authorized_root=args.target_authorized_root,
+                                target_parent=args.target_parent)
+        elif args.command == "reparent-recovery-plan":
+            result = invoke(service, args.command, action=args.action, request_id=args.request_id,
+                            target_authorized_root=args.target_authorized_root)
+        elif args.command == "reference-migration-plan":
+            result = invoke(service, args.command, external_root=args.external_root, receipt_id=args.receipt_id)
+        elif args.command in {"reparent-resume", "reparent-rollback", "reference-migrate"}:
+            try:
+                if actor_value is None:
+                    raise ValueError("executor required")
+                plan = _external_json(args.plan, service)
+                if not isinstance(plan, dict) or plan.get("plan_digest") != args.plan_digest:
+                    raise ValueError("invalid placement plan digest")
+                approval = (_external_decision(args, service, plan, actor_value) if args.approval == "-"
+                            else _external_json(args.approval, service))
+            except (OSError, ValueError, TypeError) as exc:
+                result = error_result("SCHEMA_INVALID", str(exc))
+            else:
+                options = (dict(external_root=args.external_root, receipt_id=args.receipt_id)
+                           if args.command == "reference-migrate" else
+                           dict(request_id=args.request_id, target_authorized_root=args.target_authorized_root))
+                result = invoke(service, args.command, plan=plan, actor=actor_value, approval=approval, **options)
         elif args.command == "describe": result = invoke(service, "describe")
         elif args.command == "symlink-check": result = invoke(service, "symlink-check")
         elif args.command == "completion-check": result = invoke(service, "completion-check")
@@ -158,11 +298,19 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 result = invoke(service, "source-rebaseline", apply=args.apply, plan=plan, plan_digest=args.plan_digest, approval=approval, actor=actor_value)
         elif args.command == "status": result = invoke(service, "status", new_status=args.status, actor=actor_value, expected_epoch=args.expected_epoch, result_id=args.result_id, reason=args.reason)
-        elif args.command in {"repair-check", "repair-fill-plan", "repair-dry-run", "repair-apply", "reindex-apply"}:
+        elif args.command == "repair-fill-plan":
+            result = invoke(service, args.command, operation=args.operation)
+        elif args.command in {"repair-check", "repair-dry-run", "repair-apply", "reindex-apply"}:
             try:
-                plan = json.loads(Path(args.plan).read_text(encoding="utf-8")) if getattr(args, "plan", None) else None
-                approval = json.loads(Path(args.approval).read_text(encoding="utf-8")) if getattr(args, "approval", None) else None
-            except (OSError, json.JSONDecodeError, TypeError) as exc:
+                plan = _external_json(args.plan, service) if getattr(args, "plan", None) else None
+                approval = None
+                if getattr(args, "approval", None) == "-":
+                    if actor_value is None:
+                        raise ValueError("approval requires an executor identity")
+                    approval = _external_decision(args, service, plan, actor_value)
+                elif getattr(args, "approval", None):
+                    approval = _external_json(args.approval, service)
+            except (OSError, ValueError, TypeError) as exc:
                 result = error_result("SCHEMA_INVALID", str(exc))
             else:
                 if args.command == "reindex-apply":

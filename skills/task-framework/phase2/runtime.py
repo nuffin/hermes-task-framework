@@ -38,6 +38,12 @@ class RuntimeIntegrityError(RuntimeErrorBase):
     pass
 
 
+class _SourceDriftError(RuntimeIntegrityError):
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        super().__init__("canonical source drift detected")
+
+
 class _IndexRecoveryCapability:
     """Opaque capability used only by the guarded abandon transaction."""
 
@@ -74,8 +80,10 @@ class ImmutableEventStoreError(RuntimeErrorBase):
     pass
 
 
+_BINDING_FIELDS = ("parent_task_id", "parent_root_relpath", "parent_link_id",
+                   "parent_epoch", "parent_revision", "depth")
 _EVENT_TYPES = {
-    "CREATED", "CHILD_CREATED", "DISPATCHED", "ACCEPTED", "EXECUTION_RECORDED", "REVIEW_RECORDED",
+    "CREATED", "CHILD_CREATED", "REPARENTED", "CHILD_ATTACHED", "CHILD_DETACHED", "SUBTREE_RELOCATED", "DISPATCHED", "ACCEPTED", "EXECUTION_RECORDED", "REVIEW_RECORDED",
     "REVISION_REQUESTED", "FINAL_REVIEW_RECORDED", "BLOCKED", "REOPENED",
     "CONTINUED", "ABANDONED", "SUPERSEDED", "RECOVERY",
 }
@@ -316,11 +324,40 @@ def _held_reads() -> set[str]:
     return held
 
 
+def _binding_snapshot(value: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: value[key] for key in _BINDING_FIELDS if key in value}
+
+
+PLACEMENT_EVENTS = frozenset({"REPARENTED", "CHILD_ATTACHED", "CHILD_DETACHED", "SUBTREE_RELOCATED"})
+
+
+def active_edges(events):
+    """Fold edges by identity, never by the historical directory name."""
+    active = {}
+    for event in events:
+        kind = event["event_type"]
+        if kind not in {"CHILD_CREATED", "CHILD_ATTACHED", "CHILD_DETACHED"}:
+            continue
+        payload = event["payload"]
+        key = payload["child"]["task_id"]
+        if kind == "CHILD_DETACHED":
+            if key not in active or active[key]["payload"]["parent_link_id"] != payload["parent_link_id"]:
+                raise RuntimeIntegrityError("detach does not match an active edge")
+            del active[key]
+        elif key in active:
+            raise RuntimeIntegrityError("multiple active edges to the same child")
+        else:
+            active[key] = event
+    return active
+
+
 def _normalize_event(raw: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize aliases and derive the complete source binding."""
     value = dict(raw)
     event_type = value.get("event_type")
     value["event_type"] = "ACCEPTED" if event_type == "ACCEPT" else event_type
+    if event_type in PLACEMENT_EVENTS and "source_digest" not in value:
+        raise MalformedEventError(f"{event_type} requires its recorded source_digest")
     expected = content_digest(_replay_identity(value))
     if "source_digest" in value and value["source_digest"] != expected:
         raise MalformedEventError("event source_digest does not match canonical event content")
@@ -538,7 +575,11 @@ def _lock_path(root: Path) -> Path:
     scope = root
     while scope.parent.name == "subtasks":
         scope = scope.parent.parent
-    return scope.parent / ".task-framework-runtime.lock"
+    return _collection_lock_path(scope.parent)
+
+
+def _collection_lock_path(collection: Path) -> Path:
+    return collection / ".task-framework-runtime.lock"
 
 
 def _assert_regular_lock(path: Path) -> None:
@@ -563,16 +604,27 @@ def file_lock(root: str | Path) -> Iterator[None]:
     if root_path.suffix == ".jsonl" or root_path.is_file():
         root_path = root_path.parent
     root_path.parent.mkdir(parents=True, exist_ok=True)
-    lock = _lock_path(root_path)
+    with _collection_write_lock(_lock_path(root_path).parent):
+        from .placement_journal import fence
+        fence(_lock_path(root_path).parent, root_path)
+        yield
+
+
+@contextmanager
+def _collection_write_lock(collection: Path) -> Iterator[None]:
+    """Share the existing task lease even when a destination task does not exist."""
+    lock = _collection_lock_path(collection)
     _assert_regular_lock(lock)
     held = _held_locks()
     key = str(lock)
     if key in held:
         yield
         return
+    if key in _held_reads():
+        raise RuntimeIntegrityError("cannot upgrade a shared task lease to a writer")
     with lock.open("a+", encoding="utf-8") as handle:
-        held[key] = handle
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        held[key] = handle
         try:
             yield
         finally:
@@ -842,7 +894,7 @@ def _read_source_manifest(root: Path, contract: Mapping[str, Any]) -> dict[str, 
         raise RuntimeIntegrityError("canonical source manifest digest mismatch")
     expected = _source_manifest_value(root)
     if value.get("task_id") != contract.get("task_id") or value.get("sources") != expected["sources"]:
-        raise RuntimeIntegrityError("canonical source drift detected")
+        raise _SourceDriftError(root)
     return value
 
 
@@ -954,6 +1006,9 @@ class StateReducer:
 
     def __init__(self, initial: Mapping[str, Any] | None = None) -> None:
         self._state = copy.deepcopy(dict(initial)) if initial is not None else None
+        # Binding history is not a lifecycle projection. An initial state alone
+        # cannot establish a predecessor, even for a top-level task.
+        self._binding: dict[str, Any] | None = None
 
     @property
     def state(self) -> dict[str, Any]:
@@ -990,6 +1045,14 @@ class StateReducer:
                 raise DuplicateEventError("CREATED may only be recorded once")
             state["execution_state"] = payload.get("execution_state", "PENDING")
             state["acceptance_state"] = payload.get("acceptance_state", "PENDING")
+            self._binding = _binding_snapshot(payload)
+        elif kind in {"REPARENTED", "SUBTREE_RELOCATED"}:
+            if self._binding is None or canonicalize(payload["old_binding"]) != canonicalize(self._binding):
+                raise RuntimeIntegrityError("REPARENTED old binding differs from event history")
+            self._binding = dict(payload["new_binding"])
+        elif kind in {"CHILD_ATTACHED", "CHILD_DETACHED"}:
+            if payload["parent"]["revision_before"] != state["revision"]:
+                raise CASConflictError("parent edge revision changed")
         elif kind == "CHILD_CREATED":
             parent = payload.get("parent")
             child = payload.get("child")
@@ -1250,6 +1313,9 @@ class EventStore:
             _validate_raw_paths(candidate, self.root)
         except Exception as exc:
             raise MalformedEventError(str(exc)) from exc
+        # Schema/replay support does not authorize changing one tree in isolation.
+        if candidate["event_type"] in PLACEMENT_EVENTS:
+            raise RuntimeIntegrityError(f"{candidate['event_type']} requires a guarded placement transaction")
         if not check_index and candidate["event_type"] != "ABANDONED":
             raise RuntimeIntegrityError(
                 "stale INDEX tolerance is restricted to ABANDONED events"
@@ -1594,7 +1660,7 @@ def _validate_state_projections(root: Path, state: Mapping[str, Any], *, check_i
         validate_document("step-brief", brief.read_text(encoding="utf-8"))
 
 
-def _write_state_projections(root: Path, state: Mapping[str, Any]) -> None:
+def _write_state_projections(root: Path, state: Mapping[str, Any], *, placement: bool = False) -> None:
     """Refresh reducer/state projections after an event commit.
 
     INDEX is intentionally excluded here.  It is a receipt-bound derived
@@ -1624,6 +1690,8 @@ def _write_state_projections(root: Path, state: Mapping[str, Any]) -> None:
         metadata["execution_state"] = state.get("execution_state")
         metadata["acceptance_state"] = state.get("acceptance_state")
         metadata["epoch"] = state.get("epoch")
+        if placement:
+            metadata["contract_digest"] = content_digest(_read_contract(root))
         metadata_text = canonicalize(metadata) + "\n"
     # Only after all source and projection inputs have passed validation may
     # the derived files be replaced.
@@ -2099,6 +2167,10 @@ def _readback_runtime_unlocked(
     state = _state_document(validate_document("runtime-state", state_path.read_text(encoding="utf-8")))
     expected = _initial_state(contract["task_id"], contract["epoch"])
     derived = _state_document(expected) if not events else reduce_events(events, initial=expected)
+    active_edges(events)
+    last_move = next((e for e in reversed(events) if e["event_type"] in {"REPARENTED", "SUBTREE_RELOCATED"}), None)
+    if last_move is not None and _binding_snapshot(contract) != last_move["payload"]["new_binding"]:
+        raise RuntimeIntegrityError("contract binding differs from latest REPARENTED event")
     if state != derived:
         raise RuntimeIntegrityError("state projection differs from deterministic event replay")
     steps: dict[str, dict[str, Any]] = {}
@@ -2377,7 +2449,7 @@ def readback_child_binding(parent_root: str | Path, child_root: str | Path,
                            parent_event: Mapping[str, Any], *,
                            authorized_root: str | Path | None = None,
                            allow_stale_index: bool = False) -> dict[str, Any]:
-    """Verify one canonical parent ``CHILD_CREATED`` edge without discovery.
+    """Verify an active creation or attachment edge without discovery.
 
     The caller supplies the already-authoritative parent event and child root;
     this helper never scans compatibility metadata or follows symlinks.
@@ -2396,8 +2468,8 @@ def readback_child_binding(parent_root: str | Path, child_root: str | Path,
     if not isinstance(parent_event, Mapping):
         raise RuntimeIntegrityError("parent event is not a mapping")
     payload = parent_event.get("payload")
-    if parent_event.get("event_type") != "CHILD_CREATED" or not isinstance(payload, Mapping):
-        raise RuntimeIntegrityError("parent event is not CHILD_CREATED")
+    if parent_event.get("event_type") not in {"CHILD_CREATED", "CHILD_ATTACHED"} or not isinstance(payload, Mapping):
+        raise RuntimeIntegrityError("parent event is not CHILD_CREATED or CHILD_ATTACHED")
     child_binding = payload.get("child")
     parent_binding = payload.get("parent")
     if not isinstance(child_binding, Mapping) or not isinstance(parent_binding, Mapping):
@@ -2415,17 +2487,53 @@ def readback_child_binding(parent_root: str | Path, child_root: str | Path,
         raise RuntimeIntegrityError("parent event epoch does not match its binding")
     if parent_binding.get("revision_after") != parent_binding.get("revision_before", -1) + 1:
         raise RuntimeIntegrityError("parent event revision binding is not a single CAS step")
+    if active_edges(parent_snapshot["events"]).get(child_binding["task_id"]) != parent_event:
+        raise RuntimeIntegrityError("not the current child edge")
+    child_snapshot = readback_runtime(child)
     if authorized is not None:
         parent_relpath = parent.relative_to(authorized).as_posix()
         child_relpath = child.relative_to(authorized).as_posix()
-        if parent_binding.get("root_relpath") != parent_relpath:
-            raise RuntimeIntegrityError("parent event root does not match actual parent root")
-        if child_binding.get("root_relpath") != child_relpath:
-            raise RuntimeIntegrityError("child event root does not match actual child root")
-    child_snapshot = readback_runtime(child)
+        current = child_snapshot["contract"]
+        moves = [e for e in child_snapshot["events"] if e["event_type"] in {"REPARENTED", "SUBTREE_RELOCATED"}]
+        last = moves[-1] if moves else None
+        recorded = (last["payload"]["new_root_relpath"] if last and last["event_type"] == "SUBTREE_RELOCATED"
+                    else child_binding["root_relpath"])
+        if current.get("parent_root_relpath") != parent_relpath or recorded != child_relpath:
+            raise RuntimeIntegrityError("edge does not match current task locations")
+    return _verify_child_creation_facts(child, parent_event, child_snapshot)
+
+
+def _verify_child_creation_facts(child: Path, parent_event: Mapping[str, Any],
+                                 child_snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    """Compare immutable creation facts only. Caller must separately verify placement."""
+    payload = parent_event["payload"]
+    parent_binding = payload["parent"]
+    child_binding = payload["child"]
     contract = child_snapshot["contract"]
     if contract.get("task_id") != child_binding.get("task_id"):
         raise RuntimeIntegrityError("child task identity does not match parent event")
+    history = child_snapshot["events"]
+    link = payload["parent_link_id"]
+    if contract.get("parent_link_id") != link:
+        raise RuntimeIntegrityError("child link is no longer current")
+    if parent_event["event_type"] == "CHILD_ATTACHED":
+        move = next((e for e in reversed(history) if e["event_type"] == "REPARENTED"), None)
+        expected = dict(parent_task_id=parent_binding["task_id"], parent_epoch=parent_binding["epoch"],
+                        parent_revision=parent_binding["revision_before"], depth=child_binding["depth"],
+                        parent_root_relpath=parent_binding["root_relpath"], parent_link_id=link)
+        if (not move or content_digest(move) != payload["child_event_digest"]
+                or move["payload"]["new_binding"] != expected or move["actor"] != parent_event["actor"]
+                or move["payload"]["to"]["root_relpath"] != child_binding["root_relpath"]
+                or any(move["payload"][k] != payload[k] for k in ("operation", "request_id", "reason"))):
+            raise RuntimeIntegrityError("attachment differs from child event")
+        return {"binding_verified": True, "parent_link_id": link, "parent_event": dict(parent_event),
+                "parent_snapshot_id": content_digest(parent_event), "child_snapshot_id": child_snapshot["snapshot_id"],
+                "contract_digest": content_digest((child / "task-contract.yaml").read_bytes()),
+                "created_event_digest": content_digest(history[0])}
+    relocated = any(e["event_type"] == "SUBTREE_RELOCATED" for e in history)
+    if relocated:
+        # Compare the original edge with CREATED, not the descendant's new location.
+        contract = {**contract, **_binding_snapshot(history[0]["payload"])}
     if child_binding.get("epoch") != contract.get("epoch"):
         raise RuntimeIntegrityError("child event epoch does not match child contract")
     for key in ("parent_task_id", "parent_root_relpath", "parent_link_id", "parent_epoch", "parent_revision", "depth"):
@@ -2442,7 +2550,8 @@ def readback_child_binding(parent_root: str | Path, child_root: str | Path,
     child_contract_path = child / "task-contract.yaml"
     _guarded_path(child_contract_path, root=child, allow_missing=False, require_regular=True)
     contract_digest = content_digest(child_contract_path.read_bytes())
-    if contract_digest != child_binding.get("contract_digest") or contract_digest != payload.get("child_contract_digest"):
+    if ((not relocated and contract_digest != child_binding.get("contract_digest"))
+            or payload.get("child_contract_digest") != child_binding.get("contract_digest")):
         raise RuntimeIntegrityError("child contract digest does not match parent event")
     events = child_snapshot.get("events", [])
     if not events or events[0].get("event_type") != "CREATED":

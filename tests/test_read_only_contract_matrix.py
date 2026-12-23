@@ -11,6 +11,7 @@ from phase3 import COMMANDS, command_contract
 READ_ONLY_COMMANDS = (
     "completion-check",
     "describe",
+    "reparent-check",
     "repair-check",
     "repair-fill-plan",
     "repair-dry-run",

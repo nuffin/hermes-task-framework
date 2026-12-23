@@ -590,7 +590,10 @@ def _plan_digest(plan: Mapping[str, Any], supplied: str | None) -> tuple[dict[st
     required = {"schema", "version", "operation", "mode", "root", "authorized_root", "scope", "source_digest", "source_report_digest", "canonical_snapshot_digest", "root_digest", "source_valid", "findings", "write_set", "system_set", "read_only", "mutation_applied"}
     if set(candidate) != required or candidate.get("schema") != "repair-plan" or candidate.get("version") != "v1" or candidate.get("mode") != "PLAN" or candidate.get("read_only") is not True or candidate.get("mutation_applied") is not False:
         return None, "SCHEMA_INVALID"
-    if candidate.get("operation") not in {"repair-apply", "reindex-apply"} or candidate.get("scope") not in {"task-root", "canonical-index"}:
+    if (candidate["operation"], candidate["scope"]) not in (
+            ("repair-apply", "task-root"), ("reindex-apply", "canonical-index")):
+        return None, "SCHEMA_INVALID"
+    if not isinstance(candidate["source_valid"], bool):
         return None, "SCHEMA_INVALID"
     if not isinstance(candidate.get("write_set"), list) or not isinstance(candidate.get("system_set"), list):
         return None, "SCHEMA_INVALID"
@@ -778,6 +781,49 @@ def _foreign_journal_refusal(root: Path) -> dict[str, Any] | None:
     }
 
 
+def _verified_replay(root: Path, plan: Mapping[str, Any], digest: str) -> dict[str, Any] | None:
+    """Called under the writer lock after authorization. Never repair on a retry."""
+    paths = [a["path"] for a in plan["system_set"] if a["action"] == "record-receipt"]
+    if len(paths) != 1 or any(os.path.lexists(root / p) for p in (_RECOVERY, _JOURNAL, _CHILD_JOURNAL)):
+        return None
+    try:
+        current = _readback_runtime_unlocked(root)
+        # An interrupted apply can persist a receipt before final readback.
+        # A later recovery must not retroactively turn it into a success.
+        for entry in current["recovery_history"]["entries"]:
+            record = entry.get("record")
+            if isinstance(record, Mapping) and record.get("plan_digest") == digest:
+                return None
+        source, attempt = _repair_receipt_source(current)
+        if source is None:
+            return None
+        source_digest = content_digest(source)
+        stem = _repair_receipt_stem(plan["operation"], source_digest)
+        if not _receipt_path_matches(paths[0], stem):
+            return None
+        original = ReceiptStore(root).read(Path(paths[0]).stem)
+        result = original["result"]
+        if (original not in current["receipts"] or original["kind"] != "repair"
+                or original["receipt_id"] != Path(paths[0]).stem
+                or original["task_id"] != current["contract"]["task_id"]
+                or original["source_digest"] != source_digest or original.get("attempt_id") != attempt
+                or original.get("identity") != source.get("actor", {})
+                or original["epoch"] != current["state"]["epoch"]
+                or result["ok"] is not True or result["mode"] != "W"
+                or result["actor"] != original["identity"] or result["plan_digest"] != digest
+                or any(result[k] != plan[k] for k in ("operation", "scope", "write_set", "canonical_snapshot_digest"))):
+            return None
+        return {"ok": True, "code": "OK", "mode": "W", "replayed": True,
+                "receipt": original, "plan_digest": digest, "snapshot_id": current["snapshot_id"],
+                "mutation_applied": False, "readback": True, "write_set": [], "system_set": []}
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        return None
+
+
+def _receipt_path_matches(path: str, stem: str) -> bool:
+    return re.fullmatch(rf"runtime/receipts/{re.escape(stem)}(?:-(?:[2-9]|[1-9][0-9]+))?\.json", path) is not None
+
+
 def _apply_plan(
     root: Path,
     *,
@@ -799,7 +845,7 @@ def _apply_plan(
     if error:
         return {"ok": False, "code": error, "mutation_applied": False, "readback": False, "write_set": []}
     assert candidate is not None
-    if candidate["operation"] not in {operation, "repair-apply" if operation == "reindex-apply" else operation}:
+    if candidate["operation"] != operation:
         return {"ok": False, "code": "SCHEMA_INVALID", "mutation_applied": False, "readback": False, "write_set": []}
     if candidate["root"] != str(root) or candidate["authorized_root"] != str(authorized_root):
         return {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "mutation_applied": False, "readback": False, "write_set": []}
@@ -824,6 +870,9 @@ def _apply_plan(
             current_files = _files(root)
             current_root_digest = _root_digest(root, current_files)
             if current_root_digest != candidate["root_digest"]:
+                replay = _verified_replay(root, candidate, plan_digest)
+                if replay is not None:
+                    return replay
                 return {"ok": False, "code": "CAS_CONFLICT", "mutation_applied": False, "readback": False, "write_set": []}
             for action in [*write_set, *system_set]:
                 if _safe_action_digest(root, action) != action["expected_digest"]:
@@ -866,6 +915,12 @@ def _apply_plan(
             if source_event is None:
                 return {"ok": False, "code": "BLOCKED", "message": "canonical event stream is empty", "mutation_applied": False, "readback": False, "write_set": []}
             source_digest = content_digest(source_event)
+            # Check the reserved slot before the first recovery or projection write.
+            slots = [a["path"] for a in system_set if a["action"] == "record-receipt"]
+            if slots != [_plan_receipt_path(root, operation, source_digest, attempt_id=attempt_id)]:
+                return {"ok": False, "code": "SCHEMA_INVALID", "message": "invalid repair receipt slot",
+                        "mutation_applied": False, "readback": False, "write_set": []}
+            receipt_id = Path(slots[0]).stem
             journal_path = root / _JOURNAL
             journal_value = {
                 "schema": "mutation-journal", "version": "v1", "phase": "prepared",
@@ -915,16 +970,6 @@ def _apply_plan(
                 journal_value["receipt_context"]["pre_receipt_snapshot_id"] = checked_before_receipt["snapshot_id"]
                 journal_value["receipt_context"]["evidence"] = copy.deepcopy(evidence)
                 _atomic_write(journal_path, canonicalize(journal_value) + "\n")
-                # The receipt id is declared by the plan (base name, or -2/-3...
-                # for a later apply on the same source event) and must stay
-                # bound to this operation and source event.
-                receipt_action = next((item for item in system_set if item["action"] == "record-receipt"), None)
-                declared_path = receipt_action["path"] if receipt_action is not None else None
-                stem = _repair_receipt_stem(operation, source_digest)
-                if (declared_path is None
-                        or re.fullmatch(rf"runtime/receipts/{re.escape(stem)}(?:-[2-9][0-9]*)?\.json", declared_path) is None):
-                    raise RuntimeIntegrityError("receipt path does not match the typed system write-set")
-                receipt_id = Path(declared_path).stem
                 receipt = build_receipt(
                     task_id=snapshot["contract"]["task_id"], epoch=snapshot["state"]["epoch"],
                     kind="repair", result=receipt_result, source_digest=source_digest,
@@ -933,7 +978,7 @@ def _apply_plan(
                     identity=source_event.get("actor", {}),
                 )
                 receipt_store = ReceiptStore(root)
-                receipt_path = root / receipt_action["path"]
+                receipt_path = root / slots[0]
                 legacy_receipt_reused = False
                 _guarded_path(receipt_path, root=root, allow_missing=True, require_regular=True)
                 if receipt_path.exists():
@@ -1036,20 +1081,28 @@ def _apply_plan(
 
 
 def repair_dry_run(root: str | Path, plan: Mapping[str, Any], plan_digest: str) -> dict[str, Any]:
-    value = dict(plan)
-    supplied = value.pop("plan_digest", None)
+    if not isinstance(plan, Mapping):
+        return {"ok": False, "code": "SCHEMA_INVALID", "mutation_applied": False, "readback": False, "write_set": []}
+    if not isinstance(plan.get("authorized_root"), str):
+        return {"ok": False, "code": "SCHEMA_INVALID", "mutation_applied": False, "readback": False, "write_set": []}
     raw_path = Path(root).expanduser()
     try:
-        raw_authorized = Path(value.get("authorized_root", raw_path.parent)).expanduser()
+        raw_authorized = Path(plan["authorized_root"]).expanduser()
         _, _, path, authorized = _prepare_authorized_paths(raw_path, raw_authorized)
     except (PathSecurityError, RuntimeIntegrityError, ValueError) as exc:
         return {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "message": str(exc), "mutation_applied": False, "readback": False, "write_set": []}
+    value, error = _plan_digest(plan, plan_digest)
+    if error:
+        return {"ok": False, "code": error, "mutation_applied": False, "readback": False, "write_set": []}
+    assert value is not None
     current = repair_check(path)
-    if (supplied != plan_digest or content_digest(value) != plan_digest
-            or value.get("root") != str(path)
+    if (value.get("root") != str(path)
             or value.get("authorized_root") != str(authorized)
             or value.get("root_digest") != current.get("root_digest")
             or value.get("source_report_digest") != content_digest(current)):
+        return {"ok": False, "code": "DIGEST_MISMATCH", "mutation_applied": False, "readback": False, "write_set": []}
+    expected = repair_fill_plan(path, current, authorized_root=authorized, operation=value["operation"])
+    if expected.get("plan_digest") != plan_digest:
         return {"ok": False, "code": "DIGEST_MISMATCH", "mutation_applied": False, "readback": False, "write_set": []}
     return {"ok": True, "code": "OK", "mode": "DRY_RUN", "plan_digest": plan_digest, "write_set": copy.deepcopy(value.get("write_set", [])), "current": current, "mutation_applied": False, "readback": True}
 

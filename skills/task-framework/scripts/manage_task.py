@@ -227,9 +227,7 @@ def hash6():
 
 
 def _task_hash_from_dir(task_dir):
-    name = os.path.basename(task_dir)
-    m = re.search(r'-([a-z0-9]{6})$', name)
-    return m.group(1) if m else None
+    return _directory_hash(Path(task_dir))
 
 
 def _is_contained_task_dir(task_dir, root=None):
@@ -246,21 +244,14 @@ def _is_contained_task_dir(task_dir, root=None):
 
 
 def _find_discovered_task_dirs():
-    """Return root tasks and direct physical children, including legacy names."""
-    roots = _find_all_task_dirs()
-    children = [child for parent in roots for child in _find_child_task_dirs(parent)]
-    return roots + children
+    """Return root tasks and marked descendants, never arbitrary nested files."""
+    return [str(path) for path in discover(Path(TASKS_ROOT), dated_only=True)]
 
 
 def _find_task_dir_by_hash(h):
-    # Prefer a contained child over a stale top-level duplicate. Hashes are
-    # normally unique, but this preserves legacy child lookup during migration.
-    candidates = [d for d in _find_discovered_task_dirs()
-                  if _task_hash_from_dir(d) == h]
-    for d in sorted(candidates, key=lambda value: ("subtasks" not in value, value), reverse=False):
-        if _is_contained_task_dir(d) and _task_hash_from_dir(d) == h:
-            return d
-    return None
+    matches = [Path(d) for d in _find_discovered_task_dirs() if _task_hash_from_dir(d) == h]
+    task = _lookup_hash({h: matches}, h, Path(TASKS_ROOT))
+    return str(task) if task else None
 
 
 def _find_all_task_dirs():
@@ -984,6 +975,7 @@ new commands:
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 from task_write_lock import guarded as _writer_guarded
+from task_discovery import discover, hash6 as _directory_hash, lookup as _lookup_hash
 
 # Refusals and Q-mode reads must return before the compatibility writer lease is
 # even opened. Canonical Phase 3 mutations acquire their own lease after

@@ -1,0 +1,9 @@
+{
+  "schema": "task-relocate-request",
+  "version": "v1",
+  "request_id": "change-root",
+  "child_task_id": "item",
+  "reason": "organize tasks",
+  "expected_child_epoch": 0,
+  "expected_child_revision": 1
+}
