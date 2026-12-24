@@ -39,6 +39,7 @@ import json
 import os
 import re
 import sys
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -60,6 +61,12 @@ EXIT_OK = 0
 EXIT_VERIFY_FAILED = 1
 EXIT_REFUSED = 2
 EXIT_USAGE = 3
+
+# A file the INDEX covers that was modified within this window means a writer
+# is still active in the task tree: recovery during a write is what left this
+# tool's subjects in recovery in the first place, so the precheck refuses until
+# the writers stop or the caller confirms explicitly.
+RECENT_WRITES_WINDOW_S = 30
 
 # Finding codes of `repair-check` that the classifier table routes to guarded `repair-apply`.
 REPAIRABLE_CODES = frozenset({"INDEX_DRIFT", "PROJECTION_MANIFEST_DRIFT", "RECOVERY_PRESENT", "JOURNAL_PRESENT"})
@@ -90,6 +97,7 @@ ROUTE_FRAMEWORK_FIX = "framework-fix-with-exact-fixture"
 ROUTE_EVENT_STREAM = "event-stream-empty-blocked"
 ROUTE_NOT_AUTHORIZED = "not-authorized"
 ROUTE_STALE_PLAN = "plan-stale-rerun-dry-run"
+ROUTE_RECENT_WRITES = "recent-writes-stop-writers"
 
 ROUTE_TEXT = {
     ROUTE_REPAIR: "可修：走受保护 repair-apply（本工具带 apply 执行）。",
@@ -102,6 +110,10 @@ ROUTE_TEXT = {
     ROUTE_EVENT_STREAM: "规范事件流为空：没有可绑定回执的源事件；阻断，报告，不做任何写入。",
     ROUTE_NOT_AUTHORIZED: "任务目录不在授权根之内，或路径上有符号链接；拒绝，零写入。",
     ROUTE_STALE_PLAN: "任务在演练之后被改动，计划摘要已过期；重新演练，再带新的摘要执行。",
+    ROUTE_RECENT_WRITES: (
+        "任务树里还有别的写入者在改 INDEX 收录的文件（队列守护、心跳、簿记）；先停掉它们，"
+        "或确认无碍后带 --quiet-confirmed 再跑。恢复与任何 apply 期间，其它写入者必须停。"
+    ),
 }
 
 HINT_SOURCE_INVALID = (
@@ -146,6 +158,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("authorized_root", help="授权根（任务根目录，例如 tasks/）")
     parser.add_argument("mode", nargs="?", choices=["apply"], help="写成字面量 apply 才执行；省略为演练")
     parser.add_argument("--expect-plan-digest", default=None, help="演练记下的 plan_digest（64 位十六进制）；执行时重新算出的摘要必须等于它")
+    parser.add_argument("--quiet-confirmed", action="store_true",
+                        help="预检发现最近 30 秒内有 INDEX 收录文件被改过时，仍显式确认继续；不带则拒绝（零写入）")
     args = parser.parse_args(argv)
     if args.expect_plan_digest is not None:
         if args.mode != "apply":
@@ -184,6 +198,36 @@ def _symlink_audit(task: Path) -> dict[str, Any]:
     report = audit_task(task, progress=None)
     return {"ok": bool(report["ok"]), "counts": dict(report["counts"]), "scanned": int(report["scanned"]),
             "rejected_paths": [entry["path"] for entry in report["rejected"]]}
+
+
+def _recent_writer_precheck(task: Path) -> list[str]:
+    """INDEX 收录的文件里，最近 RECENT_WRITES_WINDOW_S 秒内被改过的相对路径。
+
+    只读：只 stat，不读内容。INDEX 缺失或不可读时返回空表（那一列交给 repair-check
+    与 describe 去判），预检本身绝不阻塞在一个更深的损坏上。
+    """
+    raw = _read_bytes(task / "INDEX", task)
+    if raw is None:
+        return []
+    try:
+        value = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return []
+    entries = value.get("entries") if isinstance(value, Mapping) else None
+    if not isinstance(entries, list):
+        return []
+    now = time.time()
+    recent: list[str] = []
+    for relative in entries:
+        if not isinstance(relative, str):
+            continue
+        try:
+            info = (task / relative).stat()
+        except OSError:
+            continue
+        if now - info.st_mtime <= RECENT_WRITES_WINDOW_S:
+            recent.append(relative)
+    return sorted(recent)
 
 
 @contextmanager
@@ -453,6 +497,10 @@ def _summary_lines(output: Mapping[str, Any]) -> list[str]:
     audit = output.get("symlink_audit")
     if audit and not audit.get("ok"):
         lines.append("警告：任务树内有被仓库链接规矩拒绝的符号链接 " + "、".join(audit.get("rejected_paths", [])) + "（见 symlink-check）")
+    recent = output.get("recent_writes") or []
+    if recent:
+        confirmed = "已带 --quiet-confirmed 确认" if output.get("recent_writes_confirmed") else "未确认（已拒绝）"
+        lines.append(f"预检：最近 {output.get('recent_writes_window_s')} 秒内有 {len(recent)} 个 INDEX 收录文件被改过（{confirmed}）。")
     plan = output.get("plan")
     if plan:
         lines.append(f"计划：写入 {len(plan.get('write_set', []))} 项、系统写入 {len(plan.get('system_set', []))} 项；plan_digest={output.get('plan_digest')}")
@@ -550,6 +598,22 @@ def _run(args: argparse.Namespace, output: dict[str, Any], progress: _Progress) 
         service = GuardedMutationService(task, authorized_root=authorized)
     except Phase3Error as exc:
         return _finish(output, "refused", EXIT_REFUSED, Refusal(exc.code, str(exc), ROUTE_NOT_AUTHORIZED))
+
+    # Precheck before the dry run and before the apply: while another writer is
+    # touching INDEXed files, planning or repairing races that exact writer (the
+    # 2026-12-23 resume failure was a heartbeat written inside the readback
+    # window).  Read-only; refuses with zero writes unless --quiet-confirmed.
+    recent = _recent_writer_precheck(task)
+    output["recent_writes_window_s"] = RECENT_WRITES_WINDOW_S
+    output["recent_writes"] = recent
+    output["recent_writes_confirmed"] = bool(args.quiet_confirmed)
+    if recent and not args.quiet_confirmed:
+        named = "、".join(recent[:20]) + (f"（另 {len(recent) - 20} 个）" if len(recent) > 20 else "")
+        return _finish(output, "refused", EXIT_REFUSED, Refusal(
+            "RECENT_WRITES",
+            f"任务树内有 INDEX 收录的文件在最近 {RECENT_WRITES_WINDOW_S} 秒内被改过：{named}。"
+            "先停掉任务树里的其它写入者，或确认后带 --quiet-confirmed 重跑。",
+            ROUTE_RECENT_WRITES))
 
     # The check the `repair-check` CLI path runs (`GuardedMutationService.repair("check")` is this same
     # `repair_check(root)` plus command/exit_code).  Its exact report feeds the plan, so the plan's

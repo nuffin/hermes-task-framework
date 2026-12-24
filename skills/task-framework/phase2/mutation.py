@@ -25,6 +25,7 @@ from .runtime import (
     _guarded_path,
     bootstrap_task,
     _is_repair_receipt,
+    _is_volatile_task_path,
     content_digest,
     file_lock,
     readback_runtime,
@@ -32,6 +33,7 @@ from .runtime import (
     RuntimeIntegrityError,
     _INDEX_RECOVERY_CAPABILITY,
     _INDEX_RECOVERY_REASON,
+    _is_index_stale_reason,
     _recovery_evidence_authorized,
 )
 from .validator import (
@@ -145,15 +147,19 @@ def _refresh_index(root: Path) -> None:
     # Operation receipts are left out by the one predicate the readback side
     # uses (``runtime._is_repair_receipt``), never by a prefix list copied here:
     # a receipt family the reader knew and this writer did not made every later
-    # mutation of a re-recorded task leave a stale INDEX.
-    entries = sorted(str(p.relative_to(root)) for p in iter_scoped_paths(root)
-                     if not p.is_symlink() and p.is_file()
-                     and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl"}
-                     and ".runtime.lock" not in str(p) and "subtasks" not in p.relative_to(root).parts
-                     and not _is_repair_receipt(p, root))
+    # mutation of a re-recorded task leave a stale INDEX.  The contract's
+    # ``volatile_paths`` globs leave the INDEX the same way, so the contract is
+    # read before the entries are listed.
     contract_path = root / "task-contract.yaml"
     assert_safe_path(contract_path, root=root, allow_missing=False, require_regular=True)
     contract = validate_document("task-contract", contract_path.read_text(encoding="utf-8"))
+    entries = sorted(relative for relative in
+                     (str(p.relative_to(root)) for p in iter_scoped_paths(root)
+                      if not p.is_symlink() and p.is_file()
+                      and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl"}
+                      and ".runtime.lock" not in str(p) and "subtasks" not in p.relative_to(root).parts
+                      and not _is_repair_receipt(p, root))
+                     if not _is_volatile_task_path(relative, contract))
     digests: dict[str, str] = {}
     for entry in entries:
         target = root / entry
@@ -826,7 +832,7 @@ class MutationService:
         and the durable recovery metadata names exactly the INDEX drift.
         """
         if (snapshot.get("index_valid")
-                or snapshot.get("index_error") != _INDEX_RECOVERY_REASON):
+                or not _is_index_stale_reason(snapshot.get("index_error"))):
             return False
         return _recovery_evidence_authorized(root)
 

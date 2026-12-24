@@ -28,6 +28,10 @@ from scope import is_canonical_task_path, iter_scoped_paths
 from symlink_policy import (
     QUESTION, check_operation, enforce, is_control_path, link_note, links_on_paths, note_write, summarize_paths,
 )
+try:  # Imported as ``schema`` when skills/task-framework is on sys.path.
+    from schema.core import volatile_glob_matches
+except ImportError:  # pragma: no cover - package-style imports.
+    from ..schema.core import volatile_glob_matches
 
 
 class RuntimeErrorBase(RuntimeError):
@@ -50,6 +54,65 @@ class _IndexRecoveryCapability:
 
 _INDEX_RECOVERY_CAPABILITY = _IndexRecoveryCapability()
 _INDEX_RECOVERY_REASON = "INDEX entries are stale"
+_INDEX_DETAIL_LIMIT = 8
+
+
+def _is_index_stale_reason(value: object) -> bool:
+    """Whether a message, marker or journal error names the stale-INDEX reason.
+
+    The reason may carry the differing paths after it (``INDEX entries are
+    stale: ...``), so recovery authorization compares the prefix, never the
+    exact text; a marker recorded by an older version carries the exact reason.
+    """
+    return isinstance(value, str) and value.startswith(_INDEX_RECOVERY_REASON)
+
+
+def _index_stale_error(missing: list[str], extra: list[str], changed: list[str]) -> RuntimeIntegrityError:
+    """The stale-INDEX failure with the first few differing paths of each kind.
+
+    Three kinds: entries missing from the INDEX, entries the INDEX lists that
+    the tree no longer has, and entries whose digest no longer matches.  The
+    paths go into the message (so the operator sees which file a concurrent
+    writer touched) and into the ``index_stale_details`` attribute (so the
+    recovery marker can carry them in its ``details``).
+    """
+
+    def segment(name: str, items: list[str]) -> str | None:
+        if not items:
+            return None
+        shown = ", ".join(items[:_INDEX_DETAIL_LIMIT])
+        more = "" if len(items) <= _INDEX_DETAIL_LIMIT else f"; and {len(items) - _INDEX_DETAIL_LIMIT} more"
+        return f"{name}: {shown}{more}"
+
+    parts = [segment("missing from INDEX", missing),
+             segment("in INDEX but not on the tree", extra),
+             segment("digest mismatch", changed)]
+    detail = "; ".join(part for part in parts if part)
+    message = f"{_INDEX_RECOVERY_REASON}: {detail}" if detail else _INDEX_RECOVERY_REASON
+    error = RuntimeIntegrityError(message)
+    error.index_stale_details = {  # type: ignore[attr-defined]
+        "missing_from_index": missing[:_INDEX_DETAIL_LIMIT],
+        "in_index_not_on_tree": extra[:_INDEX_DETAIL_LIMIT],
+        "digest_mismatch": changed[:_INDEX_DETAIL_LIMIT],
+    }
+    return error
+
+
+def _volatile_path_patterns(contract: Mapping[str, Any]) -> tuple[str, ...]:
+    value = contract.get("volatile_paths") if isinstance(contract, Mapping) else None
+    if not isinstance(value, list):
+        return ()
+    return tuple(pattern for pattern in value if isinstance(pattern, str) and pattern)
+
+
+def _is_volatile_task_path(relative: str, contract: Mapping[str, Any]) -> bool:
+    """Whether the contract's ``volatile_paths`` globs cover this task-relative path.
+
+    A declared volatile file changes on its own (a heartbeat, a queue ledger)
+    and leaves the INDEX exactly like the operation receipts do.
+    """
+    return any(volatile_glob_matches(pattern, relative)
+               for pattern in _volatile_path_patterns(contract))
 
 
 class MetadataIntegrityError(RuntimeIntegrityError):
@@ -1507,11 +1570,13 @@ def _write_index(root: Path, contract: Mapping[str, Any]) -> None:
 
 def _index_value(root: Path, contract: Mapping[str, Any]) -> dict[str, Any]:
     """Build the canonical task INDEX without trusting its old contents."""
-    files = sorted(str(p.relative_to(root)) for p in iter_scoped_paths(root)
-                   if _is_scoped_regular_file(p, root) and p.name != "INDEX"
-                   and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl"}
-                   and not p.name.endswith(".lock") and "subtasks" not in p.relative_to(root).parts
-                   and not _is_repair_receipt(p, root))
+    files = sorted(relative for relative in
+                   (str(p.relative_to(root)) for p in iter_scoped_paths(root)
+                    if _is_scoped_regular_file(p, root) and p.name != "INDEX"
+                    and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl"}
+                    and not p.name.endswith(".lock") and "subtasks" not in p.relative_to(root).parts
+                    and not _is_repair_receipt(p, root))
+                   if not _is_volatile_task_path(relative, contract))
     return {"contract_digest": content_digest(contract), "entries": files,
             "digests": {
                 entry: content_digest(_guarded_path(
@@ -1557,11 +1622,13 @@ def _validate_index_projection(root: Path, contract: Mapping[str, Any]) -> None:
     digests = index.get("digests")
     if not isinstance(digests, Mapping):
         raise RuntimeIntegrityError("INDEX digests must be an object")
-    expected = sorted(str(p.relative_to(root)) for p in iter_scoped_paths(root)
-                      if _is_scoped_regular_file(p, root)
-                      and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl"}
-                      and not p.name.endswith(".lock") and "subtasks" not in p.relative_to(root).parts
-                      and not _is_repair_receipt(p, root))
+    expected = sorted(relative for relative in
+                      (str(p.relative_to(root)) for p in iter_scoped_paths(root)
+                       if _is_scoped_regular_file(p, root)
+                       and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl"}
+                       and not p.name.endswith(".lock") and "subtasks" not in p.relative_to(root).parts
+                       and not _is_repair_receipt(p, root))
+                      if not _is_volatile_task_path(relative, contract))
     if index.get("contract_digest") != content_digest(contract):
         raise RuntimeIntegrityError("INDEX contract digest mismatch")
     expected_digests = {
@@ -1575,7 +1642,11 @@ def _validate_index_projection(root: Path, contract: Mapping[str, Any]) -> None:
     indexed_digests = {entry: digest for entry, digest in digests.items()
                        if is_canonical_task_path(root / entry, root)}
     if indexed_entries != expected or indexed_digests != expected_digests:
-        raise RuntimeIntegrityError(_INDEX_RECOVERY_REASON)
+        raise _index_stale_error(
+            sorted(set(expected) - set(indexed_entries)),
+            sorted(set(indexed_entries) - set(expected)),
+            sorted(entry for entry, digest in indexed_digests.items()
+                   if entry in expected_digests and digest != expected_digests[entry]))
 
 
 def _recovery_evidence_authorized(root: Path) -> bool:
@@ -1591,7 +1662,7 @@ def _recovery_evidence_authorized(root: Path) -> bool:
                 and marker.get("schema") == "recovery"
                 and marker.get("version") == "v1"
                 and marker.get("needs_recovery") is True
-                and marker.get("error") == _INDEX_RECOVERY_REASON):
+                and _is_index_stale_reason(marker.get("error"))):
             return True
     journal_path = root / ".mutation-journal.json"
     if journal_path.is_file():
@@ -1604,7 +1675,7 @@ def _recovery_evidence_authorized(root: Path) -> bool:
                 and journal.get("schema") == "mutation-journal"
                 and journal.get("version") == "v1"
                 and journal.get("phase") == "needs_recovery"
-                and journal.get("error") == _INDEX_RECOVERY_REASON):
+                and _is_index_stale_reason(journal.get("error"))):
             return True
     return False
 
@@ -1614,7 +1685,7 @@ def _assert_index_recovery_authorized(root: Path, contract: Mapping[str, Any]) -
     try:
         _validate_index_projection(root, contract)
     except RuntimeIntegrityError as exc:
-        if str(exc) != _INDEX_RECOVERY_REASON:
+        if not _is_index_stale_reason(str(exc)):
             raise
     else:
         return
@@ -2185,12 +2256,14 @@ def _readback_runtime_unlocked(
             raise RuntimeIntegrityError(f"step brief binding mismatch: {step_id}")
         steps[step_id] = brief
     scoped_entries = list(iter_scoped_paths(root_path))
-    files = sorted(str(p.relative_to(root_path)) for p in scoped_entries
-                   if _is_scoped_regular_file(p, root_path)
-                   and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl"}
-                   and not p.name.endswith(".lock")
-                   and "subtasks" not in p.relative_to(root_path).parts
-                   and not _is_repair_receipt(p, root_path))
+    files = sorted(relative for relative in
+                   (str(p.relative_to(root_path)) for p in scoped_entries
+                    if _is_scoped_regular_file(p, root_path)
+                    and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl"}
+                    and not p.name.endswith(".lock")
+                    and "subtasks" not in p.relative_to(root_path).parts
+                    and not _is_repair_receipt(p, root_path))
+                   if not _is_volatile_task_path(relative, contract))
     task_path = root_path / "TASK.md"
     metadata_path = root_path / "metadata"
     index_path = root_path / "INDEX"
@@ -2241,7 +2314,10 @@ def _readback_runtime_unlocked(
         indexed_digests = {entry: digest for entry, digest in digests.items()
                            if is_canonical_task_path(root_path / entry, root_path) and entry not in link_entries}
         if stale_index_entries or missing_from_index or indexed_digests != expected_digests:
-            raise RuntimeIntegrityError("INDEX entries are stale")
+            raise _index_stale_error(
+                sorted(missing_from_index), sorted(stale_index_entries),
+                sorted(entry for entry, digest in indexed_digests.items()
+                       if entry in expected_digests and digest != expected_digests[entry]))
     except (OSError, json.JSONDecodeError, RuntimeIntegrityError) as exc:
         if check_index:
             raise

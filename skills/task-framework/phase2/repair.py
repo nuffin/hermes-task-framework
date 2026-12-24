@@ -732,8 +732,16 @@ def _record_apply_failure(
             _preserve_recovery_record(root, relative, stage=stage)
         except BaseException as exc:
             preserve_errors.append(f"{relative} ({stage}): {type(exc).__name__}: {exc}")
+    details: dict[str, Any] = {}
     if preserve_errors:
-        failure["details"] = {"preserve_error": "; ".join(preserve_errors)}
+        details["preserve_error"] = "; ".join(preserve_errors)
+    index_details = getattr(error, "index_stale_details", None)
+    if isinstance(index_details, dict) and index_details:
+        # A stale-INDEX failure carries the differing paths so the marker alone
+        # already names which file a concurrent writer touched.
+        details["index"] = copy.deepcopy(index_details)
+    if details:
+        failure["details"] = details
     marker_errors: list[str] = []
     try:
         _atomic_write(root / _RECOVERY, canonicalize(failure) + "\n")

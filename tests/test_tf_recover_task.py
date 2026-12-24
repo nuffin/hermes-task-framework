@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import ModuleType
 
@@ -79,7 +80,20 @@ def receipts(root: Path) -> dict:
     return {path.name: path.read_bytes() for path in sorted((root / "runtime" / "receipts").glob("*.json"))}
 
 
-def run(root: Path, authorized: Path, *extra: str, env: dict | None = None) -> tuple[int, dict, str]:
+def quiet_tree(root: Path, *, age_s: float = 120.0) -> None:
+    """Backdate every regular file below root: the fixture simulates a tree with no active writer.
+
+    The driver's recent-writes precheck refuses while an INDEXed file was touched
+    within its 30-second window, and a freshly built fixture is all fresh.  Tests
+    that exercise the precheck itself pass ``quiet=False`` to :func:`run`.
+    """
+    old = time.time() - age_s
+    for path in root.rglob("*"):
+        if path.is_file() and not path.name.endswith(".lock"):
+            os.utime(path, (old, old))
+
+
+def run(root: Path, authorized: Path, *extra: str, env: dict | None = None, quiet: bool = True) -> tuple[int, dict, str]:
     environment = os.environ.copy()
     environment.pop("PYTHONPATH", None)
     # A hostile process identity: the driver must build the task's own identity, never this one's.
@@ -88,6 +102,8 @@ def run(root: Path, authorized: Path, *extra: str, env: dict | None = None) -> t
                         "HERMES_BOOT_GENERATION": "leak-boot", "HERMES_MODEL": "leak-model",
                         "HERMES_RUNTIME_PROVIDER": "leak-provider"})
     environment.update(env or {})
+    if quiet:
+        quiet_tree(root)
     completed = subprocess.run(
         [sys.executable, str(DRIVER), str(root), str(authorized), *extra],
         cwd=ROOT, env=environment, check=False, capture_output=True, text=True,
@@ -393,6 +409,7 @@ def test_apply_reports_verify_failed_when_an_unexpected_file_appears(tmp_path, m
 
     monkeypatch.setattr(module, "invoke", invoke_after_a_stray_write)
 
+    quiet_tree(root)
     code = module.main([str(root), str(root.parent), "apply"])
 
     captured = capsys.readouterr()
@@ -416,6 +433,7 @@ def test_unclassified_exception_before_any_write_exits_two_without_traceback(tmp
 
     monkeypatch.setattr(module, "repair_check", unclassified)
 
+    quiet_tree(root)
     code = module.main([str(root), str(root.parent), "apply"])
 
     captured = capsys.readouterr()
@@ -429,6 +447,51 @@ def test_unclassified_exception_before_any_write_exits_two_without_traceback(tmp
     assert tree(root) == before
 
 
+def index_with(root: Path, extra: list[str]) -> None:
+    """Add correctly digested entries to the INDEX by hand, so they are INDEX-covered files."""
+    index = json.loads((root / "INDEX").read_text(encoding="utf-8"))
+    index["entries"] = sorted(set(index["entries"]) | set(extra))
+    for name in extra:
+        index["digests"][name] = hashlib.sha256((root / name).read_bytes()).hexdigest()
+    (root / "INDEX").write_text(json.dumps(index, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+
+
+def test_precheck_refuses_recent_writes_without_confirmation(tmp_path):
+    root = tmp_path / "tasks" / "task"
+    make_task(root)
+    seed_recovery(root)
+    heartbeat = root / "desk" / "heartbeat"
+    heartbeat.parent.mkdir(parents=True, exist_ok=True)
+    heartbeat.write_text("beat\n", encoding="utf-8")
+    index_with(root, ["desk/heartbeat"])  # INDEX-covered: the precheck lists INDEX entries only
+    before = tree(root)
+
+    code, payload, stderr = run(root, root.parent, quiet=False)
+
+    assert code == 2 and payload["decision"] == "refused"
+    assert payload["refusal"]["code"] == "RECENT_WRITES"
+    assert "desk/heartbeat" in payload["recent_writes"]
+    assert payload["recent_writes_confirmed"] is False
+    assert "RECENT_WRITES" in stderr and "INDEX" in stderr
+    assert tree(root) == before  # the refusal wrote nothing
+
+
+def test_precheck_with_quiet_confirmation_plans(tmp_path):
+    root = tmp_path / "tasks" / "task"
+    make_task(root)
+    seed_recovery(root)
+    heartbeat = root / "desk" / "heartbeat"
+    heartbeat.parent.mkdir(parents=True, exist_ok=True)
+    heartbeat.write_text("beat\n", encoding="utf-8")
+    index_with(root, ["desk/heartbeat"])  # INDEX-covered: the precheck lists INDEX entries only
+
+    code, payload, _ = run(root, root.parent, "--quiet-confirmed", quiet=False)
+
+    assert code == 0 and payload["decision"] == "plan-ready"
+    assert payload["recent_writes_confirmed"] is True
+    assert "desk/heartbeat" in payload["recent_writes"]
+
+
 def test_unclassified_exception_after_the_write_exits_one(tmp_path, monkeypatch, capsys):
     root = tmp_path / "tasks" / "task"
     make_task(root)
@@ -440,6 +503,7 @@ def test_unclassified_exception_after_the_write_exits_one(tmp_path, monkeypatch,
 
     monkeypatch.setattr(module, "invoke", unclassified)
 
+    quiet_tree(root)
     code = module.main([str(root), str(root.parent), "apply"])
 
     captured = capsys.readouterr()

@@ -25,7 +25,7 @@ import json
 import os
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +51,7 @@ from .runtime import (
     EventStore,
     PathSecurityError,
     RuntimeIntegrityError,
+    _INDEX_RECOVERY_REASON,
     _atomic_write,
     _index_value,
     _initial_state,
@@ -78,6 +79,67 @@ _RESUME_PHASES = ("prepared", "written", "needs_recovery")
 # The two projections an apply writes, in the order the journal's readback evidence lists them.
 _EVIDENCE_PATHS = ("runtime/state/source-manifest.json", "INDEX")
 _BLOCKED = {"ok": False, "code": "BLOCKED", "mutation_applied": False, "readback": False, "write_set": []}
+# A strict readback that finds the INDEX stale gets this many rounds before the
+# apply fails: the first round is the ordinary readback, each further round
+# re-runs the plan's own rebuild-index (or, without it, only re-reads) after a
+# short pause that lets a concurrent writer settle.
+_INDEX_RETRY_ROUNDS = 3
+_INDEX_RETRY_DELAY_S = 0.5
+
+
+def _plan_rebuilds_index(write_set: list[dict[str, Any]]) -> bool:
+    """Whether the plan's write_set contains the rebuild-index action.
+
+    Only then does the apply own the INDEX: rebuilding it from the current tree
+    on a stale strict readback is finishing the plan's own action, not a new
+    write.  A plan without rebuild-index never gets the INDEX rewritten here.
+    """
+    return any(isinstance(item, Mapping) and item.get("action") == "rebuild-index"
+               for item in write_set)
+
+
+def _is_index_stale_error(exc: BaseException) -> bool:
+    return isinstance(exc, RuntimeIntegrityError) and str(exc).startswith(_INDEX_RECOVERY_REASON)
+
+
+def _strict_readback_with_index_retry(
+    path: Path, contract: Mapping[str, Any], *, may_rebuild: bool,
+    on_rebuild: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Strict readback that outlives one concurrent write instead of failing.
+
+    Between the INDEX write and the readback another process may rewrite an
+    INDEXed file (a queue heartbeat, a ledger), which made every strict readback
+    of a task with a long-running writer a lottery.  When rebuild-index is in
+    the plan's write_set, each stale round rebuilds the INDEX from the current
+    tree — the plan's own action — and re-reads, up to ``_INDEX_RETRY_ROUNDS``
+    rounds with ``_INDEX_RETRY_DELAY_S`` between them; ``on_rebuild`` receives
+    the new INDEX digest so the journal's evidence stays truthful.  Without
+    rebuild-index nothing is written here: only entry-set differences (a writer
+    settling, an entry appearing or vanishing) are waited out; a pure digest
+    mismatch fails at once because waiting cannot repair bytes this plan does
+    not own.  The final failure still carries the differing paths in its
+    message, and fail-closed semantics are unchanged: no rollback, no evidence
+    deleted.
+    """
+    for attempt in range(_INDEX_RETRY_ROUNDS):
+        try:
+            return _readback_runtime_unlocked(path)
+        except RuntimeIntegrityError as exc:
+            if not _is_index_stale_error(exc) or attempt == _INDEX_RETRY_ROUNDS - 1:
+                raise
+            if not may_rebuild:
+                details = getattr(exc, "index_stale_details", None)
+                if (isinstance(details, dict) and not details.get("missing_from_index")
+                        and not details.get("in_index_not_on_tree")):
+                    raise
+            time.sleep(_INDEX_RETRY_DELAY_S)
+            if may_rebuild:
+                index = canonicalize(_index_value(path, contract)) + "\n"
+                _atomic_write(path / "INDEX", index)
+                if on_rebuild is not None:
+                    on_rebuild(content_digest(index.encode("utf-8")))
+    raise AssertionError("unreachable: the last round always raises")  # pragma: no cover
 
 
 def _checkpoint(_stage: str) -> None:
@@ -541,7 +603,18 @@ def _resume_written(
             digest = content_digest(expected_index.encode("utf-8"))
             evidence[1].update({"digest": digest, "readback_digest": digest})
             index_rebuilt = True
-        checked_before_receipt = _readback_runtime_unlocked(path)
+        rebuilt = {"index_rebuilt": index_rebuilt}
+
+        def _note_resume_rebuild(digest: str) -> None:
+            evidence[1].update({"digest": digest, "readback_digest": digest})
+            rebuilt["index_rebuilt"] = True
+
+        # rebuild-index is this plan's own action, so a strict readback that runs
+        # into a concurrent write re-runs it from the current tree (up to three
+        # rounds) instead of failing; the receipt then attests the confirmed INDEX.
+        checked_before_receipt = _strict_readback_with_index_retry(
+            path, contract, may_rebuild=True, on_rebuild=_note_resume_rebuild)
+        index_rebuilt = rebuilt["index_rebuilt"]
         writer = {"pid": os.getpid(), "process_id": actor.get("process_id"),
                   "process_start_time": actor.get("process_start_time"), "boot_generation": actor.get("boot_generation")}
         receipt_result: dict[str, Any] = {
@@ -560,7 +633,7 @@ def _resume_written(
         return _finish(
             path, journal_path, plan_digest=plan_digest, write_set=write_set, receipt=receipt, evidence=evidence,
             writer=writer, drift=drift or [], manifest_digest_before=journal.get("before_digest"), new_manifest=new_manifest,
-            resumed_from=phase, index_rebuilt=index_rebuilt, own_marker=marker if _marker_is_own(marker, plan_digest) else None,
+            contract=contract, resumed_from=phase, index_rebuilt=index_rebuilt, own_marker=marker if _marker_is_own(marker, plan_digest) else None,
             journal_phases=(str(phase),), drift_known=drift is not None,
         )
     except BaseException as exc:
@@ -696,7 +769,20 @@ def _run_apply(
         journal_value["phase"] = "written"
         _atomic_write(journal_path, canonicalize(journal_value) + "\n")
         _checkpoint("journal-written")
-        checked_before_receipt = _readback_runtime_unlocked(path)
+
+        def _note_apply_rebuild(digest: str) -> None:
+            # The journal already carries the evidence list: keep it truthful
+            # about the INDEX this readback confirmed.
+            evidence[1]["digest"] = digest
+            evidence[1]["readback_digest"] = digest
+            stored = journal_value.get("receipt_context", {}).get("evidence")
+            if isinstance(stored, list) and len(stored) > 1 and isinstance(stored[1], dict):
+                stored[1]["digest"] = digest
+                stored[1]["readback_digest"] = digest
+                _atomic_write(journal_path, canonicalize(journal_value) + "\n")
+
+        checked_before_receipt = _strict_readback_with_index_retry(
+            path, contract, may_rebuild=_plan_rebuilds_index(write_set), on_rebuild=_note_apply_rebuild)
         receipt_result: dict[str, Any] = {
             "ok": True, "operation": OPERATION, "mode": "W", "plan_digest": plan_digest,
             "actor": copy.deepcopy(dict(actor)), "scope": SCOPE, "write_set": copy.deepcopy(write_set),
@@ -711,7 +797,7 @@ def _run_apply(
         return _finish(
             path, journal_path, plan_digest=plan_digest, write_set=write_set, receipt=receipt, evidence=evidence,
             writer=writer, drift=drift, manifest_digest_before=manifest_digest_before, new_manifest=new_manifest,
-            resumed_from=resumed_from, own_marker=own_marker,
+            contract=contract, resumed_from=resumed_from, own_marker=own_marker,
         )
     except BaseException as exc:
         # Never roll back or delete evidence: the marker and journal are the
@@ -723,7 +809,8 @@ def _run_apply(
 def _finish(
     path: Path, journal_path: Path, *, plan_digest: str, write_set: list[dict[str, Any]], receipt: Mapping[str, Any],
     evidence: list[dict[str, Any]], writer: dict[str, Any], drift: list[dict[str, Any]],
-    manifest_digest_before: str | None, new_manifest: Mapping[str, Any], resumed_from: str | None = None,
+    manifest_digest_before: str | None, new_manifest: Mapping[str, Any], contract: Mapping[str, Any],
+    resumed_from: str | None = None,
     index_rebuilt: bool = False, own_marker: Mapping[str, Any] | None = None,
     journal_phases: tuple[str, ...] = ("written",), drift_known: bool = True,
 ) -> dict[str, Any]:
@@ -732,9 +819,13 @@ def _finish(
     ``journal_phases`` is the phase the journal must still carry at cleanup: the
     fresh apply and the ``prepared`` resume leave ``written``; the ``written``
     resume never rewrites the journal, so it keeps the phase it was found in.
-    ``drift_known`` is False when that journal predates the drift record.
+    ``drift_known`` is False when that journal predates the drift record.  Both
+    strict readbacks may re-run the plan's own rebuild-index when a concurrent
+    writer made the INDEX stale mid-finish (``_strict_readback_with_index_retry``);
+    the plan's write_set decides whether the INDEX may be rewritten here.
     """
-    final = _readback_runtime_unlocked(path)
+    may_rebuild = _plan_rebuilds_index(write_set)
+    final = _strict_readback_with_index_retry(path, contract, may_rebuild=may_rebuild)
     if final.get("snapshot_id") is None or final["canonical_source_digests"].get(_SOURCE_MANIFEST.as_posix()) != content_digest(new_manifest):
         raise RuntimeIntegrityError("source rebaseline readback did not confirm the re-recorded manifest")
     if not _journal_is_ours(_read_json_object(journal_path), plan_digest, phases=journal_phases):
@@ -744,7 +835,7 @@ def _finish(
         # asked for is complete, so its own marker goes (preserved) with the journal.
         _clear_own_marker(path, own_marker)
     journal_path.unlink()
-    final = _readback_runtime_unlocked(path)
+    final = _strict_readback_with_index_retry(path, contract, may_rebuild=may_rebuild)
     result: dict[str, Any] = {
         "ok": True, "code": "OK", "command": OPERATION, "operation": OPERATION, "mode": "W", "plan_digest": plan_digest,
         "write_set": copy.deepcopy(write_set), "receipt": receipt, "evidence": evidence, "writer": writer,

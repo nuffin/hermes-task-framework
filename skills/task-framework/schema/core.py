@@ -13,6 +13,7 @@ import json
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from typing import Any
 
 
@@ -128,8 +129,63 @@ def _state_pair(data: Mapping[str, Any]) -> None:
         raise ValidationError("terminal unsuccessful execution cannot be accepted")
 
 
+def volatile_glob_matches(pattern: str, relative: str) -> bool:
+    """Whether one contract ``volatile_paths`` glob covers one task-relative path.
+
+    ``fnmatch`` semantics, where ``*`` also crosses ``/``, plus directory
+    semantics for a trailing ``/``: the glob ``desk/queue.state/`` covers
+    everything below that directory.
+    """
+    if fnmatchcase(relative, pattern):
+        return True
+    return pattern.endswith("/") and fnmatchcase(relative, pattern + "*")
+
+
+# Framework files that must stay INDEX-guarded: the canonical sources, the
+# projections and the recovery facts.  A ``volatile_paths`` glob reaching any
+# of them would silence exactly the check that guards it, so it is refused.
+_PROTECTED_CONTRACT_PATHS = (
+    "INDEX", "TASK.md", "metadata",
+    "task-contract.yaml", "task-contract.yml", "task-contract.json",
+    "runtime/state.yaml", "runtime/state/events.jsonl",
+    "runtime/state/source-manifest.json", "runtime/state/projection-manifest.json",
+    "runtime/steps/", "runtime/receipts/", "subtasks/",
+    ".mutation-journal.json", ".child-create-journal.json",
+    ".mutation-recovery-history.jsonl", "needs_recovery.json", ".hermes-task.json",
+)
+
+
+def _check_volatile_paths(value: Any) -> None:
+    """The contract's optional ``volatile_paths``: globs for files that change on their own.
+
+    A declared path leaves the INDEX exactly like an operation receipt does, so a
+    heartbeat or queue ledger rewritten by a long-running writer cannot make every
+    strict readback stale.  Closed refusals: empty or whitespace-padded entries,
+    absolute paths, backslashes, ``..`` traversal, the bare ``**``, and any glob
+    that reaches a protected framework file.  The field is optional; absent means
+    empty and keeps the old behaviour unchanged.
+    """
+    if not isinstance(value, list) or any(not isinstance(pattern, str) for pattern in value):
+        raise ValidationError("volatile_paths must be an array of strings")
+    for pattern in value:
+        if not pattern or pattern != pattern.strip():
+            raise ValidationError(f"volatile_paths entries must be non-empty, unpadded globs: {pattern!r}")
+        if pattern.startswith("/") or "\\" in pattern or "\x00" in pattern:
+            raise ValidationError(f"volatile_paths entries must be relative task paths: {pattern!r}")
+        if any(part == ".." for part in pattern.split("/")):
+            raise ValidationError(f"volatile_paths entries must not traverse upwards: {pattern!r}")
+        if pattern == "**":
+            raise ValidationError("volatile_paths must not declare everything: the glob ** is refused")
+        for protected in _PROTECTED_CONTRACT_PATHS:
+            if volatile_glob_matches(pattern, protected) or (protected.endswith("/") and pattern.startswith(protected)):
+                raise ValidationError(
+                    f"volatile_paths must not reach the framework file {protected}: {pattern!r}")
+
+
 def _task(data: Mapping[str, Any]) -> None:
     _state_pair(data)
+    if data.get("volatile_paths") is not None:
+        _check_volatile_paths(data["volatile_paths"])
     if "execution_mode" in data or any(key in data for key in ("brief_role", "work_type", "assigned_level")):
         if data.get("execution_mode") == "DIRECT":
             raise ValidationError("INVALID_BRIEF:DIRECT_HAS_DELEGATION_FIELDS $.execution_mode: DIRECT task contracts cannot carry delegation brief fields")
@@ -675,6 +731,7 @@ def _definitions() -> tuple[SchemaDefinition, ...]:
         "steps": _arr(_ID),
         "metadata": _field("object"), "budget": _field("object"),
         "handoff": _field("object"),
+        "volatile_paths": _arr(_TEXT),
     }, ("task_id", "execution_state", "acceptance_state", "epoch", "auto_complete")), _task))
     defs.append(SchemaDefinition("step-brief", "v1", _common({
         "task_id": _ID, "step_id": _ID, "title": _TEXT,
