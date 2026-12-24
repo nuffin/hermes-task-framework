@@ -26,6 +26,7 @@ from .runtime import (
     _assert_task_root,
     _atomic_write,
     _index_value,
+    _is_volatile_task_path,
     _projection_manifest_value,
     _recovery_history_readback,
     _legacy_repair_receipt_binding,
@@ -33,6 +34,7 @@ from .runtime import (
     _readback_runtime_unlocked,
     _dispatch_attempt_binding,
     _guarded_path,
+    _volatile_patterns_for_listing,
     assert_safe_path,
     file_lock,
     file_read_lock,
@@ -86,6 +88,10 @@ def _files(root: Path) -> tuple[str, ...]:
     except PathSecurityError:
         return ()
     result: list[str] = []
+    # A declared volatile file takes no part in the repair report's file list or
+    # its root digest: a writer that rewrites it between the plan and the apply
+    # must not turn a guarded reindex-apply into a CAS_CONFLICT.
+    volatile = _volatile_patterns_for_listing(root)
     for path in iter_scoped_paths(root):
         if path.is_symlink():
             continue
@@ -97,6 +103,8 @@ def _files(root: Path) -> tuple[str, ...]:
             or path.name in {_JOURNAL, _CHILD_JOURNAL, _RECOVERY, _RECOVERY_HISTORY}
             or path.name.endswith(".lock")
         ):
+            continue
+        if _is_volatile_task_path(relative.as_posix(), volatile):
             continue
         result.append(str(relative))
     return tuple(sorted(result))

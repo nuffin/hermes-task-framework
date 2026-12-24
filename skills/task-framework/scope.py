@@ -61,6 +61,22 @@ SCAN_EXCLUSIONS_PARENT_DIR = "runtime"
 SCAN_EXCLUSIONS_FILE = "scan-exclusions.json"
 SCAN_EXCLUSIONS_SCHEMA = "task-scan-exclusions"
 
+# Files that change on their own (a queue heartbeat, a ledger a long-running
+# writer rewrites every few seconds) stay in scope and leave only the INDEX.  A
+# task declares them in the regular file ``runtime/volatile-paths.json``:
+# ``{"schema": "task-volatile-paths", "version": "v1", "paths": ["glob", ...]}``.
+# The declaration lives below ``runtime/`` rather than in the contract because
+# the contract is a canonical source pinned by
+# ``runtime/state/source-manifest.json``: a contract edited after bootstrap is
+# source drift no guarded command re-records, while this file is an ordinary
+# INDEX-covered declaration whose change the guarded ``reindex-apply`` repairs
+# (the same shape as ``runtime/scan-exclusions.json``).  Absent file means no
+# declaration and behaviour is unchanged.
+VOLATILE_PATHS_PARENT_DIR = "runtime"
+VOLATILE_PATHS_FILE = "volatile-paths.json"
+VOLATILE_PATHS_SCHEMA = "task-volatile-paths"
+VOLATILE_PATHS_KEY = "paths"
+
 
 def relative_parts(path: Path, root: Path) -> tuple[str, ...]:
     return path.relative_to(root).parts
@@ -244,6 +260,46 @@ def read_scan_exclusions(root: Path) -> frozenset[str]:
     return frozenset(names)
 
 
+def read_volatile_paths(root: Path) -> tuple[str, ...]:
+    """Return the task-relative globs the task declares as volatile.
+
+    An absent declaration is an empty tuple.  A malformed declaration, an
+    unexpected key, or a glob the contract would also refuse is refused: the
+    declaration removes files from the INDEX, so it must be exact and can never
+    reach a canonical source, projection, receipt, recovery fact, or declaration
+    file.  The declaration itself must be a regular file: a link in its place is
+    refused, never followed.
+    """
+    path = root / VOLATILE_PATHS_PARENT_DIR / VOLATILE_PATHS_FILE
+    # Import lazily because phase2.runtime imports this module's traversal API.
+    from phase2.runtime import assert_safe_path
+    from schema.core import volatile_path_error
+
+    assert_safe_path(path, root=root, allow_missing=True, require_regular=True)
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return ()
+    except OSError as exc:
+        _raise_path_security(f"unable to read volatile paths declaration: {exc}")
+    try:
+        value = json.loads(raw)
+    except ValueError as exc:
+        _raise_path_security(f"invalid volatile paths declaration: {exc}")
+    if not isinstance(value, dict) or value.get("schema") != VOLATILE_PATHS_SCHEMA or value.get("version") != "v1":
+        _raise_path_security("volatile paths declaration is not a v1 task-volatile-paths document")
+    if set(value) != {"schema", "version", VOLATILE_PATHS_KEY}:
+        _raise_path_security("volatile paths declaration must carry exactly schema, version and paths")
+    patterns = value.get(VOLATILE_PATHS_KEY)
+    if not isinstance(patterns, list) or any(not isinstance(pattern, str) for pattern in patterns):
+        _raise_path_security("volatile paths declaration paths must be an array of globs")
+    for pattern in patterns:
+        error = volatile_path_error(pattern)
+        if error:
+            _raise_path_security(f"volatile paths declaration: {error}")
+    return tuple(patterns)
+
+
 def _reject_symlinked_root_components(root: Path) -> Path:
     """Reject root aliases using raw component metadata before resolution."""
     raw = root.expanduser()
@@ -322,6 +378,8 @@ __all__ = [
     "TOOL_ENVIRONMENT_MARKER_FILE", "TOOL_ENVIRONMENT_DIR_NAMES",
     "RUNTIME_CONTROL_DIR_NAMES", "ROOT_PRUNED_DIR_NAMES", "SCAN_EXCLUSIONS_PARENT_DIR",
     "SCAN_EXCLUSIONS_FILE", "SCAN_EXCLUSIONS_SCHEMA", "read_scan_exclusions",
+    "VOLATILE_PATHS_PARENT_DIR", "VOLATILE_PATHS_FILE", "VOLATILE_PATHS_SCHEMA",
+    "VOLATILE_PATHS_KEY", "read_volatile_paths",
     "is_external_checkout_path", "is_git_metadata_path",
     "is_transient_path", "is_tool_environment_root", "is_tool_environment_path",
     "is_canonical_task_path", "iter_scoped_paths", "iter_scoped_paths_unsorted",

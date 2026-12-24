@@ -142,17 +142,41 @@ def volatile_glob_matches(pattern: str, relative: str) -> bool:
 
 
 # Framework files that must stay INDEX-guarded: the canonical sources, the
-# projections and the recovery facts.  A ``volatile_paths`` glob reaching any
-# of them would silence exactly the check that guards it, so it is refused.
+# projections, the recovery facts and the declarations themselves.  A
+# ``volatile_paths`` glob reaching any of them would silence exactly the check
+# that guards it, so it is refused.
 _PROTECTED_CONTRACT_PATHS = (
     "INDEX", "TASK.md", "metadata",
     "task-contract.yaml", "task-contract.yml", "task-contract.json",
     "runtime/state.yaml", "runtime/state/events.jsonl",
     "runtime/state/source-manifest.json", "runtime/state/projection-manifest.json",
     "runtime/steps/", "runtime/receipts/", "subtasks/",
+    "runtime/volatile-paths.json", "runtime/scan-exclusions.json",
     ".mutation-journal.json", ".child-create-journal.json",
     ".mutation-recovery-history.jsonl", "needs_recovery.json", ".hermes-task.json",
 )
+
+
+def volatile_path_error(pattern: Any) -> str | None:
+    """Why one ``volatile_paths`` glob is refused, or None when it is acceptable.
+
+    One validator for both declaration carriers (the contract's field and
+    ``runtime/volatile-paths.json``): the rules are closed and identical.
+    """
+    if not isinstance(pattern, str):
+        return "volatile_paths must be an array of strings"
+    if not pattern or pattern != pattern.strip():
+        return f"volatile_paths entries must be non-empty, unpadded globs: {pattern!r}"
+    if pattern.startswith("/") or "\\" in pattern or "\x00" in pattern:
+        return f"volatile_paths entries must be relative task paths: {pattern!r}"
+    if any(part == ".." for part in pattern.split("/")):
+        return f"volatile_paths entries must not traverse upwards: {pattern!r}"
+    if pattern == "**":
+        return "volatile_paths must not declare everything: the glob ** is refused"
+    for protected in _PROTECTED_CONTRACT_PATHS:
+        if volatile_glob_matches(pattern, protected) or (protected.endswith("/") and pattern.startswith(protected)):
+            return f"volatile_paths must not reach the framework file {protected}: {pattern!r}"
+    return None
 
 
 def _check_volatile_paths(value: Any) -> None:
@@ -163,23 +187,16 @@ def _check_volatile_paths(value: Any) -> None:
     strict readback stale.  Closed refusals: empty or whitespace-padded entries,
     absolute paths, backslashes, ``..`` traversal, the bare ``**``, and any glob
     that reaches a protected framework file.  The field is optional; absent means
-    empty and keeps the old behaviour unchanged.
+    empty and keeps the old behaviour unchanged.  A list fixed at bootstrap lives
+    here; a declaration a live task edits lives in ``runtime/volatile-paths.json``
+    (``scope.read_volatile_paths``), validated by the same rules.
     """
     if not isinstance(value, list) or any(not isinstance(pattern, str) for pattern in value):
         raise ValidationError("volatile_paths must be an array of strings")
     for pattern in value:
-        if not pattern or pattern != pattern.strip():
-            raise ValidationError(f"volatile_paths entries must be non-empty, unpadded globs: {pattern!r}")
-        if pattern.startswith("/") or "\\" in pattern or "\x00" in pattern:
-            raise ValidationError(f"volatile_paths entries must be relative task paths: {pattern!r}")
-        if any(part == ".." for part in pattern.split("/")):
-            raise ValidationError(f"volatile_paths entries must not traverse upwards: {pattern!r}")
-        if pattern == "**":
-            raise ValidationError("volatile_paths must not declare everything: the glob ** is refused")
-        for protected in _PROTECTED_CONTRACT_PATHS:
-            if volatile_glob_matches(pattern, protected) or (protected.endswith("/") and pattern.startswith(protected)):
-                raise ValidationError(
-                    f"volatile_paths must not reach the framework file {protected}: {pattern!r}")
+        error = volatile_path_error(pattern)
+        if error:
+            raise ValidationError(error)
 
 
 def _task(data: Mapping[str, Any]) -> None:

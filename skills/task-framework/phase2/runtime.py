@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from .validator import canonicalize, content_digest, validate_document
-from scope import is_canonical_task_path, iter_scoped_paths
+from scope import is_canonical_task_path, iter_scoped_paths, read_volatile_paths
 from symlink_policy import (
     QUESTION, check_operation, enforce, is_control_path, link_note, links_on_paths, note_write, summarize_paths,
 )
@@ -98,21 +98,55 @@ def _index_stale_error(missing: list[str], extra: list[str], changed: list[str])
     return error
 
 
-def _volatile_path_patterns(contract: Mapping[str, Any]) -> tuple[str, ...]:
+def _contract_volatile_patterns(contract: Mapping[str, Any]) -> tuple[str, ...]:
     value = contract.get("volatile_paths") if isinstance(contract, Mapping) else None
     if not isinstance(value, list):
         return ()
     return tuple(pattern for pattern in value if isinstance(pattern, str) and pattern)
 
 
-def _is_volatile_task_path(relative: str, contract: Mapping[str, Any]) -> bool:
-    """Whether the contract's ``volatile_paths`` globs cover this task-relative path.
+def _volatile_path_patterns(root: Path, contract: Mapping[str, Any]) -> tuple[str, ...]:
+    """The task's effective volatile globs: the contract's list plus the runtime declaration.
+
+    A task declares files that change on their own in
+    ``runtime/volatile-paths.json`` (``scope.read_volatile_paths``).  The
+    contract's own ``volatile_paths`` field is honoured too, but the contract is
+    a canonical source pinned by ``runtime/state/source-manifest.json``, so only
+    a list fixed at bootstrap can live there; the declaration below ``runtime/``
+    is an ordinary INDEX-covered file whose change the guarded
+    ``reindex-apply`` repairs.  A malformed declaration raises
+    ``PathSecurityError``: the declaration removes files from the INDEX, so it
+    refuses the traversal instead of being ignored.
+    """
+    return _contract_volatile_patterns(contract) + read_volatile_paths(root)
+
+
+def _volatile_patterns_for_listing(root: Path) -> tuple[str, ...]:
+    """Volatile globs for a plain file listing (the repair report and its root digest).
+
+    A declared volatile file takes no part in a repair plan's root digest, so a
+    writer that rewrites it between the plan and the apply cannot turn a guarded
+    reindex-apply into a ``CAS_CONFLICT``.  An unreadable contract or declaration
+    is not silently trusted here: the strict readback that follows every repair
+    step reports it in full.
+    """
+    try:
+        contract = _read_contract(root)
+    except (OSError, RuntimeError, ValueError):
+        contract = {}
+    try:
+        return _volatile_path_patterns(root, contract)
+    except (OSError, RuntimeError, ValueError):
+        return _contract_volatile_patterns(contract)
+
+
+def _is_volatile_task_path(relative: str, patterns: Iterable[str]) -> bool:
+    """Whether the declared volatile globs cover this task-relative path.
 
     A declared volatile file changes on its own (a heartbeat, a queue ledger)
     and leaves the INDEX exactly like the operation receipts do.
     """
-    return any(volatile_glob_matches(pattern, relative)
-               for pattern in _volatile_path_patterns(contract))
+    return any(volatile_glob_matches(pattern, relative) for pattern in patterns)
 
 
 class MetadataIntegrityError(RuntimeIntegrityError):
@@ -1570,13 +1604,14 @@ def _write_index(root: Path, contract: Mapping[str, Any]) -> None:
 
 def _index_value(root: Path, contract: Mapping[str, Any]) -> dict[str, Any]:
     """Build the canonical task INDEX without trusting its old contents."""
+    volatile = _volatile_path_patterns(root, contract)
     files = sorted(relative for relative in
                    (str(p.relative_to(root)) for p in iter_scoped_paths(root)
                     if _is_scoped_regular_file(p, root) and p.name != "INDEX"
                     and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl"}
                     and not p.name.endswith(".lock") and "subtasks" not in p.relative_to(root).parts
                     and not _is_repair_receipt(p, root))
-                   if not _is_volatile_task_path(relative, contract))
+                   if not _is_volatile_task_path(relative, volatile))
     return {"contract_digest": content_digest(contract), "entries": files,
             "digests": {
                 entry: content_digest(_guarded_path(
@@ -1622,13 +1657,14 @@ def _validate_index_projection(root: Path, contract: Mapping[str, Any]) -> None:
     digests = index.get("digests")
     if not isinstance(digests, Mapping):
         raise RuntimeIntegrityError("INDEX digests must be an object")
+    volatile = _volatile_path_patterns(root, contract)
     expected = sorted(relative for relative in
                       (str(p.relative_to(root)) for p in iter_scoped_paths(root)
                        if _is_scoped_regular_file(p, root)
                        and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl"}
                        and not p.name.endswith(".lock") and "subtasks" not in p.relative_to(root).parts
                        and not _is_repair_receipt(p, root))
-                      if not _is_volatile_task_path(relative, contract))
+                      if not _is_volatile_task_path(relative, volatile))
     if index.get("contract_digest") != content_digest(contract):
         raise RuntimeIntegrityError("INDEX contract digest mismatch")
     expected_digests = {
@@ -2256,6 +2292,7 @@ def _readback_runtime_unlocked(
             raise RuntimeIntegrityError(f"step brief binding mismatch: {step_id}")
         steps[step_id] = brief
     scoped_entries = list(iter_scoped_paths(root_path))
+    volatile = _volatile_path_patterns(root_path, contract)
     files = sorted(relative for relative in
                    (str(p.relative_to(root_path)) for p in scoped_entries
                     if _is_scoped_regular_file(p, root_path)
@@ -2263,7 +2300,7 @@ def _readback_runtime_unlocked(
                     and not p.name.endswith(".lock")
                     and "subtasks" not in p.relative_to(root_path).parts
                     and not _is_repair_receipt(p, root_path))
-                   if not _is_volatile_task_path(relative, contract))
+                   if not _is_volatile_task_path(relative, volatile))
     task_path = root_path / "TASK.md"
     metadata_path = root_path / "metadata"
     index_path = root_path / "INDEX"
@@ -2482,6 +2519,11 @@ def _readback_runtime_unlocked(
     result["receipts"] = receipt_values
     result["recovery_history"] = recovery_history
     result["projection_manifest"] = copy.deepcopy(projection_manifest)
+    # The effective volatile declaration is reported, never trusted: it is read
+    # from the contract plus runtime/volatile-paths.json (its own digest is an
+    # ordinary INDEX entry), so a reader sees which paths this readback left
+    # out of the INDEX comparison.
+    result["volatile_paths"] = list(volatile)
     result["snapshot_id"] = content_digest({
         "contract": contract, "state": state, "events": events,
         "receipts": receipt_values, "source_manifest": manifest,
