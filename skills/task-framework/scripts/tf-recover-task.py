@@ -505,7 +505,12 @@ def _verify(service: GuardedMutationService, task: Path, before: Mapping[str, An
     receipt = result.get("receipt") if isinstance(result.get("receipt"), Mapping) else None
     expected_new: set[str] = set()
     if result.get("replayed") is not True and receipt is not None:
-        expected_new = {f"runtime/receipts/{receipt.get('receipt_id')}.json"}
+        path = f"runtime/receipts/{receipt.get('receipt_id')}.json"
+        # A receipt that was already on disk under that exact name is reused, not added:
+        # finishing an interrupted apply against a pre-attempt-id receipt keeps the base
+        # name (phase2.repair._plan_receipt_path / _apply_plan) and writes no new file.
+        if path.rsplit("/", 1)[-1] not in (before.get("receipts") or {}):
+            expected_new = {path}
     verification["expected_new_receipts"] = sorted(expected_new)
     verification["receipt_added_matches"] = set(verification["tree_diff"]["added"]) == expected_new
     verification["all_passed"] = all(verification[key] for key in (
@@ -730,10 +735,11 @@ def _run(args: argparse.Namespace, output: dict[str, Any], progress: _Progress) 
         result = {"ok": False, "code": getattr(exc, "code", "BLOCKED"), "message": str(exc), "mutation_applied": False,
                   "readback": False, "exception": type(exc).__name__}
     if result.get("ok") is not True:
-        if _tree_touched(task, before):
+        touched = _tree_touched(task, before)
+        if touched:
             verification = _verify(service, task, before, result, allowed_changed)
             output["apply"] = {"result": _result_summary(result), "approval": approval, "verification": verification}
-            output["mutation_applied"] = True
+            output["mutation_applied"] = touched
             # The caller of a half-written apply also needs the class of work to go to next.
             return _finish(output, "verify-failed", EXIT_VERIFY_FAILED, _refusal_for_result(result))
         return _finish(output, "refused", EXIT_REFUSED, _refusal_for_result(result))

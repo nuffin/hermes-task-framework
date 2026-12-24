@@ -772,6 +772,61 @@ def test_verify_fails_when_the_result_claims_a_receipt_the_tree_does_not_have(tm
     assert "receipt_added_matches" in captured.err
 
 
+def test_reused_legacy_receipt_needs_no_new_file(tmp_path, monkeypatch, capsys):
+    """The framework finishes an interrupted apply by reusing a pre-attempt-id receipt under its
+    base name (phase2.repair._plan_receipt_path and _apply_plan), so the receipt the result names
+    already existed and the tree gains nothing.  That is a success, not verify-failed."""
+    root = tmp_path / "tasks" / "task"
+    make_task(root)
+    seed_recovery(root)
+    # A real apply on this fixture writes its receipt without an attempt_id (no dispatch event):
+    # that is the legacy shape whose slot the framework reuses under the same base name.
+    code, applied, _ = run(root, root.parent, "apply")
+    assert code == 0 and applied["decision"] == "applied"
+    legacy_id = applied["apply"]["result"]["receipt"]["receipt_id"]
+    legacy_raw = receipts(root)[legacy_id + ".json"]
+    assert "attempt_id" not in json.loads(legacy_raw)
+    seed_index_drift(root)
+    module = load_driver()
+    report = module.repair_check(root)
+
+    class LegacyReceiptReuse:
+        """ok/readback true, no replayed flag, the receipt it names was already on disk."""
+
+        def __init__(self, root, authorized_root=None):
+            pass
+
+        def _identity(self, actor):
+            return dict(actor)
+
+        def repair(self, mode="apply", **kwargs):
+            if mode == "check":
+                return {"valid": True, "findings_detail": [], "files": list(report.get("files") or [])}
+            return {"ok": True, "code": "OK", "mode": "W", "readback": True, "mutation_applied": True,
+                    "plan_digest": kwargs.get("plan_digest"),
+                    "receipt": {"receipt_id": legacy_id, "kind": "repair"},
+                    "write_set": [], "system_set": []}
+
+        def describe(self):
+            return {"readback": True, "code": "OK"}
+
+    monkeypatch.setattr(module, "GuardedMutationService", LegacyReceiptReuse)
+    before = tree(root)
+    quiet_tree(root)
+    code = module.main([str(root), str(root.parent), "apply"])
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert code == 0 and payload["decision"] == "applied"
+    verification = payload["apply"]["verification"]
+    assert verification["expected_new_receipts"] == []
+    assert verification["receipt_added_matches"] is True
+    assert verification["all_passed"] is True
+    assert payload["mutation_applied"] is False  # measured: the reused receipt added no file
+    assert tree(root) == before
+    assert receipts(root)[legacy_id + ".json"] == legacy_raw  # reused bytes, not rewritten
+
+
 def test_authorize_refuses_outside_task_even_with_a_service_that_checks_nothing(tmp_path, monkeypatch, capsys):
     root = tmp_path / "tasks" / "task"
     make_task(root)
