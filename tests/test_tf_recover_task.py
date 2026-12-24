@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT / "skills" / "task-framework"))
 from phase2.mutation import MutationService
 from phase2.repair import repair_check
 from phase3.identity import _allowlisted_script
-from phase3.service import GuardedMutationService
+from phase3.service import GuardedMutationService, Phase3Error
 
 DRIVER = ROOT / "skills" / "task-framework" / "scripts" / "tf-recover-task.py"
 MARKER = "needs_recovery.json"
@@ -63,6 +63,13 @@ def seed_recovery(root: Path) -> None:
     (root / "INDEX").write_text(json.dumps(index, sort_keys=True) + "\n", encoding="utf-8")
     (root / MARKER).write_text(json.dumps({"schema": "recovery", "version": "v1", "needs_recovery": True, "error": "seeded-marker-fact"}) + "\n", encoding="utf-8")
     (root / JOURNAL).write_text(json.dumps({"schema": "mutation-journal", "version": "v1", "phase": "needs_recovery", "root": str(root)}) + "\n", encoding="utf-8")
+
+
+def seed_index_drift(root: Path) -> None:
+    """Stale INDEX only, no markers: findings non-empty while nothing trips a replay."""
+    index = json.loads((root / "INDEX").read_text(encoding="utf-8"))
+    index["digests"]["TASK.md"] = "0" * 64
+    (root / "INDEX").write_text(json.dumps(index, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def tree(root: Path) -> dict:
@@ -514,3 +521,364 @@ def test_unclassified_exception_after_the_write_exits_one(tmp_path, monkeypatch,
     assert "Traceback" not in captured.err
     # The apply itself completed: both markers are gone, only the verification was cut short.
     assert not (root / MARKER).exists() and not (root / JOURNAL).exists()
+
+
+def foreign_journal_fixture(root: Path) -> None:
+    """The 2026-12-23 field shape: the open journal belongs to another guarded writer."""
+    (root / JOURNAL).write_text(json.dumps({
+        "schema": "mutation-journal", "version": "v1", "phase": "needs_recovery",
+        "root": str(root), "operation": "source-rebaseline", "plan_digest": "a" * 64,
+    }) + "\n", encoding="utf-8")
+
+
+def test_foreign_journal_refuses_the_dry_run_without_a_plan(tmp_path):
+    root = tmp_path / "tasks" / "task"
+    make_task(root)
+    seed_recovery(root)
+    foreign_journal_fixture(root)
+    before = tree(root)
+
+    code, payload, stderr = run(root, root.parent)
+
+    assert code == 2 and payload["decision"] == "refused"
+    assert payload["refusal"]["code"] == "PENDING_FOREIGN_JOURNAL"
+    assert payload["refusal"]["route"] == "foreign-journal-open"
+    assert "never take over another guarded write's journal" in payload["refusal"]["message"]
+    assert "source-rebaseline --apply --plan-digest" in payload["refusal"]["next_command_hint"]
+    assert payload["plan"] is None and payload["approval_template"] is None
+    assert payload["mutation_applied"] is False
+    assert payload["classification"] == []
+    assert "日志属于另一个受保护写手" in stderr
+    assert tree(root) == before
+
+
+def test_foreign_journal_refuses_the_apply_with_zero_writes(tmp_path):
+    root = tmp_path / "tasks" / "task"
+    make_task(root)
+    seed_recovery(root)
+    foreign_journal_fixture(root)
+    before = tree(root)
+
+    code, payload, _ = run(root, root.parent, "apply")
+
+    assert code == 2 and payload["decision"] == "refused"
+    assert payload["refusal"]["code"] == "PENDING_FOREIGN_JOURNAL"
+    assert payload["refusal"]["route"] == "foreign-journal-open"
+    assert payload["mutation_applied"] is False and payload["plan"] is None
+    assert tree(root) == before  # the apply path refuses on the same shared gate
+
+
+def test_apply_result_refusal_separates_the_foreign_journal_from_source_invalid():
+    module = load_driver()
+    foreign = module._refusal_for_result({
+        "code": "RECOVERY_REQUIRED",
+        "message": ("the open mutation journal belongs to `source-rebaseline` (phase written, plan_digest ab); "
+                    "repair-apply and reindex-apply never take over another guarded write's journal; "
+                    "finish the source-rebaseline apply with its own command first; nothing was written"),
+    })
+    assert foreign.route == module.ROUTE_FOREIGN_JOURNAL
+    source = module._refusal_for_result({"code": "RECOVERY_REQUIRED", "message": "recovery facts are incomplete; source_valid is false"})
+    assert source.route == module.ROUTE_SOURCE_INVALID
+
+
+def test_verify_failed_reports_mutation_applied_from_the_measured_tree(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "tasks" / "task"
+    make_task(root)
+    seed_recovery(root)
+    module = load_driver()
+
+    class LyingService:
+        """Claims ok/readback/mutation_applied while writing nothing (the P8d probe shape)."""
+
+        def __init__(self, root, authorized_root=None):
+            pass
+
+        def _identity(self, actor):
+            return dict(actor)
+
+        def repair(self, mode="apply", **kwargs):
+            if mode == "check":
+                return {"valid": False, "findings_detail": [{"code": "INDEX_DRIFT", "path": "INDEX", "message": "still drifted"}], "files": []}
+            return {"ok": True, "code": "OK", "mode": "W", "mutation_applied": True, "readback": True}
+
+        def describe(self):
+            return {"readback": True, "code": "OK"}
+
+    monkeypatch.setattr(module, "GuardedMutationService", LyingService)
+    before = tree(root)
+    quiet_tree(root)
+    code = module.main([str(root), str(root.parent), "apply"])
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert code == 1 and payload["decision"] == "verify-failed"
+    # measured: the service claimed a write, the tree says nothing was written
+    assert payload["mutation_applied"] is False
+    assert payload["apply"]["verification"]["repair_check_clean"] is False
+    assert (root / MARKER).exists() and (root / JOURNAL).exists()
+    assert tree(root) == before
+
+
+def test_verify_failed_after_a_partial_write_carries_the_refusal_route(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "tasks" / "task"
+    make_task(root)
+    seed_recovery(root)
+    module = load_driver()
+
+    class HalfWriter:
+        """Writes one history line, then refuses: the half-written apply shape."""
+
+        def __init__(self, root, authorized_root=None):
+            self.root = Path(root)
+
+        def _identity(self, actor):
+            return dict(actor)
+
+        def repair(self, mode="apply", **kwargs):
+            if mode == "check":
+                return {"valid": True, "findings_detail": [], "files": []}
+            with (self.root / HISTORY).open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps({"schema": "mutation-recovery-history", "version": "v1",
+                                         "stage": "before-apply", "path": MARKER,
+                                         "raw_base64": base64.b64encode(b"probe").decode("utf-8"),
+                                         "raw_digest": hashlib.sha256(b"probe").hexdigest()}) + "\n")
+            return {"ok": False, "code": "CAS_CONFLICT", "message": "probe half-write conflict",
+                    "mutation_applied": False, "readback": False}
+
+        def describe(self):
+            return {"readback": True, "code": "OK"}
+
+    monkeypatch.setattr(module, "GuardedMutationService", HalfWriter)
+    quiet_tree(root)
+    code = module.main([str(root), str(root.parent), "apply"])
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert code == 1 and payload["decision"] == "verify-failed"
+    assert payload["mutation_applied"] is True
+    assert payload["refusal"] is not None  # the class of work travels with the report
+    assert payload["refusal"]["code"] == "CAS_CONFLICT"
+    assert payload["refusal"]["route"] == module.ROUTE_STALE_PLAN
+    assert "该找哪类工作" in captured.err
+
+
+def test_identity_failure_routes_by_code_not_by_the_path_class(tmp_path, monkeypatch, capsys):
+    module = load_driver()
+    cases = (("IDENTITY_MISMATCH", "framework-fix-with-exact-fixture"), ("TARGET_NOT_AUTHORIZED", "not-authorized"))
+    for error_code, expected_route in cases:
+        root = tmp_path / error_code / "tasks" / "task"
+        make_task(root)
+        seed_recovery(root)
+
+        class IdentityBoom:
+            def __init__(self, root, authorized_root=None):
+                pass
+
+            def _identity(self, actor):
+                raise Phase3Error(error_code, "probe-identity-refusal")
+
+        monkeypatch.setattr(module, "GuardedMutationService", IdentityBoom)
+        before = tree(root)
+        quiet_tree(root)
+        code = module.main([str(root), str(root.parent), "apply"])
+
+        captured = capsys.readouterr()
+        payload = json.loads(captured.out)
+        assert code == 2 and payload["decision"] == "refused", error_code
+        assert payload["refusal"]["code"] == error_code
+        assert payload["refusal"]["route"] == expected_route, error_code
+        assert payload["plan"] is None
+        assert tree(root) == before
+
+
+def test_replayed_result_reports_decision_replayed(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "tasks" / "task"
+    make_task(root)
+    seed_index_drift(root)
+    module = load_driver()
+    report = module.repair_check(root)  # real check on the real drift, for the stub's recheck
+
+    class ReplayService:
+        """The concurrent-recoverer shape: ok/readback true, replayed true, nothing written."""
+
+        def __init__(self, root, authorized_root=None):
+            pass
+
+        def _identity(self, actor):
+            return dict(actor)
+
+        def repair(self, mode="apply", **kwargs):
+            if mode == "check":
+                return {"valid": True, "findings_detail": [], "files": list(report.get("files") or [])}
+            return {"ok": True, "code": "OK", "mode": "W", "replayed": True, "readback": True,
+                    "mutation_applied": False, "plan_digest": kwargs.get("plan_digest"),
+                    "receipt": {"receipt_id": "receipt-repair-apply-" + "ab" * 10, "kind": "repair"},
+                    "write_set": [], "system_set": []}
+
+        def describe(self):
+            return {"readback": True, "code": "OK"}
+
+    monkeypatch.setattr(module, "GuardedMutationService", ReplayService)
+    before = tree(root)
+    quiet_tree(root)
+    code = module.main([str(root), str(root.parent), "apply"])
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert code == 0 and payload["decision"] == "replayed"
+    assert payload["mutation_applied"] is False  # measured: the replay wrote nothing here
+    assert payload["apply"]["result"]["replayed"] is True
+    assert payload["apply"]["verification"]["all_passed"] is True
+    assert tree(root) == before  # the INDEX drift is still there, untouched by this process
+
+
+def test_verify_fails_when_the_result_claims_a_receipt_the_tree_does_not_have(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "tasks" / "task"
+    make_task(root)
+    seed_index_drift(root)
+    module = load_driver()
+    report = module.repair_check(root)
+
+    class PhantomReceipt:
+        """ok/readback true but names a receipt it never wrote."""
+
+        def __init__(self, root, authorized_root=None):
+            pass
+
+        def _identity(self, actor):
+            return dict(actor)
+
+        def repair(self, mode="apply", **kwargs):
+            if mode == "check":
+                return {"valid": True, "findings_detail": [], "files": list(report.get("files") or [])}
+            return {"ok": True, "code": "OK", "mode": "W", "readback": True, "mutation_applied": True,
+                    "plan_digest": kwargs.get("plan_digest"),
+                    "receipt": {"receipt_id": "receipt-repair-apply-" + "cd" * 10, "kind": "repair"},
+                    "write_set": [], "system_set": []}
+
+        def describe(self):
+            return {"readback": True, "code": "OK"}
+
+    monkeypatch.setattr(module, "GuardedMutationService", PhantomReceipt)
+    quiet_tree(root)
+    code = module.main([str(root), str(root.parent), "apply"])
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert code == 1 and payload["decision"] == "verify-failed"
+    verification = payload["apply"]["verification"]
+    assert verification["receipt_added_matches"] is False
+    assert verification["expected_new_receipts"] == ["runtime/receipts/receipt-repair-apply-" + "cd" * 10 + ".json"]
+    assert "receipt_added_matches" in captured.err
+
+
+def test_reused_legacy_receipt_needs_no_new_file(tmp_path, monkeypatch, capsys):
+    """The framework finishes an interrupted apply by reusing a pre-attempt-id receipt under its
+    base name (phase2.repair._plan_receipt_path and _apply_plan), so the receipt the result names
+    already existed and the tree gains nothing.  That is a success, not verify-failed."""
+    root = tmp_path / "tasks" / "task"
+    make_task(root)
+    seed_recovery(root)
+    # A real apply on this fixture writes its receipt without an attempt_id (no dispatch event):
+    # that is the legacy shape whose slot the framework reuses under the same base name.
+    code, applied, _ = run(root, root.parent, "apply")
+    assert code == 0 and applied["decision"] == "applied"
+    legacy_id = applied["apply"]["result"]["receipt"]["receipt_id"]
+    legacy_raw = receipts(root)[legacy_id + ".json"]
+    assert "attempt_id" not in json.loads(legacy_raw)
+    seed_index_drift(root)
+    module = load_driver()
+    report = module.repair_check(root)
+
+    class LegacyReceiptReuse:
+        """ok/readback true, no replayed flag, the receipt it names was already on disk."""
+
+        def __init__(self, root, authorized_root=None):
+            pass
+
+        def _identity(self, actor):
+            return dict(actor)
+
+        def repair(self, mode="apply", **kwargs):
+            if mode == "check":
+                return {"valid": True, "findings_detail": [], "files": list(report.get("files") or [])}
+            return {"ok": True, "code": "OK", "mode": "W", "readback": True, "mutation_applied": True,
+                    "plan_digest": kwargs.get("plan_digest"),
+                    "receipt": {"receipt_id": legacy_id, "kind": "repair"},
+                    "write_set": [], "system_set": []}
+
+        def describe(self):
+            return {"readback": True, "code": "OK"}
+
+    monkeypatch.setattr(module, "GuardedMutationService", LegacyReceiptReuse)
+    before = tree(root)
+    quiet_tree(root)
+    code = module.main([str(root), str(root.parent), "apply"])
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert code == 0 and payload["decision"] == "applied"
+    verification = payload["apply"]["verification"]
+    assert verification["expected_new_receipts"] == []
+    assert verification["receipt_added_matches"] is True
+    assert verification["all_passed"] is True
+    assert payload["mutation_applied"] is False  # measured: the reused receipt added no file
+    assert tree(root) == before
+    assert receipts(root)[legacy_id + ".json"] == legacy_raw  # reused bytes, not rewritten
+
+
+def test_authorize_refuses_outside_task_even_with_a_service_that_checks_nothing(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "tasks" / "task"
+    make_task(root)
+    seed_recovery(root)
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    module = load_driver()
+
+    class TrustAll:
+        """Validates nothing: with this service only the driver's own _authorize can refuse."""
+
+        def __init__(self, root, authorized_root=None):
+            pass
+
+    monkeypatch.setattr(module, "GuardedMutationService", TrustAll)
+    before = tree(root)
+    quiet_tree(root)
+    code = module.main([str(root), str(outside), "apply"])
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert code == 2 and payload["decision"] == "refused"
+    assert payload["refusal"]["code"] == "TARGET_NOT_AUTHORIZED"
+    assert payload["refusal"]["route"] == "not-authorized"
+    assert payload["mutation_applied"] is False
+    assert tree(root) == before  # refused by the driver's own containment gate, zero writes
+
+
+def test_verify_fails_when_the_whole_tree_comparison_fails_even_with_a_clean_recheck(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "tasks" / "task"
+    make_task(root)
+    seed_index_drift(root)
+    module = load_driver()
+    real_invoke = module.invoke
+
+    def invoke_minus_task_md(service, command, *args, **kwargs):
+        result = real_invoke(service, command, *args, **kwargs)
+        if command == "repair-check":
+            result = dict(result)
+            result["files"] = [path for path in (result.get("files") or []) if path != "TASK.md"]
+        return result
+
+    monkeypatch.setattr(module, "invoke", invoke_minus_task_md)
+
+    quiet_tree(root)
+    code = module.main([str(root), str(root.parent), "apply"])
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert code == 1 and payload["decision"] == "verify-failed"
+    verification = payload["apply"]["verification"]
+    assert verification["repair_check_clean"] is True   # the recheck itself is clean
+    assert verification["tree_diff"]["ok"] is False     # only the whole-tree comparison is not
+    assert verification["tree_diff"]["removed"] == ["TASK.md"]
+    assert "tree_diff" in captured.err and "未全过" in captured.err
