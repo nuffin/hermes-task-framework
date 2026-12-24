@@ -721,7 +721,9 @@ def _run(args: argparse.Namespace, output: dict[str, Any], progress: _Progress) 
     verification = _verify(service, task, before, result, allowed_changed)
     output["apply"] = {"result": _result_summary(result), "approval": approval, "verification": verification,
                        "expected_plan_digest": args.expect_plan_digest}
-    output["mutation_applied"] = bool(result.get("mutation_applied"))
+    # Measured, not the service's claim: a service that reports a write it never made
+    # (ok/readback true over an untouched tree) is reported as nothing written.
+    output["mutation_applied"] = _tree_touched(task, before)
     return _finish(output, "applied" if verification["all_passed"] else "verify-failed", EXIT_OK if verification["all_passed"] else EXIT_VERIFY_FAILED)
 
 

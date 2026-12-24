@@ -572,3 +572,41 @@ def test_apply_result_refusal_separates_the_foreign_journal_from_source_invalid(
     assert foreign.route == module.ROUTE_FOREIGN_JOURNAL
     source = module._refusal_for_result({"code": "RECOVERY_REQUIRED", "message": "recovery facts are incomplete; source_valid is false"})
     assert source.route == module.ROUTE_SOURCE_INVALID
+
+
+def test_verify_failed_reports_mutation_applied_from_the_measured_tree(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "tasks" / "task"
+    make_task(root)
+    seed_recovery(root)
+    module = load_driver()
+
+    class LyingService:
+        """Claims ok/readback/mutation_applied while writing nothing (the P8d probe shape)."""
+
+        def __init__(self, root, authorized_root=None):
+            pass
+
+        def _identity(self, actor):
+            return dict(actor)
+
+        def repair(self, mode="apply", **kwargs):
+            if mode == "check":
+                return {"valid": False, "findings_detail": [{"code": "INDEX_DRIFT", "path": "INDEX", "message": "still drifted"}], "files": []}
+            return {"ok": True, "code": "OK", "mode": "W", "mutation_applied": True, "readback": True}
+
+        def describe(self):
+            return {"readback": True, "code": "OK"}
+
+    monkeypatch.setattr(module, "GuardedMutationService", LyingService)
+    before = tree(root)
+    quiet_tree(root)
+    code = module.main([str(root), str(root.parent), "apply"])
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert code == 1 and payload["decision"] == "verify-failed"
+    # measured: the service claimed a write, the tree says nothing was written
+    assert payload["mutation_applied"] is False
+    assert payload["apply"]["verification"]["repair_check_clean"] is False
+    assert (root / MARKER).exists() and (root / JOURNAL).exists()
+    assert tree(root) == before
