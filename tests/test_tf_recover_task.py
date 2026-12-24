@@ -730,3 +730,43 @@ def test_replayed_result_reports_decision_replayed(tmp_path, monkeypatch, capsys
     assert payload["apply"]["result"]["replayed"] is True
     assert payload["apply"]["verification"]["all_passed"] is True
     assert tree(root) == before  # the INDEX drift is still there, untouched by this process
+
+
+def test_verify_fails_when_the_result_claims_a_receipt_the_tree_does_not_have(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "tasks" / "task"
+    make_task(root)
+    seed_index_drift(root)
+    module = load_driver()
+    report = module.repair_check(root)
+
+    class PhantomReceipt:
+        """ok/readback true but names a receipt it never wrote."""
+
+        def __init__(self, root, authorized_root=None):
+            pass
+
+        def _identity(self, actor):
+            return dict(actor)
+
+        def repair(self, mode="apply", **kwargs):
+            if mode == "check":
+                return {"valid": True, "findings_detail": [], "files": list(report.get("files") or [])}
+            return {"ok": True, "code": "OK", "mode": "W", "readback": True, "mutation_applied": True,
+                    "plan_digest": kwargs.get("plan_digest"),
+                    "receipt": {"receipt_id": "receipt-repair-apply-" + "cd" * 10, "kind": "repair"},
+                    "write_set": [], "system_set": []}
+
+        def describe(self):
+            return {"readback": True, "code": "OK"}
+
+    monkeypatch.setattr(module, "GuardedMutationService", PhantomReceipt)
+    quiet_tree(root)
+    code = module.main([str(root), str(root.parent), "apply"])
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert code == 1 and payload["decision"] == "verify-failed"
+    verification = payload["apply"]["verification"]
+    assert verification["receipt_added_matches"] is False
+    assert verification["expected_new_receipts"] == ["runtime/receipts/receipt-repair-apply-" + "cd" * 10 + ".json"]
+    assert "receipt_added_matches" in captured.err

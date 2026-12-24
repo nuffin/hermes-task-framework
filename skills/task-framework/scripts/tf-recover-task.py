@@ -500,9 +500,17 @@ def _verify(service: GuardedMutationService, task: Path, before: Mapping[str, An
     described = invoke(service, "describe")
     verification["describe_readback"] = described.get("readback") is True and described.get("code") == "OK"
     verification["describe_code"] = described.get("code")
+    # The only additions allowed are new receipts, and they must be exactly the receipt the
+    # result names (a replay names the original receipt and must add nothing).
+    receipt = result.get("receipt") if isinstance(result.get("receipt"), Mapping) else None
+    expected_new: set[str] = set()
+    if result.get("replayed") is not True and receipt is not None:
+        expected_new = {f"runtime/receipts/{receipt.get('receipt_id')}.json"}
+    verification["expected_new_receipts"] = sorted(expected_new)
+    verification["receipt_added_matches"] = set(verification["tree_diff"]["added"]) == expected_new
     verification["all_passed"] = all(verification[key] for key in (
         "service_ok_and_readback", "markers_gone", "receipts_unchanged", "repair_check_clean", "describe_readback",
-    )) and verification["history"]["ok"] and verification["tree_diff"]["ok"]
+    )) and verification["history"]["ok"] and verification["tree_diff"]["ok"] and verification["receipt_added_matches"]
     return verification
 
 
