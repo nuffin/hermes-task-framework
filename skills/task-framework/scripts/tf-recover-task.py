@@ -508,7 +508,7 @@ def _verify(service: GuardedMutationService, task: Path, before: Mapping[str, An
 
 def _result_summary(result: Mapping[str, Any]) -> dict[str, Any]:
     keys = ("ok", "code", "mode", "command", "exit_code", "message", "plan_digest", "write_set", "system_set",
-            "mutation_applied", "readback", "snapshot_id", "recovery_cleared", "recovery_history_digest",
+            "mutation_applied", "readback", "replayed", "snapshot_id", "recovery_cleared", "recovery_history_digest",
             "pre_digest", "post_digest", "receipt", "evidence", "exception")
     return {key: result[key] for key in keys if key in result}
 
@@ -736,7 +736,10 @@ def _run(args: argparse.Namespace, output: dict[str, Any], progress: _Progress) 
     # Measured, not the service's claim: a service that reports a write it never made
     # (ok/readback true over an untouched tree) is reported as nothing written.
     output["mutation_applied"] = _tree_touched(task, before)
-    return _finish(output, "applied" if verification["all_passed"] else "verify-failed", EXIT_OK if verification["all_passed"] else EXIT_VERIFY_FAILED)
+    # A verified replay (another recoverer already wrote exactly this plan) is its own
+    # decision: the task is healthy, but this process wrote nothing.
+    decision = "replayed" if result.get("replayed") is True else "applied"
+    return _finish(output, decision if verification["all_passed"] else "verify-failed", EXIT_OK if verification["all_passed"] else EXIT_VERIFY_FAILED)
 
 
 if __name__ == "__main__":

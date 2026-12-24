@@ -65,6 +65,13 @@ def seed_recovery(root: Path) -> None:
     (root / JOURNAL).write_text(json.dumps({"schema": "mutation-journal", "version": "v1", "phase": "needs_recovery", "root": str(root)}) + "\n", encoding="utf-8")
 
 
+def seed_index_drift(root: Path) -> None:
+    """Stale INDEX only, no markers: findings non-empty while nothing trips a replay."""
+    index = json.loads((root / "INDEX").read_text(encoding="utf-8"))
+    index["digests"]["TASK.md"] = "0" * 64
+    (root / "INDEX").write_text(json.dumps(index, sort_keys=True) + "\n", encoding="utf-8")
+
+
 def tree(root: Path) -> dict:
     """Every file below root (and links, as links) with its bytes: the dry run must not change one of them."""
     values = {}
@@ -682,3 +689,44 @@ def test_identity_failure_routes_by_code_not_by_the_path_class(tmp_path, monkeyp
         assert payload["refusal"]["route"] == expected_route, error_code
         assert payload["plan"] is None
         assert tree(root) == before
+
+
+def test_replayed_result_reports_decision_replayed(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "tasks" / "task"
+    make_task(root)
+    seed_index_drift(root)
+    module = load_driver()
+    report = module.repair_check(root)  # real check on the real drift, for the stub's recheck
+
+    class ReplayService:
+        """The concurrent-recoverer shape: ok/readback true, replayed true, nothing written."""
+
+        def __init__(self, root, authorized_root=None):
+            pass
+
+        def _identity(self, actor):
+            return dict(actor)
+
+        def repair(self, mode="apply", **kwargs):
+            if mode == "check":
+                return {"valid": True, "findings_detail": [], "files": list(report.get("files") or [])}
+            return {"ok": True, "code": "OK", "mode": "W", "replayed": True, "readback": True,
+                    "mutation_applied": False, "plan_digest": kwargs.get("plan_digest"),
+                    "receipt": {"receipt_id": "receipt-repair-apply-" + "ab" * 10, "kind": "repair"},
+                    "write_set": [], "system_set": []}
+
+        def describe(self):
+            return {"readback": True, "code": "OK"}
+
+    monkeypatch.setattr(module, "GuardedMutationService", ReplayService)
+    before = tree(root)
+    quiet_tree(root)
+    code = module.main([str(root), str(root.parent), "apply"])
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert code == 0 and payload["decision"] == "replayed"
+    assert payload["mutation_applied"] is False  # measured: the replay wrote nothing here
+    assert payload["apply"]["result"]["replayed"] is True
+    assert payload["apply"]["verification"]["all_passed"] is True
+    assert tree(root) == before  # the INDEX drift is still there, untouched by this process
