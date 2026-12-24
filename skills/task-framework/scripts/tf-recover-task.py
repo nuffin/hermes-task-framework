@@ -3,15 +3,21 @@
 
     python3 scripts/tf-recover-task.py <task-root> <authorized-root> [apply] [--expect-plan-digest <64 hex>]
 
-Dry run (read-only): the same ``repair-check`` path as ``scripts/cli.py`` (through
-``GuardedMutationService``), every finding classified with the guarded-recovery table,
-and — when ``source_valid`` — a ``repair_fill_plan`` plan with its ``plan_digest`` and
-an approval template.  The dry run writes nothing anywhere: the plan lives in process
-memory only.  stdout carries exactly one JSON document; the Chinese summary goes to
-stderr.  The task's identity is built with every identity environment variable of this
-process removed, ``HERMES_MODEL_RESOLVER_ALLOWLIST`` included: a script-path resolver
-recorded in ``runtime/state.yaml`` is therefore never executed by this driver (such a
-task is refused, exit 2).
+Dry run (read-only): the same ``repair-check`` path as ``scripts/cli.py`` —
+``phase2.repair.repair_check`` called directly; the service's ``repair("check")`` is
+the same function plus a command envelope — every finding classified with the
+guarded-recovery table, and — when ``source_valid`` — a ``repair_fill_plan`` plan
+with its ``plan_digest`` and an approval template.  Before the classification the
+dry run and the apply share one read-only gate: a journal whose ``operation``
+belongs to another guarded writer (``source-rebaseline``) is refused as
+``PENDING_FOREIGN_JOURNAL`` (exit 2, no plan, no approval template) — that journal
+is its own writer's to finish, and the apply-path ``RECOVERY_REQUIRED`` refusal
+carrying the same message routes the same way.  The dry run writes nothing anywhere:
+the plan lives in process memory only.  stdout carries exactly one JSON document;
+the Chinese summary goes to stderr.  The task's identity is built with every identity
+environment variable of this process removed, ``HERMES_MODEL_RESOLVER_ALLOWLIST``
+included: a script-path resolver recorded in ``runtime/state.yaml`` is therefore never
+executed by this driver (such a task is refused, exit 2).
 
 Apply: check and plan are recomputed in the same process, the approval is built exactly
 as the guarded service validates it (``_approval_ok``), the actor is the task's own
@@ -49,7 +55,7 @@ sys.path.insert(0, str(FRAMEWORK_ROOT))
 
 from phase2.mutation import MutationRejected  # noqa: E402
 from phase2.repository import RepositoryPolicyError  # noqa: E402
-from phase2.repair import _JOURNAL, _RECOVERY, _RECOVERY_HISTORY, repair_check, repair_fill_plan  # noqa: E402
+from phase2.repair import _JOURNAL, _RECOVERY, _RECOVERY_HISTORY, _foreign_journal_refusal, repair_check, repair_fill_plan  # noqa: E402
 from phase2.runtime import PathSecurityError, RuntimeIntegrityError, assert_safe_path  # noqa: E402
 from phase2.validator import content_digest  # noqa: E402
 from phase3.cli import _actor  # noqa: E402
@@ -98,6 +104,7 @@ ROUTE_EVENT_STREAM = "event-stream-empty-blocked"
 ROUTE_NOT_AUTHORIZED = "not-authorized"
 ROUTE_STALE_PLAN = "plan-stale-rerun-dry-run"
 ROUTE_RECENT_WRITES = "recent-writes-stop-writers"
+ROUTE_FOREIGN_JOURNAL = "foreign-journal-open"
 
 ROUTE_TEXT = {
     ROUTE_REPAIR: "可修：走受保护 repair-apply（本工具带 apply 执行）。",
@@ -113,6 +120,10 @@ ROUTE_TEXT = {
     ROUTE_RECENT_WRITES: (
         "任务树里还有别的写入者在改 INDEX 收录的文件（队列守护、心跳、簿记）；先停掉它们，"
         "或确认无碍后带 --quiet-confirmed 再跑。恢复与任何 apply 期间，其它写入者必须停。"
+    ),
+    ROUTE_FOREIGN_JOURNAL: (
+        "日志属于另一个受保护写手（如 source-rebaseline）；按消息里的续写命令续写，"
+        "不要手清标记、日志或恢复历史。"
     ),
 }
 
@@ -317,6 +328,28 @@ def _classify(findings: list[Mapping[str, Any]], source_valid: bool) -> tuple[li
     return classification, refusal
 
 
+def _foreign_journal_gate(task: Path) -> Refusal | None:
+    """``repair-apply``/``reindex-apply`` never take over another guarded write's open journal.
+
+    The framework's own refusal (``phase2.repair._foreign_journal_refusal``) is the single
+    judgment: a journal whose ``operation`` belongs to another guarded writer (``source-
+    rebaseline`` today) is that writer's own to finish; journals without an ``operation`` —
+    the seeded and pre-1.6 shapes — keep the ordinary classification.  Read-only; the dry
+    run and the apply share it, before any plan is built.
+    """
+    try:
+        refusal = _foreign_journal_refusal(task)
+    except PathSecurityError as exc:
+        raise Refusal("PATH_ESCAPE", f"恢复日志路径未通过仓库链接规矩：{exc}", ROUTE_NOT_AUTHORIZED) from exc
+    if refusal is None:
+        return None
+    message = str(refusal.get("message", ""))
+    finding = {"code": "PENDING_FOREIGN_JOURNAL", "path": _JOURNAL, "message": message,
+               "journal": refusal.get("journal")}
+    return Refusal("PENDING_FOREIGN_JOURNAL", message, ROUTE_FOREIGN_JOURNAL,
+                   str(refusal.get("next_command", "")), finding)
+
+
 def _approval_template(plan: Mapping[str, Any], service_actor: Mapping[str, Any]) -> dict[str, Any]:
     """Exactly the keys `_approval_ok` requires, bound to the plan and the task's identity."""
     return {
@@ -478,6 +511,10 @@ def _refusal_for_result(result: Mapping[str, Any]) -> Refusal:
         return Refusal(code, "规范事件流为空：没有可绑定回执的源事件。", ROUTE_EVENT_STREAM, HINT_EVENT_STREAM)
     if code == "CAS_CONFLICT":
         return Refusal(code, "任务在演练之后被改动（CAS 冲突），计划摘要已过期：" + message, ROUTE_STALE_PLAN, "重新演练，再带新的 plan_digest 执行。")
+    if code == "RECOVERY_REQUIRED" and "never take over another guarded write's journal" in message:
+        # The framework refused to take over another guarded writer's open journal:
+        # not a source-invalid state; the same foreign-journal route as the dry run.
+        return Refusal(code, "服务拒绝：" + message, ROUTE_FOREIGN_JOURNAL)
     if code in {"RECOVERY_REQUIRED", "SCHEMA_INVALID", "NOT_IMPLEMENTED"}:
         return Refusal(code, "服务拒绝：" + message, ROUTE_SOURCE_INVALID, HINT_SOURCE_INVALID)
     return Refusal(code, "服务拒绝：" + message, ROUTE_NOT_AUTHORIZED)
@@ -622,6 +659,12 @@ def _run(args: argparse.Namespace, output: dict[str, Any], progress: _Progress) 
     findings = list(report.get("findings_detail", []))
     output["check"] = {key: report.get(key) for key in ("valid", "source_valid", "snapshot_id", "root_digest", "contract_digest", "canonical_snapshot_digest")}
     output["check"]["findings"] = findings
+    # The dry run and the apply share this gate: an open journal of another guarded writer
+    # is that writer's own to finish — no classification, no plan, no approval template.
+    foreign = _foreign_journal_gate(task)
+    if foreign is not None:
+        output["classification"] = []
+        return _finish(output, "refused", EXIT_REFUSED, foreign)
     classification, refusal = _classify(findings, bool(report.get("source_valid")))
     output["classification"] = classification
     if refusal:

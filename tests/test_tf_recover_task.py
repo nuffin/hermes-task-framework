@@ -514,3 +514,61 @@ def test_unclassified_exception_after_the_write_exits_one(tmp_path, monkeypatch,
     assert "Traceback" not in captured.err
     # The apply itself completed: both markers are gone, only the verification was cut short.
     assert not (root / MARKER).exists() and not (root / JOURNAL).exists()
+
+
+def foreign_journal_fixture(root: Path) -> None:
+    """The 2026-12-23 field shape: the open journal belongs to another guarded writer."""
+    (root / JOURNAL).write_text(json.dumps({
+        "schema": "mutation-journal", "version": "v1", "phase": "needs_recovery",
+        "root": str(root), "operation": "source-rebaseline", "plan_digest": "a" * 64,
+    }) + "\n", encoding="utf-8")
+
+
+def test_foreign_journal_refuses_the_dry_run_without_a_plan(tmp_path):
+    root = tmp_path / "tasks" / "task"
+    make_task(root)
+    seed_recovery(root)
+    foreign_journal_fixture(root)
+    before = tree(root)
+
+    code, payload, stderr = run(root, root.parent)
+
+    assert code == 2 and payload["decision"] == "refused"
+    assert payload["refusal"]["code"] == "PENDING_FOREIGN_JOURNAL"
+    assert payload["refusal"]["route"] == "foreign-journal-open"
+    assert "never take over another guarded write's journal" in payload["refusal"]["message"]
+    assert "source-rebaseline --apply --plan-digest" in payload["refusal"]["next_command_hint"]
+    assert payload["plan"] is None and payload["approval_template"] is None
+    assert payload["mutation_applied"] is False
+    assert payload["classification"] == []
+    assert "日志属于另一个受保护写手" in stderr
+    assert tree(root) == before
+
+
+def test_foreign_journal_refuses_the_apply_with_zero_writes(tmp_path):
+    root = tmp_path / "tasks" / "task"
+    make_task(root)
+    seed_recovery(root)
+    foreign_journal_fixture(root)
+    before = tree(root)
+
+    code, payload, _ = run(root, root.parent, "apply")
+
+    assert code == 2 and payload["decision"] == "refused"
+    assert payload["refusal"]["code"] == "PENDING_FOREIGN_JOURNAL"
+    assert payload["refusal"]["route"] == "foreign-journal-open"
+    assert payload["mutation_applied"] is False and payload["plan"] is None
+    assert tree(root) == before  # the apply path refuses on the same shared gate
+
+
+def test_apply_result_refusal_separates_the_foreign_journal_from_source_invalid():
+    module = load_driver()
+    foreign = module._refusal_for_result({
+        "code": "RECOVERY_REQUIRED",
+        "message": ("the open mutation journal belongs to `source-rebaseline` (phase written, plan_digest ab); "
+                    "repair-apply and reindex-apply never take over another guarded write's journal; "
+                    "finish the source-rebaseline apply with its own command first; nothing was written"),
+    })
+    assert foreign.route == module.ROUTE_FOREIGN_JOURNAL
+    source = module._refusal_for_result({"code": "RECOVERY_REQUIRED", "message": "recovery facts are incomplete; source_valid is false"})
+    assert source.route == module.ROUTE_SOURCE_INVALID
