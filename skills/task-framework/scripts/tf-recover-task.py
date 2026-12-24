@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Guarded recovery driver for one task root: dry run by default, apply with the literal ``apply``.
 
-    python3 scripts/tf-recover-task.py <task-root> <authorized-root> [apply] [--expect-plan-digest <64 hex>]
+    python3 scripts/tf-recover-task.py <task-root> <authorized-root> [apply] [--expect-plan-digest <64 lowercase hex>]
 
 Dry run (read-only): the same ``repair-check`` path as ``scripts/cli.py`` —
 ``phase2.repair.repair_check`` called directly; the service's ``repair("check")`` is
@@ -168,7 +168,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("task_root", help="任务目录（必须位于授权根之内）")
     parser.add_argument("authorized_root", help="授权根（任务根目录，例如 tasks/）")
     parser.add_argument("mode", nargs="?", choices=["apply"], help="写成字面量 apply 才执行；省略为演练")
-    parser.add_argument("--expect-plan-digest", default=None, help="演练记下的 plan_digest（64 位十六进制）；执行时重新算出的摘要必须等于它")
+    parser.add_argument("--expect-plan-digest", default=None, help="演练记下的 plan_digest（64 位小写十六进制）；执行时重新算出的摘要必须等于它")
     parser.add_argument("--quiet-confirmed", action="store_true",
                         help="预检发现最近 30 秒内有 INDEX 收录文件被改过时，仍显式确认继续；不带则拒绝（零写入）")
     args = parser.parse_args(argv)
