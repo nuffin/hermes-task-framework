@@ -299,6 +299,15 @@ def _build_actor(task: Path, fields: Mapping[str, Any]) -> dict[str, Any]:
     return dict(actor)
 
 
+def _route_for_phase3_error(code: str) -> str:
+    """Route a service identity error by its code: a construction failure is a path
+    question (``TARGET_NOT_AUTHORIZED``); an ``IDENTITY_*`` failure is a fixture
+    question — the task's recorded identity is the thing to fix, never a path."""
+    if code == "TARGET_NOT_AUTHORIZED":
+        return ROUTE_NOT_AUTHORIZED
+    return ROUTE_FRAMEWORK_FIX
+
+
 def _route_for_finding(finding: Mapping[str, Any]) -> str | None:
     code = finding.get("code")
     message = str(finding.get("message", ""))
@@ -678,7 +687,9 @@ def _run(args: argparse.Namespace, output: dict[str, Any], progress: _Progress) 
     except Refusal as refusal:
         return _finish(output, "refused", EXIT_REFUSED, refusal)
     except Phase3Error as exc:
-        return _finish(output, "refused", EXIT_REFUSED, Refusal(exc.code, str(exc), ROUTE_NOT_AUTHORIZED))
+        route = _route_for_phase3_error(str(exc.code))
+        hint = HINT_FRAMEWORK_FIX if route == ROUTE_FRAMEWORK_FIX else ""
+        return _finish(output, "refused", EXIT_REFUSED, Refusal(exc.code, str(exc), route, hint))
     output["actor"] = {key: service_actor.get(key) for key in (*REQUIRED_IDENTITY_FIELDS, *OPTIONAL_IDENTITY_FIELDS, "identity_source", "task_root", "identity_id")}
     output["actor"]["source"] = identity_source
 

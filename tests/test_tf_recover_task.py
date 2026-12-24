@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT / "skills" / "task-framework"))
 from phase2.mutation import MutationService
 from phase2.repair import repair_check
 from phase3.identity import _allowlisted_script
-from phase3.service import GuardedMutationService
+from phase3.service import GuardedMutationService, Phase3Error
 
 DRIVER = ROOT / "skills" / "task-framework" / "scripts" / "tf-recover-task.py"
 MARKER = "needs_recovery.json"
@@ -653,3 +653,32 @@ def test_verify_failed_after_a_partial_write_carries_the_refusal_route(tmp_path,
     assert payload["refusal"]["code"] == "CAS_CONFLICT"
     assert payload["refusal"]["route"] == module.ROUTE_STALE_PLAN
     assert "该找哪类工作" in captured.err
+
+
+def test_identity_failure_routes_by_code_not_by_the_path_class(tmp_path, monkeypatch, capsys):
+    module = load_driver()
+    cases = (("IDENTITY_MISMATCH", "framework-fix-with-exact-fixture"), ("TARGET_NOT_AUTHORIZED", "not-authorized"))
+    for error_code, expected_route in cases:
+        root = tmp_path / error_code / "tasks" / "task"
+        make_task(root)
+        seed_recovery(root)
+
+        class IdentityBoom:
+            def __init__(self, root, authorized_root=None):
+                pass
+
+            def _identity(self, actor):
+                raise Phase3Error(error_code, "probe-identity-refusal")
+
+        monkeypatch.setattr(module, "GuardedMutationService", IdentityBoom)
+        before = tree(root)
+        quiet_tree(root)
+        code = module.main([str(root), str(root.parent), "apply"])
+
+        captured = capsys.readouterr()
+        payload = json.loads(captured.out)
+        assert code == 2 and payload["decision"] == "refused", error_code
+        assert payload["refusal"]["code"] == error_code
+        assert payload["refusal"]["route"] == expected_route, error_code
+        assert payload["plan"] is None
+        assert tree(root) == before
