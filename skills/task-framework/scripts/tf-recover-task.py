@@ -715,7 +715,8 @@ def _run(args: argparse.Namespace, output: dict[str, Any], progress: _Progress) 
             verification = _verify(service, task, before, result, allowed_changed)
             output["apply"] = {"result": _result_summary(result), "approval": approval, "verification": verification}
             output["mutation_applied"] = True
-            return _finish(output, "verify-failed", EXIT_VERIFY_FAILED)
+            # The caller of a half-written apply also needs the class of work to go to next.
+            return _finish(output, "verify-failed", EXIT_VERIFY_FAILED, _refusal_for_result(result))
         return _finish(output, "refused", EXIT_REFUSED, _refusal_for_result(result))
 
     verification = _verify(service, task, before, result, allowed_changed)

@@ -610,3 +610,46 @@ def test_verify_failed_reports_mutation_applied_from_the_measured_tree(tmp_path,
     assert payload["apply"]["verification"]["repair_check_clean"] is False
     assert (root / MARKER).exists() and (root / JOURNAL).exists()
     assert tree(root) == before
+
+
+def test_verify_failed_after_a_partial_write_carries_the_refusal_route(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "tasks" / "task"
+    make_task(root)
+    seed_recovery(root)
+    module = load_driver()
+
+    class HalfWriter:
+        """Writes one history line, then refuses: the half-written apply shape."""
+
+        def __init__(self, root, authorized_root=None):
+            self.root = Path(root)
+
+        def _identity(self, actor):
+            return dict(actor)
+
+        def repair(self, mode="apply", **kwargs):
+            if mode == "check":
+                return {"valid": True, "findings_detail": [], "files": []}
+            with (self.root / HISTORY).open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps({"schema": "mutation-recovery-history", "version": "v1",
+                                         "stage": "before-apply", "path": MARKER,
+                                         "raw_base64": base64.b64encode(b"probe").decode("utf-8"),
+                                         "raw_digest": hashlib.sha256(b"probe").hexdigest()}) + "\n")
+            return {"ok": False, "code": "CAS_CONFLICT", "message": "probe half-write conflict",
+                    "mutation_applied": False, "readback": False}
+
+        def describe(self):
+            return {"readback": True, "code": "OK"}
+
+    monkeypatch.setattr(module, "GuardedMutationService", HalfWriter)
+    quiet_tree(root)
+    code = module.main([str(root), str(root.parent), "apply"])
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert code == 1 and payload["decision"] == "verify-failed"
+    assert payload["mutation_applied"] is True
+    assert payload["refusal"] is not None  # the class of work travels with the report
+    assert payload["refusal"]["code"] == "CAS_CONFLICT"
+    assert payload["refusal"]["route"] == module.ROUTE_STALE_PLAN
+    assert "该找哪类工作" in captured.err
