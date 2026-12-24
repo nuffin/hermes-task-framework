@@ -770,3 +770,60 @@ def test_verify_fails_when_the_result_claims_a_receipt_the_tree_does_not_have(tm
     assert verification["receipt_added_matches"] is False
     assert verification["expected_new_receipts"] == ["runtime/receipts/receipt-repair-apply-" + "cd" * 10 + ".json"]
     assert "receipt_added_matches" in captured.err
+
+
+def test_authorize_refuses_outside_task_even_with_a_service_that_checks_nothing(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "tasks" / "task"
+    make_task(root)
+    seed_recovery(root)
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    module = load_driver()
+
+    class TrustAll:
+        """Validates nothing: with this service only the driver's own _authorize can refuse."""
+
+        def __init__(self, root, authorized_root=None):
+            pass
+
+    monkeypatch.setattr(module, "GuardedMutationService", TrustAll)
+    before = tree(root)
+    quiet_tree(root)
+    code = module.main([str(root), str(outside), "apply"])
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert code == 2 and payload["decision"] == "refused"
+    assert payload["refusal"]["code"] == "TARGET_NOT_AUTHORIZED"
+    assert payload["refusal"]["route"] == "not-authorized"
+    assert payload["mutation_applied"] is False
+    assert tree(root) == before  # refused by the driver's own containment gate, zero writes
+
+
+def test_verify_fails_when_the_whole_tree_comparison_fails_even_with_a_clean_recheck(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "tasks" / "task"
+    make_task(root)
+    seed_index_drift(root)
+    module = load_driver()
+    real_invoke = module.invoke
+
+    def invoke_minus_task_md(service, command, *args, **kwargs):
+        result = real_invoke(service, command, *args, **kwargs)
+        if command == "repair-check":
+            result = dict(result)
+            result["files"] = [path for path in (result.get("files") or []) if path != "TASK.md"]
+        return result
+
+    monkeypatch.setattr(module, "invoke", invoke_minus_task_md)
+
+    quiet_tree(root)
+    code = module.main([str(root), str(root.parent), "apply"])
+
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert code == 1 and payload["decision"] == "verify-failed"
+    verification = payload["apply"]["verification"]
+    assert verification["repair_check_clean"] is True   # the recheck itself is clean
+    assert verification["tree_diff"]["ok"] is False     # only the whole-tree comparison is not
+    assert verification["tree_diff"]["removed"] == ["TASK.md"]
+    assert "tree_diff" in captured.err and "未全过" in captured.err
