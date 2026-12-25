@@ -190,6 +190,7 @@ _LOCK_STATE = threading.local()
 _SOURCE_MANIFEST = Path("runtime/state/source-manifest.json")
 _PROJECTION_MANIFEST = Path("runtime/state/projection-manifest.json")
 _MUTATION_JOURNAL = ".mutation-journal.json"
+_CHILD_CREATE_JOURNAL = ".child-create-journal.json"
 _RECOVERY = "needs_recovery.json"
 _RECOVERY_HISTORY = ".mutation-recovery-history.jsonl"
 
@@ -203,10 +204,13 @@ _RECOVERY_HISTORY = ".mutation-recovery-history.jsonl"
 # Every other check (schema, version, sequence, base64, raw and record digests,
 # unknown keys) applies to these lines unchanged; any other stage or path is
 # still refused.  Nothing is migrated and no history file is rewritten.
+# The child-create resume preserves the interrupted create's journal under the
+# same stages, so its exact path is allowed here too: without it the resumed
+# task's first strict readback would refuse its own fresh history line.
 _LEGACY_RECOVERY_HISTORY_STAGES: dict[str, str] = {
     "receipt-collision": r"^runtime/receipts/receipt-(repair-apply|reindex-apply)-[0-9a-f]{20}\.json$",
 }
-_RECOVERY_HISTORY_ALLOWED_PATHS = frozenset({_RECOVERY, _MUTATION_JOURNAL})
+_RECOVERY_HISTORY_ALLOWED_PATHS = frozenset({_RECOVERY, _MUTATION_JOURNAL, _CHILD_CREATE_JOURNAL})
 _RECOVERY_HISTORY_ALLOWED_STAGES = frozenset({"before-apply", "before-failure-marker", "before-failure-journal", "before-clear"})
 
 

@@ -478,6 +478,19 @@ class GuardedMutationService:
             raise Phase3Error(exc.code, str(exc), details=exc.details) from exc
         return self._result(spec.name, before, value, mutation=True)
 
+    def child_create_resume(self, request: Mapping[str, Any], *, actor: Mapping[str, Any]) -> dict[str, Any]:
+        """Public guarded dispatch for the child-create journal resume."""
+        spec = get_command("child-create-resume")
+        actor_value = self._identity(actor)
+        self._require_canonical()
+        before = _snapshot_files(self.root)
+        try:
+            request_value = validate_document("child-create-request", dict(request))
+            value = self.core.child_create_resume(request_value, actor=actor_value)
+        except MutationRejected as exc:
+            raise Phase3Error(exc.code, str(exc), details=exc.details) from exc
+        return self._result(spec.name, before, value, mutation=True)
+
     def completion_check(self) -> dict[str, Any]:
         self._require_canonical()
         snapshot = self._read()
