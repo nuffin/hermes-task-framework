@@ -24,9 +24,6 @@ from .runtime import (
     assert_safe_path,
     _guarded_path,
     bootstrap_task,
-    _is_repair_receipt,
-    _is_volatile_task_path,
-    _volatile_path_patterns,
     content_digest,
     file_lock,
     readback_runtime,
@@ -144,33 +141,18 @@ def _replay_comparison_identity(event: Mapping[str, Any]) -> dict[str, Any]:
 def _refresh_index(root: Path) -> None:
     if root.is_symlink():
         raise RuntimeIntegrityError(f"symlink index root refused: {root}")
-    # Links are skipped, never read: the INDEX lists regular files only.
-    # Operation receipts are left out by the one predicate the readback side
-    # uses (``runtime._is_repair_receipt``), never by a prefix list copied here:
-    # a receipt family the reader knew and this writer did not made every later
-    # mutation of a re-recorded task leave a stale INDEX.  The declared volatile
-    # globs (the contract's list and runtime/volatile-paths.json) leave the
-    # INDEX the same way, so the contract is read before the entries are listed.
     contract_path = root / "task-contract.yaml"
     assert_safe_path(contract_path, root=root, allow_missing=False, require_regular=True)
     contract = validate_document("task-contract", contract_path.read_text(encoding="utf-8"))
-    volatile = _volatile_path_patterns(root, contract)
-    entries = sorted(relative for relative in
-                     (str(p.relative_to(root)) for p in iter_scoped_paths(root)
-                      if not p.is_symlink() and p.is_file()
-                      and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl"}
-                      and ".runtime.lock" not in str(p) and "subtasks" not in p.relative_to(root).parts
-                      and not _is_repair_receipt(p, root))
-                     if not _is_volatile_task_path(relative, volatile))
-    digests: dict[str, str] = {}
-    for entry in entries:
-        target = root / entry
-        assert_safe_path(target, root=root, allow_missing=False, require_regular=True)
-        digests[entry] = content_digest(target.read_bytes())
-    value = {"contract_digest": content_digest(contract), "entries": entries,
-             "digests": digests}
-    from .runtime import _atomic_write
-    _atomic_write(root / "INDEX", json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n")
+    # One manifest for every INDEX writer: the runtime generator is the same
+    # one the readback side and the guarded rebuild derive their expectations
+    # from, so a committed INDEX can never carry an entry -- for example a
+    # transient ``*.lock`` file, which the runtime manifest excludes by name --
+    # that this writer's own next readback rejects as stale.  Receipt families
+    # stay excluded by the one predicate the reader knows
+    # (``runtime._is_repair_receipt``), never by a prefix list copied here.
+    from .runtime import _write_index
+    _write_index(root, contract)
 
 
 _JOURNAL = ".mutation-journal.json"
@@ -762,6 +744,153 @@ class MutationService:
                         child_root.rmdir()
                 raise
         return _transaction(self.root, commit, allow_child_journal=True)
+
+    def child_create_resume(self, request: Mapping[str, Any], *, actor: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Finish an interrupted child-create whose facts are already on disk.
+
+        A child-create commit that fails after its durable facts landed leaves
+        ``.child-create-journal.json`` behind in ``needs_recovery``, and no
+        ordinary writer or repair ever clears it: every later guarded write
+        stays refused by ``_assert_no_child_recovery`` and a retry of
+        ``child_create`` is refused at its own preflight.  This is that
+        journal's own resume command -- repair-apply never takes over another
+        guarded writer's journal -- so the caller re-presents the original
+        request and this method verifies every landed fact against it before
+        anything is written: the committed CHILD_CREATED event, the canonical
+        child tree, the child binding readback, the child-create receipt, and
+        the journal's own request digest and bindings.  Only after the INDEX
+        rebuild passes a strict readback is the journal marked committed,
+        preserved byte-for-byte in the recovery history, and deleted together
+        with the two recovery marks.  Any failed verification, rebuild, or
+        readback rejects with the pre-existing recovery state untouched.
+        """
+        try:
+            request_value = validate_document("child-create-request", dict(request))
+            actor_value = _actor(actor)
+        except MutationRejected:
+            raise
+        except Exception as exc:
+            raise MutationRejected("SCHEMA_INVALID", f"invalid child-create request: {exc}") from exc
+        try:
+            assert_safe_path(self.authorized_root, allow_missing=False)
+            assert_safe_path(self.root, root=self.authorized_root, allow_missing=False)
+        except MutationRejected:
+            raise
+        except Exception as exc:
+            raise MutationRejected("PATH_ESCAPE", f"authorized parent path is unsafe: {exc}") from exc
+        journal = _read_child_journal(self.root)
+        if journal is None:
+            raise MutationRejected("BLOCKED", "no child-create recovery journal is open to resume")
+        if journal.get("operation") != "child-create" or journal.get("phase") not in {"needs_recovery", "committed"}:
+            raise MutationRejected("BLOCKED", "the open child-create journal is not an interrupted create")
+        if journal.get("request_digest") != content_digest(request_value):
+            raise MutationRejected("DIGEST_MISMATCH", "resume request does not match the journaled child-create request")
+        # Canonical facts stay fully verified; only the possibly stale INDEX is
+        # skipped here, the same narrow opt-out repair planning uses.
+        try:
+            parent = readback_runtime(self.root, allow_stale_index=True)
+        except Exception as exc:
+            raise MutationRejected("BLOCKED", f"resume parent canonical readback failed: {exc}") from exc
+        if request_value["parent_task_id"] != parent["contract"]["task_id"]:
+            raise MutationRejected("IDENTITY_MISMATCH", "request parent_task_id does not match canonical parent")
+        prior = [event for event in parent["events"]
+                 if (event.get("payload") or {}).get("request_id") == request_value["request_id"]]
+        if not prior:
+            raise MutationRejected("BLOCKED", "child-create facts are incomplete: no committed CHILD_CREATED event for this request")
+        if len(prior) != 1 or prior[0].get("event_type") != "CHILD_CREATED":
+            raise MutationRejected("BLOCKED", "child-create facts are incomplete: ambiguous request events")
+        event = prior[0]
+        event_payload = event.get("payload") or {}
+        event_parent = event_payload.get("parent") or {}
+        event_child = event_payload.get("child") or {}
+        child_id = event_child.get("task_id")
+        requested_id = request_value["child_contract"].get("task_id")
+        if (child_id != requested_id
+                or event.get("actor", {}) != actor_value
+                or request_value["expected_parent_epoch"] != event_parent.get("epoch")
+                or request_value["expected_parent_revision"] != event_parent.get("revision_before")
+                or request_value.get("depth_confirmation") != event_payload.get("depth_confirmation")):
+            raise MutationRejected("REPLAY_CONFLICT", "the committed CHILD_CREATED event does not match the resume request")
+        if int(event_child.get("depth", 1)) > 1:
+            if self.authorization_verifier is None:
+                raise MutationRejected("AUTHORIZATION_UNAVAILABLE", "no external authorization verifier is configured")
+            try:
+                authorized = self.authorization_verifier(dict(event_payload.get("depth_confirmation") or {}))
+            except Exception as exc:
+                raise MutationRejected("AUTHORIZATION_REQUIRED", f"depth authorization could not be verified: {exc}") from exc
+            if authorized is not True:
+                raise MutationRejected("AUTHORIZATION_REQUIRED", "depth authorization was not accepted by the caller boundary")
+        child_relpath = event_child.get("root_relpath")
+        if not isinstance(child_relpath, str) or not child_relpath:
+            raise MutationRejected("BLOCKED", "child-create facts are incomplete: the child root_relpath is missing")
+        if (journal.get("parent_task_id") != event_parent.get("task_id")
+                or journal.get("child_task_id") != child_id
+                or journal.get("parent_link_id") != event_payload.get("parent_link_id")
+                or journal.get("expected_parent_epoch") != event_parent.get("epoch")
+                or journal.get("expected_parent_revision") != event_parent.get("revision_before")):
+            raise MutationRejected("BLOCKED", "the child-create journal contradicts the committed CHILD_CREATED event")
+        child_root = self.authorized_root / child_relpath
+        if journal.get("child_root") not in (None, str(child_root)):
+            raise MutationRejected("BLOCKED", "the child-create journal child_root contradicts the committed event")
+        binding = {
+            "parent_task_id": event_parent.get("task_id"),
+            "parent_root_relpath": event_parent.get("root_relpath"),
+            "parent_link_id": event_payload.get("parent_link_id"),
+            "parent_epoch": event_parent.get("epoch"),
+            "parent_revision": event_parent.get("revision_before"),
+            "depth": event_child.get("depth"),
+        }
+        if not _request_matches_child(request_value, child_root, binding):
+            raise MutationRejected("REPLAY_CONFLICT", "the committed child content differs from the resume request")
+        try:
+            binding_readback = readback_child_binding(
+                self.root, child_root, event, authorized_root=self.authorized_root,
+                allow_stale_index=True,
+            )
+        except Exception as exc:
+            raise MutationRejected("BLOCKED", f"resume child binding readback failed: {exc}") from exc
+        receipt = next((item for item in parent.get("receipts", []) if item.get("kind") == "child-create" and item.get("result", {}).get("request_id") == request_value["request_id"]), None)
+        if receipt is None:
+            raise MutationRejected("BLOCKED", "child-create facts are incomplete: the child-create receipt is missing")
+        _verify_child_receipt(receipt, event, event_child, binding_readback)
+        from .repair import _preserve_recovery_record
+        try:
+            with file_lock(self.root):
+                if _read_child_journal(self.root) != journal:
+                    raise MutationRejected("BLOCKED", "the child-create journal changed while the resume was verified")
+                # The INDEX is rebuilt with the one runtime manifest first, and
+                # the strict readback must pass before any recovery evidence is
+                # cleared; a failure here leaves journal and marks untouched.
+                _refresh_index(self.root)
+                readback_runtime(self.root)
+                for recovery_name in (_RECOVERY, _JOURNAL):
+                    recovery_path = self.root / recovery_name
+                    assert_safe_path(recovery_path, root=self.root, allow_missing=True, require_regular=True)
+                    if recovery_path.exists():
+                        _preserve_recovery_record(self.root, recovery_name, stage="before-clear")
+                        recovery_path.unlink()
+                committed = dict(journal)
+                committed.pop("error", None)
+                committed["phase"] = "committed"
+                _write_child_journal(self.root, committed)
+                _preserve_recovery_record(self.root, _CHILD_JOURNAL, stage="before-clear")
+                _child_journal_path(self.root).unlink(missing_ok=True)
+                final = readback_runtime(self.root)
+        except MutationRejected:
+            raise
+        except BaseException as exc:
+            # Fail closed: a cleared journal stays cleared and the rebuilt
+            # INDEX stays rebuilt (both are the canonical state a retry or an
+            # ordinary repair would write), but the tree is never left without
+            # a durable outcome marker.
+            try:
+                self.mark_recovery(exc)
+            except BaseException:
+                pass
+            raise
+        return {**final, "event": event, "receipt": receipt,
+                "child": readback_runtime(child_root), "binding": binding_readback,
+                "resumed": True}
 
     def validate(self) -> dict[str, Any]:
         return readback_runtime(self.root)

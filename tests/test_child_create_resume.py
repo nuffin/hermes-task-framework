@@ -1,0 +1,247 @@
+from __future__ import annotations
+
+import base64
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "skills" / "task-framework"))
+
+from phase2.mutation import MutationRejected, MutationService
+from phase2.repair import repair_check, repair_fill_plan
+from phase2.validator import content_digest
+from phase3.cli import build_parser
+from phase3.registry import COMMANDS
+
+
+ACTOR = {"session_id": "session", "dispatch_id": "dispatch"}
+
+
+def contract(task_id: str) -> dict:
+    return {
+        "schema": "task-contract", "version": "v1", "task_id": task_id,
+        "title": task_id, "description": task_id, "execution_state": "PENDING",
+        "acceptance_state": "PENDING", "epoch": 0, "auto_complete": False,
+        "execution_profile": "fast", "review_rounds": 0, "final_review": True,
+        "steps": [], "metadata": {},
+    }
+
+
+def request(parent: str, child: str, revision: int, *, request_id: str | None = None,
+            title: str | None = None) -> dict:
+    child_value = contract(child)
+    if title is not None:
+        child_value["title"] = title
+    return {
+        "schema": "child-create-request", "version": "v1",
+        "request_id": request_id or f"request-{child}",
+        "parent_task_id": parent, "expected_parent_epoch": 0,
+        "expected_parent_revision": revision, "child_contract": child_value,
+        "child_step_briefs": [],
+    }
+
+
+def child_dir(root: Path) -> Path:
+    return next((root / "subtasks").iterdir())
+
+
+def interrupted_scene(tmp_path, *, request_id: str = "request-child"):
+    """Build the real-failure shape: every child-create fact on disk, the
+    child-create journal stopped in needs_recovery, both recovery marks set.
+
+    The commit is interrupted at its own final readback (the production failure
+    site), after the child tree, both events, and both receipts landed.
+    """
+    root = tmp_path / "parent"
+    service = MutationService(root, authorized_root=tmp_path)
+    service.bootstrap(contract("parent"), actor=ACTOR)
+    value = request("parent", "child", 1, request_id=request_id)
+
+    def interrupted(self, *args, **kwargs):
+        raise RuntimeError("simulated interrupted child-create commit")
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(MutationService, "readback", interrupted)
+    try:
+        with pytest.raises(Exception):
+            service.child_create(value, actor=ACTOR)
+    finally:
+        monkeypatch.undo()
+
+    assert (root / ".child-create-journal.json").is_file()
+    journal = json.loads((root / ".child-create-journal.json").read_text(encoding="utf-8"))
+    assert journal["phase"] == "needs_recovery"
+    assert journal["request_digest"] == content_digest(value)
+    assert (root / "needs_recovery.json").is_file()
+    assert (root / ".mutation-journal.json").is_file()
+    parent_events = (root / "runtime" / "state" / "events.jsonl").read_text(encoding="utf-8")
+    assert "CHILD_CREATED" in parent_events
+    child_root = child_dir(root)
+    assert "CREATED" in (child_root / "runtime" / "state" / "events.jsonl").read_text(encoding="utf-8")
+    receipts = [json.loads(path.read_text(encoding="utf-8"))
+                for path in (root / "runtime" / "receipts").glob("*.json")]
+    assert sum(1 for item in receipts if item.get("kind") == "child-create") == 1
+    return root, service, value
+
+
+def history_entries(root: Path) -> list[dict]:
+    path = root / ".mutation-recovery-history.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def test_resume_completes_verified_facts_and_unblocks_the_parent(tmp_path):
+    root, service, value = interrupted_scene(tmp_path)
+    marks_bytes = {
+        name: (root / name).read_bytes()
+        for name in ("needs_recovery.json", ".mutation-journal.json")
+    }
+
+    result = service.child_create_resume(value, actor=ACTOR)
+
+    # The journal is finalized: gone from disk, its exact committed bytes
+    # preserved in the recovery history.
+    assert not (root / ".child-create-journal.json").exists()
+    entries = [entry for entry in history_entries(root)
+               if entry.get("path") == ".child-create-journal.json"]
+    assert entries, "child-create journal bytes must be preserved in recovery history"
+    last = entries[-1]
+    raw = base64.b64decode(last["raw_base64"])
+    assert content_digest(raw) == last["raw_digest"]
+    assert json.loads(raw)["phase"] == "committed"
+    # Both recovery marks are cleared (also with preserved bytes) and the
+    # strict readback and repair-check are clean.
+    assert not (root / "needs_recovery.json").exists()
+    assert not (root / ".mutation-journal.json").exists()
+    cleared = [entry for entry in history_entries(root)
+               if entry.get("path") in {"needs_recovery.json", ".mutation-journal.json"}]
+    assert {entry["path"] for entry in cleared} == {"needs_recovery.json", ".mutation-journal.json"}
+    for entry in cleared:
+        assert base64.b64decode(entry["raw_base64"]) == marks_bytes[entry["path"]]
+    assert service.validate()["snapshot_id"] == result["snapshot_id"]
+    report = repair_check(root)
+    assert report["valid"] is True
+    assert report["findings"] == []
+    # The landed facts are untouched: child tree, both events, both receipts.
+    child_root = child_dir(root)
+    assert (child_root / "task-contract.yaml").is_file()
+    assert "CREATED" in (child_root / "runtime" / "state" / "events.jsonl").read_text(encoding="utf-8")
+    assert "CHILD_CREATED" in (root / "runtime" / "state" / "events.jsonl").read_text(encoding="utf-8")
+    receipts = [json.loads(path.read_text(encoding="utf-8"))
+                for path in (root / "runtime" / "receipts").glob("*.json")]
+    assert sum(1 for item in receipts if item.get("kind") == "child-create") == 1
+    assert result["event"]["event_type"] == "CHILD_CREATED"
+    assert result["resumed"] is True
+    # A subsequent protected write is no longer refused as unresolved recovery.
+    followup = service.child_create(
+        request("parent", "child2", 2, request_id="request-child2"), actor=ACTOR
+    )
+    assert followup["event"]["event_type"] == "CHILD_CREATED"
+
+
+def test_resume_without_child_event_is_blocked_with_zero_writes(tmp_path):
+    root, service, value = interrupted_scene(tmp_path)
+    # Remove the child CREATED event: the landed child tree no longer matches
+    # the committed child-create facts.
+    child_root = child_dir(root)
+    (child_root / "runtime" / "state" / "events.jsonl").write_text("", encoding="utf-8")
+    guarded = {
+        "journal": (root / ".child-create-journal.json").read_bytes(),
+        "marker": (root / "needs_recovery.json").read_bytes(),
+        "mutation_journal": (root / ".mutation-journal.json").read_bytes(),
+        "parent_events": (root / "runtime" / "state" / "events.jsonl").read_bytes(),
+        "index": (root / "INDEX").read_bytes(),
+    }
+
+    with pytest.raises(MutationRejected) as failure:
+        service.child_create_resume(value, actor=ACTOR)
+
+    assert failure.value.code == "BLOCKED"
+    assert guarded["journal"] == (root / ".child-create-journal.json").read_bytes()
+    assert guarded["marker"] == (root / "needs_recovery.json").read_bytes()
+    assert guarded["mutation_journal"] == (root / ".mutation-journal.json").read_bytes()
+    assert guarded["parent_events"] == (root / "runtime" / "state" / "events.jsonl").read_bytes()
+    assert guarded["index"] == (root / "INDEX").read_bytes()
+
+
+def test_resume_with_tampered_receipt_is_blocked_with_zero_writes(tmp_path):
+    root, service, value = interrupted_scene(tmp_path)
+    receipt_path = next(path for path in (root / "runtime" / "receipts").glob("*.json")
+                        if json.loads(path.read_text(encoding="utf-8")).get("kind") == "child-create")
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    receipt["result"]["request_id"] = "request-tampered"
+    receipt_path.write_text(json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n",
+                            encoding="utf-8")
+    guarded = {
+        "journal": (root / ".child-create-journal.json").read_bytes(),
+        "marker": (root / "needs_recovery.json").read_bytes(),
+        "mutation_journal": (root / ".mutation-journal.json").read_bytes(),
+        "parent_events": (root / "runtime" / "state" / "events.jsonl").read_bytes(),
+        "receipt": receipt_path.read_bytes(),
+    }
+
+    with pytest.raises(MutationRejected) as failure:
+        service.child_create_resume(value, actor=ACTOR)
+
+    assert failure.value.code == "BLOCKED"
+    assert guarded["journal"] == (root / ".child-create-journal.json").read_bytes()
+    assert guarded["marker"] == (root / "needs_recovery.json").read_bytes()
+    assert guarded["mutation_journal"] == (root / ".mutation-journal.json").read_bytes()
+    assert guarded["parent_events"] == (root / "runtime" / "state" / "events.jsonl").read_bytes()
+    assert guarded["receipt"] == receipt_path.read_bytes()
+
+
+def test_resume_with_changed_request_is_rejected_on_request_digest(tmp_path):
+    root, service, value = interrupted_scene(tmp_path)
+    changed = request("parent", "child", 1, request_id="request-child", title="changed")
+    assert content_digest(changed) != content_digest(value)
+    guarded = (root / ".child-create-journal.json").read_bytes()
+
+    with pytest.raises(MutationRejected) as failure:
+        service.child_create_resume(changed, actor=ACTOR)
+
+    assert failure.value.code == "DIGEST_MISMATCH"
+    assert guarded == (root / ".child-create-journal.json").read_bytes()
+
+
+def test_resume_without_journal_refuses_and_leaves_ordinary_recovery_alone(tmp_path):
+    root = tmp_path / "parent"
+    service = MutationService(root, authorized_root=tmp_path)
+    service.bootstrap(contract("parent"), actor=ACTOR)
+    service.mark_recovery(RuntimeError("ordinary single-tree failure"))
+    before = {
+        name: (root / name).read_bytes()
+        for name in ("needs_recovery.json", ".mutation-journal.json")
+    }
+
+    with pytest.raises(MutationRejected) as failure:
+        service.child_create_resume(request("parent", "child", 1), actor=ACTOR)
+
+    assert failure.value.code == "BLOCKED"
+    after = {
+        name: (root / name).read_bytes()
+        for name in ("needs_recovery.json", ".mutation-journal.json")
+    }
+    assert before == after
+    # The ordinary repair plan for this state still clears the two marks and
+    # never mentions the child-create journal: plain recovery is unchanged.
+    plan = repair_fill_plan(root, operation="repair-apply")
+    paths = [action["path"] for action in plan["system_set"]] + [action["path"] for action in plan["write_set"]]
+    assert "needs_recovery.json" in paths
+    assert ".mutation-journal.json" in paths
+    assert not any(str(path).endswith(".child-create-journal.json") for path in paths)
+
+
+def test_child_create_resume_is_registered_for_the_cli():
+    assert "child-create-resume" in COMMANDS
+    spec = COMMANDS["child-create-resume"]
+    assert spec.mode == "W"
+    assert spec.implemented is True
+    parser = build_parser()
+    args = parser.parse_args(["--root", "/tmp/task", "child-create-resume", "/tmp/request.json"])
+    assert args.command == "child-create-resume"
+    assert args.request_json == "/tmp/request.json"

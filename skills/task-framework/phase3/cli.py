@@ -157,6 +157,7 @@ def build_parser() -> argparse.ArgumentParser:
     contract = sub.add_parser("contract"); contract.add_argument("name")
     p = sub.add_parser("bootstrap"); p.add_argument("contract_json"); p.add_argument("--result-id", default="bootstrap"); p.add_argument("--repository-policy", default=os.environ.get("HERMES_REPOSITORY_BOOTSTRAP_POLICY"))
     p = sub.add_parser("child-create"); p.add_argument("request_json")
+    p = sub.add_parser("child-create-resume"); p.add_argument("request_json")
     p = sub.add_parser("status"); p.add_argument("status"); p.add_argument("--reason", default=""); p.add_argument("--expected-epoch", type=int); p.add_argument("--result-id")
     for name in ("reparent-check", "child-adopt", "child-move", "child-promote", "task-relocate"):
         p = sub.add_parser(name)
@@ -217,7 +218,7 @@ def main(argv: list[str] | None = None) -> int:
         try: result = command_contract(args.name)
         except KeyError as exc: result = error_result("SCHEMA_INVALID", str(exc))
     else:
-        actor_commands = {"reference-migrate", "reparent-resume", "reparent-rollback", "child-adopt", "child-move", "child-promote", "task-relocate", "bootstrap", "child-create", "status", "dispatch", "accept", "continue",
+        actor_commands = {"reference-migrate", "reparent-resume", "reparent-rollback", "child-adopt", "child-move", "child-promote", "task-relocate", "bootstrap", "child-create", "child-create-resume", "status", "dispatch", "accept", "continue",
                           "abandon", "reopen", "execution-record", "review-record",
                           "reconcile", "revision-request", "final-review", "supersede",
                           "repair-apply", "reindex-apply", "source-rebaseline"}
@@ -249,6 +250,13 @@ def main(argv: list[str] | None = None) -> int:
                 result = error_result("SCHEMA_INVALID", str(exc))
             else:
                 result = invoke(service, "child-create", request=request, actor=actor_value)
+        elif args.command == "child-create-resume":
+            try:
+                request = json.loads(Path(args.request_json).read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, TypeError) as exc:
+                result = error_result("SCHEMA_INVALID", str(exc))
+            else:
+                result = invoke(service, "child-create-resume", request=request, actor=actor_value)
         elif args.command in {"reparent-check", "child-adopt", "child-move", "child-promote", "task-relocate"}:
             try:
                 raw = args.request_json.read_text(encoding="utf-8")
