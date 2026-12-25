@@ -24,9 +24,6 @@ from .runtime import (
     assert_safe_path,
     _guarded_path,
     bootstrap_task,
-    _is_repair_receipt,
-    _is_volatile_task_path,
-    _volatile_path_patterns,
     content_digest,
     file_lock,
     readback_runtime,
@@ -144,33 +141,18 @@ def _replay_comparison_identity(event: Mapping[str, Any]) -> dict[str, Any]:
 def _refresh_index(root: Path) -> None:
     if root.is_symlink():
         raise RuntimeIntegrityError(f"symlink index root refused: {root}")
-    # Links are skipped, never read: the INDEX lists regular files only.
-    # Operation receipts are left out by the one predicate the readback side
-    # uses (``runtime._is_repair_receipt``), never by a prefix list copied here:
-    # a receipt family the reader knew and this writer did not made every later
-    # mutation of a re-recorded task leave a stale INDEX.  The declared volatile
-    # globs (the contract's list and runtime/volatile-paths.json) leave the
-    # INDEX the same way, so the contract is read before the entries are listed.
     contract_path = root / "task-contract.yaml"
     assert_safe_path(contract_path, root=root, allow_missing=False, require_regular=True)
     contract = validate_document("task-contract", contract_path.read_text(encoding="utf-8"))
-    volatile = _volatile_path_patterns(root, contract)
-    entries = sorted(relative for relative in
-                     (str(p.relative_to(root)) for p in iter_scoped_paths(root)
-                      if not p.is_symlink() and p.is_file()
-                      and p.name not in {"INDEX", ".mutation-journal.json", ".child-create-journal.json", "needs_recovery.json", ".mutation-recovery-history.jsonl"}
-                      and ".runtime.lock" not in str(p) and "subtasks" not in p.relative_to(root).parts
-                      and not _is_repair_receipt(p, root))
-                     if not _is_volatile_task_path(relative, volatile))
-    digests: dict[str, str] = {}
-    for entry in entries:
-        target = root / entry
-        assert_safe_path(target, root=root, allow_missing=False, require_regular=True)
-        digests[entry] = content_digest(target.read_bytes())
-    value = {"contract_digest": content_digest(contract), "entries": entries,
-             "digests": digests}
-    from .runtime import _atomic_write
-    _atomic_write(root / "INDEX", json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n")
+    # One manifest for every INDEX writer: the runtime generator is the same
+    # one the readback side and the guarded rebuild derive their expectations
+    # from, so a committed INDEX can never carry an entry -- for example a
+    # transient ``*.lock`` file, which the runtime manifest excludes by name --
+    # that this writer's own next readback rejects as stale.  Receipt families
+    # stay excluded by the one predicate the reader knows
+    # (``runtime._is_repair_receipt``), never by a prefix list copied here.
+    from .runtime import _write_index
+    _write_index(root, contract)
 
 
 _JOURNAL = ".mutation-journal.json"
