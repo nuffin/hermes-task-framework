@@ -1,14 +1,15 @@
 # 方案：child-create 目录命名与创建路径统一（含守卫改名操作设计）
 
 - 状态：提案（步骤 `0.1-proposal`，只读源码 + 写文档，**未改任何代码**）
-- **已实现（1.7.0，2026-12-30；D46 · D86=a · D87=b）**：(A)+(B) 全部落地并对既有套件绿（1364→1378 passed / 0 failed），`child-rename` 未对任何存量目录执行。实现偏差（以实现为准，本文其余内容保持提案原貌）：
+- **已实现（1.7.0，2026-12-30；D46 · D86=a · D87=b）**：(A)+(B) 全部落地并对既有套件绿（基线 v1.6.15 = 1364 passed + 7 subtests / 0 failed → 1.7.0 = 1388 passed + 7 subtests / 0 failed，与 `skills/task-framework/CHANGELOG.md` 1.7.0 条目一致），`child-rename` 未对任何存量目录执行。实现偏差（以实现为准，本文其余内容保持提案原貌）：
   1. §2.3-3 / A-7 的字面片段 `task_directory_name(f"{slug}-{h}", h)` 会产出 `{slug}-{h}-{h}`，与"字节不变"及回归守卫 `test_nested_subtasks.py:63` 矛盾；实际为 `task_directory_name(slug, h)`（产出 `{ts}.{slug}-{h}`，字节不变）。
   2. §3.4 日志阶段名未采用：复用 `.reparent-journal.jsonl` 既有状态机，使 `reparent-resume/rollback` 无需分叉即可识别改名事务。
   3. §3.4「父侧 receipt」改为子侧 `kind: child-rename` receipt 携带 `parent_cas`（父流无事件可绑定）。
-  4. 新增守卫：派生名 == 现名（目录已符合规则）→ `REPARENT_PRECONDITION`，否则 (A) 之后新建子任务会退化为 in-place 并被事件 schema 拒绝。
-  5. B-3 需放宽 `_verify_child_receipt` 的 `child_snapshot_id` 相等（仅限子有 `SUBTREE_RELOCATED` 历史时），本文未提及。
-  6. 已提交的 `child-rename` 无逆向（新名服务端派生，"改回旧名"不可表达）；`reparent-rollback` 仅允许发布前回退。
+  4. 新增守卫：目录名**形态**已符合规则（`phase2/reparent.py` `_RENAME_NAME.fullmatch(child.name)`，形态 `YYYYmmdd-HHMMSS.<task_id>-<hash6>`）→ `REPARENT_PRECONDITION`「directory already follows the current naming rule」，否则 (A) 之后新建子任务会退化为 in-place 并被事件 schema 拒绝。按形态而非「派生名 == 现名」判定（tf1c 偏差 9）：规则下创建的子任务目录名可能比其 `CREATED` 时间差一秒（目录在事件采样前命名），不构成改名理由；「派生名 == 现名」的相等比较仅作不可达的防御性守卫保留（`reparent.py:426-430`）。
+  5. B-3 需放宽 `_verify_child_receipt` 的 `child_snapshot_id` 相等，本文未提及；实现为**精确清单**而非整体放宽（`phase2/mutation.py` `_verify_rename_only`，仅在子流经 `readback_child_binding` 验证过改名链、`allow_relocated` 时调用，调用点 `:648-651`）：子事件流恰为 `CREATED` + 改名的 `SUBTREE_RELOCATED`（`operation: child-rename`）、receipts 恰为 `bootstrap` + `child-rename` 且绑定该事件（`source_digest`、`request_id`）、改名 receipt 记录的 `state_digest` / `contract_digest` 仍等于当前值、无 `needs_recovery` 与 recovery history；其余任一事件、receipt 或恢复标记一律 `BLOCKED`，与未改名子任务「不再等于创建快照即 BLOCKED」对称；`parent_snapshot_id` 与创建事实链保持原样严格。
+  6. 已提交的 `child-rename` 无逆向（新名服务端派生，"改回旧名"不可表达）；`reparent-rollback` 仅允许**提交前**回退——含发布后（phase=`published`）、提交事件落地前的崩溃（`tests/test_child_rename.py` `[reparent-rollback]` 用例：旧目录逐字节还原、journal `aborted`；发布后硬崩溃由 `reparent-resume` 从旧地址完成或由 `reparent-rollback` 回退）；提交事件落地后 `reparent-rollback` 以 `REPARENT_PRECONDITION`「a derived child-rename has no inverse placement」拒绝（`phase2/placement_recovery.py` `_validate_inverse`；未提交事务在其之前已由 `_undo_uncommitted` 回退）。
   7. `phase2/placement_recovery.py` 需改动（`_check_paths` 原要求 `old.name == new.name`），不在 §4.1 清单内但为 §3.4「由 resume/rollback 识别」所必需。
+- 已知残余（1.7.0；rv35 F2 💡，只读重放路径、零写入，不阻断；本轮不实现）：`_verify_rename_only` 只比对 events / receipts / recovery / state / contract，不比对 `source_manifest` 与 `index`——改名后（含改名前引入）在子目录带外新增 source 文件（如 `notes.txt`）并 `_refresh_index` 后，重放仍 `replay: True`，而未改名子任务同样操作会 `BLOCKED`「child-create receipt readback digest mismatch」（rv35 探针 P4：范围比作者自述「仅改名后」更宽）；`TASK.md` 带外编辑仍被 canonical readback 以「projection manifest drift detected」拒绝（探针 P5：作者自述「仅改投影文件 TASK.md/INDEX」中 TASK.md 一项不成立，实际残余是 source 文件 / INDEX 维度）。闭合另立项：改名 receipt `readback` 增记 `part["sources"]` digest 并在 `_verify_rename_only` 比对（小修），或 journal verified 行记录子 snapshot id（持久锚点）。
 - 日期：2026-12-29
 - 基线：`main` v1.6.15 = `8bf9956`；worktree 分支 `fix/child-create-naming-20261229`
 - 范围：(A) `child-create` 目录命名与创建路径统一 + (B) 守卫改名操作设计（D46「A+B」）。

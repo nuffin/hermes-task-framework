@@ -89,8 +89,9 @@ def _validate_inverse(plan):
         raise MutationRejected("REPARENT_PRECONDITION", "inverse requires a different collection")
     if plan["changes"]["operation"] == "child-rename":
         # The new basename is derived, so "rename back" is not expressible as a
-        # request; only rollback before publication is allowed.
-        raise MutationRejected("REPARENT_PRECONDITION", "a derived child-rename has no inverse placement; roll back only before publication")
+        # request; only rollback before the rename is committed is allowed (an
+        # uncommitted transaction, published or not, is undone before this check).
+        raise MutationRejected("REPARENT_PRECONDITION", "a derived child-rename has no inverse placement; roll back only before the rename is committed")
 
 
 def _inverse(plan, actor, verify):
