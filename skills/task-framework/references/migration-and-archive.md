@@ -12,6 +12,9 @@ Run from `skills/task-framework` using `python -m phase3.cli --root CHILD --auth
 | `child-move` | child → different parent | source and target parents |
 | `child-promote` | child → top level | source parent |
 | `task-relocate` | top level → different collection | none |
+| `child-rename` | child → same parent, server-derived basename (1.7.0) | parent (CAS participant only; no parent event) |
+
+`child-rename` is the only supported way to change a child directory's name (an out-of-band `mv` is an invalid edge). The request carries no basename: the new name is `task_directory_name(task_id, hash6)` with the child's `CREATED` time rendered locally and the unchanged trailing hash6, so a directory that already follows the rule is refused. The child stream gets one `SUBTREE_RELOCATED` with `operation: child-rename` and an unchanged binding, descendants get the ordinary relocation cascade, and the parent stream gets no event; the parent CAS readback rides on the child-side `child-rename` receipt.
 
 Request fields: `schema` = the operation plus `-request`, `version` = `v1`, `request_id`, `reason`, `child_task_id`, `expected_child_epoch`, `expected_child_revision`. Supply `expected_source_parent_epoch` and `expected_source_parent_revision` for detach; `target_parent_task_id`, `expected_target_parent_epoch` and `expected_target_parent_revision` for attach. The optional parent path only locates the named parent. Both collections must be explicitly authorized. Keep the task ID and directory name. Only the new parent is ineligible when CANCELLED, FAILED or BLOCKED. Never reopen a completed task merely to change placement.
 

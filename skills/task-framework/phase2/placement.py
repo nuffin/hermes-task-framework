@@ -91,6 +91,12 @@ def _prepare(prepared, req, actor):
                   moving_task_id=req["child_task_id"], reason=req["reason"])
     parts = []
     changes = _history_payload(req, report, rt._read_contract(source), prepared["contract"])
+    rename = report["operation"] == "child-rename"
+    if report.get("parent_cas") is not None:
+        # child-rename: the parent is a CAS participant without an event stream.
+        parent_tree = report["parent_cas"]
+        if rt.readback_runtime(src / parent_tree["path"])["snapshot_id"] != parent_tree["snapshot_id"]:
+            raise MutationRejected("CAS_CONFLICT", "participant changed")
     for tree, preview in zip(report["trees"], report["event_preview"], strict=True):
         role = tree["role"]
         path = (dst if role == "target_parent" else src) / tree["path"]
@@ -106,7 +112,10 @@ def _prepare(prepared, req, actor):
             candidate = prepared["contract"]
             payload = changes
             if kind == "SUBTREE_RELOCATED":
-                payload = dict(common, old_binding={}, new_binding={}, old_root_relpath=tree["path"],
+                # task-relocate has no parent edge; child-rename keeps its full
+                # binding on both sides because only the basename changes.
+                edge = rt._binding_snapshot(contract) if rename else {}
+                payload = dict(common, old_binding=edge, new_binding=dict(edge), old_root_relpath=tree["path"],
                                new_root_relpath=report["destination"])
         elif role == "descendant":
             after = target / path.relative_to(source)
@@ -146,7 +155,8 @@ def _prepare(prepared, req, actor):
     portable = transfer.inventory(source)
     plan = dict(request=req, roots=sorted({str(src), str(dst)}), source_root=str(src), target_root=str(dst),
                 parts=parts, transport=report["transport"], inventory=portable.digest, source_identity=_identity(source),
-                mkdir=not target.parent.exists(), manifest=_manifest(source), changes=changes)
+                mkdir=not target.parent.exists(), manifest=_manifest(source), changes=changes,
+                parent_cas=report.get("parent_cas"))
     for part in parts:
         ReceiptStore(part["before"]).preflight(_receipt(plan, part))
     return plan
@@ -164,11 +174,21 @@ def _receipt(plan, part, published=None):
         old = Path(plan["source_root"]) / plan["changes"]["from"]["root_relpath"]
         suffix = Path(part["before"]).relative_to(_locations(plan)[0])
         data.update(old_location=str(old / suffix), new_location=part["after"])
+    operation = plan["changes"]["operation"]
     if part["role"] == "child":
         data.update(changes=plan["changes"],
                     transport=plan["transport"], before_files=plan["manifest"], after_files=plan["manifest"] if published is None else published,
                     confirmations={k: v for k, v in plan["request"].items() if k.endswith("_confirmation")})
-    kind = "reparent" if part["role"] == "child" else KINDS[event["event_type"]]
+        if operation == "child-rename":
+            # The parent stream gets no event (D86 ⑨); its CAS readback rides
+            # on the child-side receipt instead.
+            observed = plan.get("parent_cas") or {}
+            data["parent_cas"] = {"parent_task_id": observed.get("task_id"),
+                                  "expected_epoch": plan["request"]["expected_parent_epoch"],
+                                  "expected_revision": plan["request"]["expected_parent_revision"],
+                                  "observed_epoch": observed.get("epoch"), "observed_revision": observed.get("revision"),
+                                  "parent_snapshot_id": observed.get("snapshot_id")}
+    kind = ("child-rename" if operation == "child-rename" else "reparent") if part["role"] == "child" else KINDS[event["event_type"]]
     return build_receipt(task_id=event["task_id"], epoch=event["epoch"], kind=kind,
                          result=data, source_digest=content_digest(event), identity=event["actor"],
                          created_at=event["occurred_at"])
@@ -440,8 +460,11 @@ def place(service, command, request, actor, *, target_authorized_root=None, targ
     record = journal.history(src)[0].get(key)
     if record:
         plan = record["plan"]
+        locations = _locations(plan)
+        # A committed child-rename is replayed from the renamed (after) address.
+        accepted = {locations[0], locations[1]} if plan["changes"]["operation"] == "child-rename" else {locations[0]}
         if (plan["request"] != req or str(src) != plan["source_root"] or str(dst) != plan["target_root"]
-                or service.root != _locations(plan)[0] or (target_parent is not None
+                or service.root not in accepted or (target_parent is not None
                 and Path(target_parent) != _locations(plan)[1].parent.parent)):
             raise MutationRejected("REPLAY_CONFLICT", "request already used for another placement")
         if record["phase"] != "committed":

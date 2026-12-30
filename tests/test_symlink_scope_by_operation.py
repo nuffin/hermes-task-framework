@@ -92,14 +92,16 @@ def test_child_create_succeeds_when_another_subtask_holds_a_non_input_link(tmp_p
     existing = root / "subtasks"
     service = MutationService(root, authorized_root=tmp_path)
     existing_result = service.child_create(request("parent", "existing-child", 1), actor=ACTOR)
-    existing = root / "subtasks" / ("child-existing-child-" + existing_result["event"]["payload"]["parent_link_id"][-6:])
-    assert existing.is_dir()
+    # The directory is located by the canonical event, never by a hand-built name.
+    existing = tmp_path / existing_result["event"]["payload"]["child"]["root_relpath"]
+    assert existing.is_dir() and existing.name.endswith("-" + existing_result["event"]["payload"]["parent_link_id"][-6:])
     link(root, "subtasks/existing-child/output/link.txt", outside / "payload.txt")
 
     result = service.child_create(request("parent", "new-child", 2), actor=ACTOR)
 
     assert result["event"]["event_type"] == "CHILD_CREATED"
-    child_name = "child-new-child-" + result["event"]["payload"]["parent_link_id"][-6:]
+    child_name = (tmp_path / result["event"]["payload"]["child"]["root_relpath"]).name
+    assert child_name.endswith("-" + result["event"]["payload"]["parent_link_id"][-6:])
     assert (root / "subtasks" / child_name).is_dir()
     assert (outside / "payload.txt").read_text(encoding="utf-8") == "outside\n"
     described = GuardedMutationService(root).describe()

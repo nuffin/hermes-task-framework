@@ -159,7 +159,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("child-create"); p.add_argument("request_json")
     p = sub.add_parser("child-create-resume"); p.add_argument("request_json")
     p = sub.add_parser("status"); p.add_argument("status"); p.add_argument("--reason", default=""); p.add_argument("--expected-epoch", type=int); p.add_argument("--result-id")
-    for name in ("reparent-check", "child-adopt", "child-move", "child-promote", "task-relocate"):
+    for name in ("reparent-check", "child-adopt", "child-move", "child-promote", "task-relocate", "child-rename"):
         p = sub.add_parser(name)
         p.add_argument("request_json", type=Path)
         p.add_argument("--target-authorized-root", type=Path)
@@ -218,7 +218,7 @@ def main(argv: list[str] | None = None) -> int:
         try: result = command_contract(args.name)
         except KeyError as exc: result = error_result("SCHEMA_INVALID", str(exc))
     else:
-        actor_commands = {"reference-migrate", "reparent-resume", "reparent-rollback", "child-adopt", "child-move", "child-promote", "task-relocate", "bootstrap", "child-create", "child-create-resume", "status", "dispatch", "accept", "continue",
+        actor_commands = {"reference-migrate", "reparent-resume", "reparent-rollback", "child-adopt", "child-move", "child-promote", "task-relocate", "child-rename", "bootstrap", "child-create", "child-create-resume", "status", "dispatch", "accept", "continue",
                           "abandon", "reopen", "execution-record", "review-record",
                           "reconcile", "revision-request", "final-review", "supersede",
                           "repair-apply", "reindex-apply", "source-rebaseline"}
@@ -257,7 +257,7 @@ def main(argv: list[str] | None = None) -> int:
                 result = error_result("SCHEMA_INVALID", str(exc))
             else:
                 result = invoke(service, "child-create-resume", request=request, actor=actor_value)
-        elif args.command in {"reparent-check", "child-adopt", "child-move", "child-promote", "task-relocate"}:
+        elif args.command in {"reparent-check", "child-adopt", "child-move", "child-promote", "task-relocate", "child-rename"}:
             try:
                 raw = args.request_json.read_text(encoding="utf-8")
                 if getattr(args, "depth_approval", None) == "-":

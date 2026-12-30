@@ -178,6 +178,12 @@ COMMANDS: dict[str, CommandSpec] = {
                  idempotency="request_id + canonical request + source and target roots",
                  event="SUBTREE_RELOCATED" if op == "task-relocate" else "REPARENTED", receipt="reparent")
        for op in ("child-adopt", "child-move", "child-promote", "task-relocate")},
+    "child-rename": _spec("child-rename", args=("request",), mode="W", reads=("**",), legacy="refuse",
+                          writes=(".reparent-journal.jsonl", ".hermes-task.json", "metadata", "TASK.md", "task-contract.yaml", "runtime/state/events.jsonl",
+                                  "runtime/state.yaml", "runtime/receipts/*", "runtime/state/*", "INDEX", "subtasks/",
+                                  "README.md", "TASKS.md", "needs_recovery.json"),
+                          idempotency="request_id + canonical request + source root",
+                          event="SUBTREE_RELOCATED", receipt="child-rename"),
     "reference-migration-plan": _spec("reference-migration-plan", args=("receipt-id", "external-root"),
                                       mode="Q", reads=("runtime/receipts/*", "external-root"), query_exit_code=0),
     "reference-migrate": _spec("reference-migrate", args=("receipt-id", "external-root", "plan", "plan-digest",

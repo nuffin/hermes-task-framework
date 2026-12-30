@@ -63,6 +63,15 @@ def _phase3_actor(*, model=None, provider=None, model_source=None,
     )
 
 
+def _task_directory_name(task_id, hash6):
+    """The framework's one directory-name rule (phase2.runtime.task_directory_name)."""
+    framework_root = Path(__file__).resolve().parents[1]
+    if str(framework_root) not in sys.path:
+        sys.path.insert(0, str(framework_root))
+    from phase2.runtime import task_directory_name
+    return task_directory_name(task_id, hash6)
+
+
 _PHASE3_EXIT = 0
 
 
@@ -770,7 +779,9 @@ def cmd_create(name, from_inbox=None, description=None, allow_duplicate=False, p
                              "write_set": [], "mutation_applied": False, "exit_code": 1})
     parent_dir = _resolve_parent(parent) if parent else None
     h = hash6()
-    directory = f"{datetime.now().strftime('%Y%m%d-%H%M%S')}.{slug}-{h}"
+    # Byte-identical to the former inline rule f"{ts}.{slug}-{h}": the top-level
+    # task_id already ends in the hash, so only the slug enters the shared rule.
+    directory = _task_directory_name(slug, h)
     task_dir = Path(parent_dir) / "subtasks" / directory if parent_dir else Path(TASKS_ROOT) / directory
     creation_model, model_source, creation_provider, provider_source = _resolve_creation_model(model, provider)
     metadata = {"legacy_name": slug, "legacy_hash": h, "model": creation_model, "provider": creation_provider, "model_source": model_source, "provider_source": provider_source}

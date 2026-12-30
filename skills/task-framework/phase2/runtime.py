@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import base64
+import datetime as dt
 import fcntl
 import json
 import os
@@ -1813,6 +1814,19 @@ def _write_state_projections(root: Path, state: Mapping[str, Any], *, placement:
     _write_projection_manifest(root, _read_contract(root), state)
 
 
+def task_directory_name(task_id: str, hash6: str, moment: dt.datetime | None = None) -> str:
+    """The one directory-name rule shared by top-level ``create`` and ``child-create``.
+
+    ``YYYYmmdd-HHMMSS`` is the local wall clock at creation -- a navigation
+    projection, never lifecycle time -- followed by the task id with ``/`` and
+    ``\\`` replaced, then ``-<hash6>`` so ``task_discovery.hash6`` and
+    ``ref:<hash6>`` lookups keep working.  ``moment`` is injectable so tests
+    can pin the stamp; production callers let it default to ``now()``.
+    """
+    stamp = (moment or dt.datetime.now()).strftime("%Y%m%d-%H%M%S")
+    return f"{stamp}.{str(task_id).replace('/', '-').replace('\\\\', '-')}-{hash6}"
+
+
 def bootstrap_task(root: str | Path, contract: Mapping[str, Any] | None = None, *, task_id: str | None = None,
                    title: str | None = None, description: str = "", steps: Iterable[Any] | None = None,
                    auxiliary_dirs: Iterable[str] | None = None, auxiliary_files: Mapping[str, str] | None = None,
@@ -2726,4 +2740,5 @@ __all__ = [
     "reduce_events",
     "replay_events",
     "snapshot_runtime",
+    "task_directory_name",
 ]

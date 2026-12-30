@@ -45,7 +45,7 @@ tags:
 - operations
 - logging
 - pdf
-version: 1.6.15
+version: 1.7.0
 ---
 
 # Task Framework
@@ -100,7 +100,7 @@ normalize, repair, or downgrade a field.
 
 A guarded lifecycle is: resolve the authorized task and scope; establish complete identity; snapshot and validate the contract/CAS; append a typed event through the service; persist receipt/evidence; derive guarded projections; and read back bytes, digests, and replay coherence. `completion-check` is eligibility, not success. `final-review` is an artifact-bound acceptance record. `reopen`, `continue`, and revision/rework boundaries are only those supported by the named event/schema/CLI/test contracts.
 
-Creating a new child uses `child-create`; placing an existing canonical task uses `reparent-check` followed by the appropriate guarded placement operation. It defaults to a direct first-level child under `parent/subtasks/`; a computed depth greater than one requires an explicit current confirmation/authorization marker in the exact request. The child contract, parent `CHILD_CREATED` event, child `CREATED` event, dedicated receipt, and cross-tree readback bind the edge. The compatibility `manage_task.py create --parent` path is not this operation and cannot establish canonical parentage.
+Creating a new child uses `child-create`; placing an existing canonical task uses `reparent-check` followed by the appropriate guarded placement operation. It defaults to a direct first-level child under `parent/subtasks/YYYYmmdd-HHMMSS.<task_id>-<hash6>/` (since 1.7.0 the one `phase2.runtime.task_directory_name` rule shared with top-level `create`: local wall clock at creation, the task id, then `parent_link_id[-6:]`; the directory name is a projection, identity is the contract's `task_id`, and the guarded `child-rename` operation aligns an older `child-*` directory with the rule without changing the edge); a computed depth greater than one requires an explicit current confirmation/authorization marker in the exact request. The child contract, parent `CHILD_CREATED` event, child `CREATED` event, dedicated receipt, and cross-tree readback bind the edge. The compatibility `manage_task.py create --parent` path is not this operation and cannot establish canonical parentage.
 
 For state/event boundaries, TASK/TODO projection rules, completion, continuation, bounded creation guidance, and the ordinary-dialogue clarification/preflight gate for task creation and delegation, load [lifecycle-and-state-machine.md](references/lifecycle-and-state-machine.md). Requirement meaning remains routed through [task-requirement-intake](../task-requirement-intake/SKILL.md); neither document creates a runtime authority.
 
@@ -176,7 +176,7 @@ For historical/refusal examples and pitfalls, load [migration-and-archive.md](re
 | first task creation, L0→L1 dispatch, or L1→L2 child proposal | `lifecycle-and-state-machine.md` + `task-requirement-intake/SKILL.md` + `hierarchical-delegate` authority |
 | video/TTS/compositing/subtitle/slideshow | no reference is created in this stage; use the pending note below |
 
-Existing-task placement: load [migration-and-archive.md](references/migration-and-archive.md). Q: `reparent-check`, `reparent-recovery-plan`, `reference-migration-plan`. W: `child-adopt`, `child-move`, `child-promote`, `task-relocate`, `reparent-resume`, `reparent-rollback`, `reference-migrate`. Never treat an indexed path, a preflight, or a count confirmation as depth authorization.
+Existing-task placement: load [migration-and-archive.md](references/migration-and-archive.md). Q: `reparent-check`, `reparent-recovery-plan`, `reference-migration-plan`. W: `child-adopt`, `child-move`, `child-promote`, `task-relocate`, `child-rename` (same parent, server-derived basename, edge untouched; no parent-stream event), `reparent-resume`, `reparent-rollback`, `reference-migrate`. Never treat an indexed path, a preflight, or a count confirmation as depth authorization.
 
 Minimal exposed command index: Q — `commands`, `contract`, `completion-check`, `describe`, `repair-dry-run`, `repair-check`, `repair-fill-plan`, `symlink-check` (read-only whole-tree link audit, stricter historical classification; exit code 2 with `PATH_ESCAPE` when a link is rejected), `reindex --mode Q`, and `source-rebaseline` without `--apply` (read-only drift listing); W — `bootstrap`, canonical `child-create`, `child-create-resume` (finishes an interrupted child-create whose facts landed; §6), canonical `status`, `accept`, `reopen`, `continue`, `abandon`, `dispatch`, `execution-record`, `review-record`, `revision-request`, `final-review`, `supersede`, guarded `repair-apply`, guarded `reindex-apply`, and guarded `source-rebaseline --apply` (re-records drifted step briefs into the source manifest; never the contract); protected delegation — `reconcile` records the actual execution/review event on success and quarantines failure; refusal — `set-extension`, `reset`, and `run`. Recovery driver script — `scripts/tf-recover-task.py <task-root> <authorized-root> [apply] [--expect-plan-digest <digest>]` (read-only dry run by default; `apply` runs one guarded `repair-apply` in the task's own dispatch identity with strict readback verification; see §6).
 

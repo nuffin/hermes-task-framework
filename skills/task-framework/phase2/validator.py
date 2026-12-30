@@ -128,6 +128,8 @@ _SCHEMA_ALIASES = {
     "child-promote-request": "child-promote-request",
     "task-relocate": "task-relocate-request",
     "task-relocate-request": "task-relocate-request",
+    "child-rename": "child-rename-request",
+    "child-rename-request": "child-rename-request",
     "receipt": "receipt",
     "evidence": "evidence",
     "error": "error-result",

@@ -542,6 +542,12 @@ class GuardedMutationService:
         return place(self, "task-relocate", request, self._identity(actor),
                      target_authorized_root=target_authorized_root, target_parent=target_parent)
 
+    def child_rename(self, request, *, actor, target_authorized_root=None, target_parent=None):
+        """Guarded same-parent basename change; the edge is untouched (D46/D87)."""
+        from phase2.placement import place
+        return place(self, "child-rename", request, self._identity(actor),
+                     target_authorized_root=target_authorized_root, target_parent=target_parent)
+
     def reference_migration_plan(self, **kwargs):
         from phase2.placement_references import preview
         return preview(self, **kwargs)

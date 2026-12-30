@@ -29,6 +29,7 @@ from .runtime import (
     readback_runtime,
     readback_child_binding,
     RuntimeIntegrityError,
+    task_directory_name,
     _INDEX_RECOVERY_CAPABILITY,
     _INDEX_RECOVERY_REASON,
     _is_index_stale_reason,
@@ -231,7 +232,9 @@ def _canonical_child_task_id_exists(parent: Mapping[str, Any], root: Path,
 
 
 def _verify_child_receipt(receipt: Mapping[str, Any], parent_event: Mapping[str, Any],
-                          child_binding: Mapping[str, Any], binding_readback: Mapping[str, Any]) -> None:
+                          child_binding: Mapping[str, Any], binding_readback: Mapping[str, Any], *,
+                          allow_relocated: bool = False,
+                          child_snapshot: Mapping[str, Any] | None = None) -> None:
     result = receipt.get("result") or {}
     payload = parent_event.get("payload") or {}
     parent = payload.get("parent") or {}
@@ -252,8 +255,42 @@ def _verify_child_receipt(receipt: Mapping[str, Any], parent_event: Mapping[str,
             raise MutationRejected("BLOCKED", f"child-create receipt child binding mismatch: {key}")
     if result.get("readback", {}).get("binding_verified") is not True:
         raise MutationRejected("BLOCKED", "child-create receipt does not attest verified readback")
-    if result.get("readback", {}).get("parent_snapshot_id") != binding_readback.get("parent_snapshot_id") or result.get("readback", {}).get("child_snapshot_id") != binding_readback.get("child_snapshot_id"):
+    if result.get("readback", {}).get("parent_snapshot_id") != binding_readback.get("parent_snapshot_id"):
         raise MutationRejected("BLOCKED", "child-create receipt readback digest mismatch")
+    # A child renamed by the guarded child-rename legitimately gained exactly
+    # one SUBTREE_RELOCATED event and one child-rename receipt after creation,
+    # so its whole-tree snapshot no longer equals the creation-time
+    # attestation. Only that delta is tolerated (_verify_rename_only): any
+    # other event, receipt, recovery mark or state change stays BLOCKED, as it
+    # is for a child that was never renamed and no longer equals its snapshot.
+    if allow_relocated:
+        _verify_rename_only(child_snapshot, binding_readback)
+    elif result.get("readback", {}).get("child_snapshot_id") != binding_readback.get("child_snapshot_id"):
+        raise MutationRejected("BLOCKED", "child-create receipt readback digest mismatch")
+
+
+def _verify_rename_only(child_snapshot: Mapping[str, Any] | None, binding_readback: Mapping[str, Any]) -> None:
+    """A relocated child may differ from its creation snapshot by exactly its rename."""
+    if not isinstance(child_snapshot, Mapping):
+        raise MutationRejected("BLOCKED", "relocated child snapshot is unavailable")
+    events, receipts = child_snapshot.get("events") or [], child_snapshot.get("receipts") or []
+    created, move = (list(events) + [None, None])[:2]
+    payload = (move or {}).get("payload") or {}
+    if (len(events) != 2 or created.get("event_type") != "CREATED"
+            or move.get("event_type") != "SUBTREE_RELOCATED" or payload.get("operation") != "child-rename"):
+        raise MutationRejected("BLOCKED", "relocated child stream is not CREATED plus its rename")
+    # Receipts are listed by id, not by time: match on kind, not on position.
+    rename = next((item for item in receipts if item.get("kind") == "child-rename"), {})
+    if (len(receipts) != 2 or sorted(item.get("kind") for item in receipts) != ["bootstrap", "child-rename"]
+            or rename.get("source_digest") != content_digest(move)
+            or (rename.get("result") or {}).get("request_id") != payload.get("request_id")):
+        raise MutationRejected("BLOCKED", "relocated child receipts are not bootstrap plus its rename")
+    recorded = rename["result"].get("readback") or {}
+    recovery = child_snapshot.get("recovery_history") or {}
+    if (child_snapshot.get("needs_recovery") or recovery.get("exists") or recovery.get("entries")
+            or recorded.get("state_digest") != content_digest(child_snapshot.get("state"))
+            or recorded.get("contract_digest") != binding_readback.get("contract_digest")):
+        raise MutationRejected("BLOCKED", "relocated child changed after its rename")
 
 
 def _snapshot_bytes(root: Path) -> dict[str, bytes]:
@@ -580,6 +617,15 @@ class MutationService:
                     raise MutationRejected("AUTHORIZATION_REQUIRED", "depth authorization was not accepted by the caller boundary")
             child_relpath = event_child.get("root_relpath")
             child_root = self.authorized_root / str(child_relpath)
+            relocated = False
+            if not child_root.exists():
+                # A guarded child-rename keeps the identity and changes only the
+                # basename: locate by identity, then let readback_child_binding
+                # verify the SUBTREE_RELOCATED chain before anything is trusted.
+                from .reparent import _matching_tasks
+                found = _matching_tasks(self.authorized_root, {child_id})
+                if len(found) == 1:
+                    child_root, relocated = found[0], True
             binding = {
                 "parent_task_id": event_parent.get("task_id"),
                 "parent_root_relpath": event_parent.get("root_relpath"),
@@ -599,8 +645,10 @@ class MutationService:
             receipt = next((item for item in parent.get("receipts", []) if item.get("kind") == "child-create" and item.get("result", {}).get("request_id") == request_value["request_id"]), None)
             if receipt is None:
                 raise MutationRejected("BLOCKED", "replay receipt is missing")
-            _verify_child_receipt(receipt, event, event_child, binding_readback)
-            return {**parent, "event": event, "receipt": receipt, "child": readback_runtime(child_root), "binding": binding_readback, "replay": True}
+            child_snapshot = readback_runtime(child_root)
+            _verify_child_receipt(receipt, event, event_child, binding_readback,
+                                  allow_relocated=relocated, child_snapshot=child_snapshot)
+            return {**parent, "event": event, "receipt": receipt, "child": child_snapshot, "binding": binding_readback, "replay": True}
         if request_value["expected_parent_epoch"] != state["epoch"]:
             raise MutationRejected("EPOCH_CONFLICT", "expected parent epoch is stale")
         if request_value["expected_parent_revision"] != state["revision"]:
@@ -648,7 +696,7 @@ class MutationService:
             child_contract = validate_document("task-contract", child_contract)
         except Exception as exc:
             raise MutationRejected("SCHEMA_INVALID", f"derived child contract is invalid: {exc}") from exc
-        child_name = "child-" + child_contract["task_id"].replace("/", "-").replace("\\", "-") + "-" + link_id[-6:]
+        child_name = task_directory_name(child_contract["task_id"], link_id[-6:])
         child_root = self.root / "subtasks" / child_name
         try:
             assert_safe_path(self.root / "subtasks", root=self.root, allow_missing=True)

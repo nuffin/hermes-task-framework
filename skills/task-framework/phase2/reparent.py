@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
+import datetime as dt
 import os
+import re
 import stat
 from pathlib import Path
 
@@ -52,7 +54,8 @@ def _hardlinks(root):
                    for paths, n in groups.values()), key=lambda group: group["paths"])
 
 
-SCHEMAS = {"child-adopt-request", "child-move-request", "child-promote-request", "task-relocate-request"}
+SCHEMAS = {"child-adopt-request", "child-move-request", "child-promote-request", "task-relocate-request",
+           "child-rename-request"}
 MARKERS = ("needs_recovery.json", ".mutation-journal.json", ".child-create-journal.json",
            ".reparent-journal.json")
 
@@ -161,7 +164,7 @@ def _describe(path, root, snapshot, role):
 
 def _event_preview(operation, trees):
     """Summarize affected streams. These are not appendable events or receipts."""
-    kinds = {"child": "SUBTREE_RELOCATED" if operation == "task-relocate" else "REPARENTED",
+    kinds = {"child": "SUBTREE_RELOCATED" if operation in {"task-relocate", "child-rename"} else "REPARENTED",
              "source_parent": "CHILD_DETACHED", "target_parent": "CHILD_ATTACHED",
              "descendant": "SUBTREE_RELOCATED"}
     return [{"task_id": item["task_id"], "event_type": kinds[item["role"]], "epoch": item["epoch"],
@@ -278,7 +281,7 @@ def _request(request):
     try:
         raw = parse_json(request) if isinstance(request, str) else request
         if not isinstance(raw, Mapping) or not isinstance(raw.get("schema"), str) or raw["schema"] not in SCHEMAS:
-            raise ValueError("expected an adoption, move, promotion or relocation request")
+            raise ValueError("expected an adoption, move, promotion, relocation or rename request")
         return validate_document(raw["schema"], raw)
     except (TypeError, ValueError) as exc:
         raise MutationRejected("SCHEMA_INVALID", str(exc)) from exc
@@ -324,7 +327,7 @@ def _locked_binding(child, source_root, request, *, target_authorized_root=None,
         if current != initial:
             raise MutationRejected("CAS_CONFLICT", "placement changed while acquiring writer leases")
         prepared = {"contract": candidate, "report": current}
-        if actor is not None and current["operation"] != "task-relocate":
+        if actor is not None and current["operation"] not in {"task-relocate", "child-rename"}:
             contract = snapshot["contract"]
             payload = _history_payload(req, current, contract, candidate)
             event = _event(contract["task_id"], snapshot["state"]["epoch"], "REPARENTED", payload, _actor(actor))
@@ -388,6 +391,55 @@ def _prepare_placement(child, source_root, req, *, target_authorized_root, targe
     return {**report, "ok": True, "code": "OK", "readback": True, "exit_code": 0}, candidate, snapshot
 
 
+_RENAME_NAME = re.compile(r"\d{8}-\d{6}\..+-[0-9a-f]{6}\Z")
+_TAIL_HASH = re.compile(r"-([a-z0-9]{6})\Z")
+_ACTIVE_PROCESS_MARKER = "tmp/.task-framework-active-process.json"
+
+
+def _rename_target_name(child, snap, report):
+    """Derive the new basename server-side: CREATED time (local), task id, same hash6.
+
+    The stamp is the child's CREATED wall clock, never the rename moment, so the
+    name reads as if the child had been created under the current rule; the
+    trailing hash6 is kept so ``ref:<hash6>`` and discovery stay stable.
+    """
+    from .runtime import task_directory_name
+    tail = _TAIL_HASH.search(child.name)
+    created = snap["events"][0] if snap.get("events") else None
+    if not tail:
+        raise MutationRejected("REPARENT_PRECONDITION", "current directory name carries no hash6")
+    if not created or created.get("event_type") != "CREATED":
+        raise MutationRejected("REPARENT_PRECONDITION", "child stream does not start with CREATED")
+    # "Already follows the rule" is a shape fact, not a recomputed second: a
+    # child created under the rule may carry a stamp one second off its CREATED
+    # time (the directory is named before the event is sampled), and that is
+    # not a reason to rename it.
+    if _RENAME_NAME.fullmatch(child.name):
+        raise MutationRejected("REPARENT_PRECONDITION", "directory already follows the current naming rule")
+    try:
+        moment = dt.datetime.fromisoformat(str(created["occurred_at"]).replace("Z", "+00:00")).astimezone()
+    except ValueError as exc:
+        raise MutationRejected("BLOCKED", f"CREATED.occurred_at is not parseable: {exc}") from exc
+    name = task_directory_name(snap["contract"]["task_id"], tail.group(1), moment)
+    if not _RENAME_NAME.fullmatch(name):
+        raise MutationRejected("BLOCKED", "derived directory name is not well-formed")
+    # Unreachable while task_directory_name keeps its shape: a derived name
+    # always matches _RENAME_NAME, and the current name that failed the shape
+    # check above cannot equal it. Kept as a defensive guard only.
+    if name == child.name:
+        raise MutationRejected("REPARENT_PRECONDITION", "directory already follows the current naming rule")
+    report["rename"] = {"old_name": child.name, "new_name": name, "created_at": created["occurred_at"]}
+    return name
+
+
+def _rename_guards(child, snap):
+    """Refuse while a process or attempt could still write through the old path."""
+    if os.path.lexists(child / _ACTIVE_PROCESS_MARKER):
+        raise MutationRejected("BLOCKED", "active process marker present")
+    if snap["state"]["execution_state"] == "RUNNING":
+        raise MutationRejected("BLOCKED", "attempt in flight")
+
+
 def _inspect(child, source_root, dest_root, target, req, report):
     snap = _snapshot(child, source_root)
     contract = snap["contract"]
@@ -398,7 +450,9 @@ def _inspect(child, source_root, dest_root, target, req, report):
     trees = [_describe(child, source_root, snap, "child")]
     report.update(trees=trees, source=child.relative_to(source_root).as_posix(),
                   authorized_root=str(source_root), target_authorized_root=str(dest_root))
-    destination = (target / "subtasks" if target else dest_root) / child.name
+    rename = req["schema"] == "child-rename-request"
+    destination = (child.parent / _rename_target_name(child, snap, report) if rename
+                   else (target / "subtasks" if target else dest_root) / child.name)
     old = None
     if "expected_source_parent_epoch" in req:
         old, prior = _old_edge(source_root, child, snap, destination, report)
@@ -406,6 +460,18 @@ def _inspect(child, source_root, dest_root, target, req, report):
             raise MutationRejected("REPARENT_PRECONDITION", "source and target parent are identical")
         trees.append(_describe(old, source_root, prior, "source_parent"))
         _check_versions(req, "source_parent", prior)
+    elif rename:
+        # Same parent, new basename, no edge change. The parent is a CAS
+        # participant but never an event stream for this operation (D86 ⑨).
+        if not contract.get("parent_link_id"):
+            raise MutationRejected("REPARENT_PRECONDITION", "not a canonical child")
+        _rename_guards(child, snap)
+        old = _location(source_root / contract["parent_root_relpath"], source_root)
+        prior = _snapshot(old, source_root)
+        _verify_edge(child, source_root, snap)
+        _check_versions(req, "parent", prior)
+        report.update(previous_location=child.relative_to(source_root).as_posix(),
+                      parent_cas=_describe(old, source_root, prior, "parent"))
     elif any(key in contract for key in ("parent_task_id", "parent_link_id", "depth")):
         raise MutationRejected("REPARENT_PRECONDITION", "a top-level source is required")
     _check_versions(req, "child", snap)
@@ -459,8 +525,12 @@ def _inspect(child, source_root, dest_root, target, req, report):
         raise MutationRejected("CONFIRMATION_REQUIRED", "confirm descendant count")
     if req.get("subtree_confirmation", 0) != count:
         raise MutationRejected("CONFIRMATION_STALE", "descendant count changed")
-    binding = _derive_binding(req, new, target.relative_to(dest_root).as_posix() if target else None, depth)
-    candidate = _bound_contract(contract, binding)
+    if rename:
+        # The edge is untouched: the candidate contract is the current one.
+        binding, candidate = _binding_snapshot(contract), dict(contract)
+    else:
+        binding = _derive_binding(req, new, target.relative_to(dest_root).as_posix() if target else None, depth)
+        candidate = _bound_contract(contract, binding)
     report["binding_preview"] = binding
     report["event_preview"] = _event_preview(report["operation"], trees)
     report["required_targets"] = _required_targets([
