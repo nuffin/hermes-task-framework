@@ -1,6 +1,14 @@
 # 方案：child-create 目录命名与创建路径统一（含守卫改名操作设计）
 
 - 状态：提案（步骤 `0.1-proposal`，只读源码 + 写文档，**未改任何代码**）
+- **已实现（1.7.0，2026-12-30；D46 · D86=a · D87=b）**：(A)+(B) 全部落地并对既有套件绿（1364→1378 passed / 0 failed），`child-rename` 未对任何存量目录执行。实现偏差（以实现为准，本文其余内容保持提案原貌）：
+  1. §2.3-3 / A-7 的字面片段 `task_directory_name(f"{slug}-{h}", h)` 会产出 `{slug}-{h}-{h}`，与"字节不变"及回归守卫 `test_nested_subtasks.py:63` 矛盾；实际为 `task_directory_name(slug, h)`（产出 `{ts}.{slug}-{h}`，字节不变）。
+  2. §3.4 日志阶段名未采用：复用 `.reparent-journal.jsonl` 既有状态机，使 `reparent-resume/rollback` 无需分叉即可识别改名事务。
+  3. §3.4「父侧 receipt」改为子侧 `kind: child-rename` receipt 携带 `parent_cas`（父流无事件可绑定）。
+  4. 新增守卫：派生名 == 现名（目录已符合规则）→ `REPARENT_PRECONDITION`，否则 (A) 之后新建子任务会退化为 in-place 并被事件 schema 拒绝。
+  5. B-3 需放宽 `_verify_child_receipt` 的 `child_snapshot_id` 相等（仅限子有 `SUBTREE_RELOCATED` 历史时），本文未提及。
+  6. 已提交的 `child-rename` 无逆向（新名服务端派生，"改回旧名"不可表达）；`reparent-rollback` 仅允许发布前回退。
+  7. `phase2/placement_recovery.py` 需改动（`_check_paths` 原要求 `old.name == new.name`），不在 §4.1 清单内但为 §3.4「由 resume/rollback 识别」所必需。
 - 日期：2026-12-29
 - 基线：`main` v1.6.15 = `8bf9956`；worktree 分支 `fix/child-create-naming-20261229`
 - 范围：(A) `child-create` 目录命名与创建路径统一 + (B) 守卫改名操作设计（D46「A+B」）。

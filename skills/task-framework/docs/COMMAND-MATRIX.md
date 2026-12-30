@@ -7,6 +7,7 @@ The task contract and replayed `runtime/state/events.jsonl` own state. `TASK.md`
 | `reparent-check` | Q | none | none | none | 0 / refusal | forward | affected trees and CAS |
 | `child-adopt`, `child-move`, `child-promote` | W | placement, binding, projections | REPARENTED, applicable CHILD_DETACHED / CHILD_ATTACHED, descendant SUBTREE_RELOCATED | reparent and participating tree receipts | 0 / refusal | refuse | all trees and edges |
 | `task-relocate` | W | placement and projections | SUBTREE_RELOCATED | reparent, subtree-relocate | 0 / refusal | refuse | both collections |
+| `child-rename` | W | same-parent basename rename, descendant bindings and projections | SUBTREE_RELOCATED on the child and each descendant (no parent-stream event) | child-rename, subtree-relocate | 0 / refusal | refuse | child tree, descendants and parent CAS |
 | `reparent-recovery-plan` | Q | none | none | none | 0 / refusal | forward | observations and plan digest |
 | `reparent-resume`, `reparent-rollback` | W | approved recovery | missing events or inverse placement | bound placement receipts | 0 / refusal | refuse | strict replay |
 | `reference-migration-plan` | Q | none | none | none | 0 / refusal | forward | scoped external file list |

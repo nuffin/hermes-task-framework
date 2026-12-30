@@ -14,8 +14,9 @@ def _check_paths(service, target, plan):
     src = service.authorized_root
     old, new = move._locations(plan)
     roots = sorted({str(src), str(target)})
+    rename = plan["changes"]["operation"] == "child-rename"
     if (plan["source_root"] != str(src) or plan["target_root"] != str(target)
-            or roots != plan["roots"] or old != service.root or old.name != new.name
+            or roots != plan["roots"] or old != service.root or (old.name != new.name and not rename)
             or plan["parts"][0]["role"] != "child"):
         raise MutationRejected("TARGET_NOT_AUTHORIZED", "journal roots do not match explicit authorization")
     for part in plan["parts"]:
@@ -86,6 +87,10 @@ def _validate_inverse(plan):
                 raise MutationRejected("CONFIRMATION_REQUIRED", "resume then authorize the deep inverse separately")
     if plan["changes"]["operation"] == "task-relocate" and original == destination:
         raise MutationRejected("REPARENT_PRECONDITION", "inverse requires a different collection")
+    if plan["changes"]["operation"] == "child-rename":
+        # The new basename is derived, so "rename back" is not expressible as a
+        # request; only rollback before publication is allowed.
+        raise MutationRejected("REPARENT_PRECONDITION", "a derived child-rename has no inverse placement; roll back only before publication")
 
 
 def _inverse(plan, actor, verify):

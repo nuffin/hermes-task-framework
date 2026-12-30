@@ -3,8 +3,12 @@
 The canonical reusable operation is `child-create`. It accepts one canonical
 parent identity, the expected parent epoch/revision CAS snapshot, and a complete
 child contract. The default request creates a first-level child at
-`<parent>/subtasks/<child>/`; every deeper level is the same operation and the
-same direct `parent/subtasks` containment rule.
+`<parent>/subtasks/YYYYmmdd-HHMMSS.<task_id>-<hash6>/` (1.7.0: the same
+`phase2.runtime.task_directory_name` rule as a top-level task — local wall clock
+at creation, then the task id, then `parent_link_id[-6:]`; the directory name is
+a projection and identity is read from the contract, never from the name); every
+deeper level is the same operation and the same direct `parent/subtasks`
+containment rule.
 
 Write the request's `request_id` as `req-<short-name>-<YYYYmmdd-HHMMSS>`: the time part always reaches the seconds and is never the date alone. Reason: a date-only id shows no order, and several requests on the same day cannot be told apart; the same holds for every timestamp written into a document, a file name, or a record — year, month, day, hour, minute, and second.
 

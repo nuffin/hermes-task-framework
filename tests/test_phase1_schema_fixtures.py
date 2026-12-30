@@ -35,6 +35,7 @@ VALID_FILES = {
     "child-move-request": "child-move-request.json",
     "child-promote-request": "child-promote-request.json",
     "task-relocate-request": "task-relocate-request.json",
+    "child-rename-request": "child-rename-request.json",
     "evidence": "evidence.json",
     "typed-target": "typed-target.json",
     "yolo-dispatch": "yolo-dispatch.json",

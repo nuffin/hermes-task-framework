@@ -115,6 +115,7 @@ RECEIPT_KINDS = (
     "bootstrap", "draft", "review", "execution", "completion",
     "repair", "handoff", "recovery", "dispatch", "revision-request",
     "final-review", "supersede", "child-create", "reparent", "child-attach", "child-detach", "subtree-relocate",
+    "child-rename",
 )
 
 
@@ -430,24 +431,30 @@ def _placement_event(data):
         raise ValidationError("invalid placement identity")
     _nonblank(data["actor"].get("session_id"), "actor.session_id")
     common = {"operation", "request_id", "reason", "moving_task_id"}
-    if not common <= body.keys() or body["operation"] not in ("child-adopt", "child-move", "child-promote", "task-relocate"):
+    if not common <= body.keys() or body["operation"] not in ("child-adopt", "child-move", "child-promote", "task-relocate", "child-rename"):
         raise ValidationError("invalid placement operation")
     _reparent_request({key: body[key] for key in common})
     if kind == "SUBTREE_RELOCATED":
         if set(body) != common | {"old_binding", "new_binding", "old_root_relpath", "new_root_relpath"}:
             raise ValidationError("invalid relocation payload")
         top = body["moving_task_id"] == data["task_id"]
-        if top and body["operation"] != "task-relocate":
+        rename = body["operation"] == "child-rename"
+        if top and body["operation"] != "task-relocate" and not rename:
             raise ValidationError("top-level relocation cannot change parent")
+        if rename and body["old_root_relpath"] == body["new_root_relpath"]:
+            raise ValidationError("child-rename must change the task location")
+        bound = not top or rename
         for side in ("old", "new"):
             edge = body[side + "_binding"]
             parts = _task_location(body[side + "_root_relpath"])
-            if not isinstance(edge, dict) or set(edge) != (set() if top else _BINDING_FIELDS):
+            if not isinstance(edge, dict) or set(edge) != (_BINDING_FIELDS if bound else set()):
                 raise ValidationError("invalid relocation binding")
-            if not top:
+            if bound:
                 _check_binding(edge, data["task_id"])
             if len(parts) != 2 * edge.get("depth", 0) + 1 or "/".join(parts[:-2]) != edge.get("parent_root_relpath", ""):
                 raise ValidationError("inconsistent relocation depth or parent")
+        if rename and top and body["old_binding"] != body["new_binding"]:
+            raise ValidationError("child-rename keeps the edge and changes only the location")
         if any(body["old_binding"].get(k) != body["new_binding"].get(k)
                for k in _BINDING_FIELDS - {"depth", "parent_root_relpath"}):
             raise ValidationError("relocation cannot change an existing edge")
@@ -812,6 +819,15 @@ def _definitions() -> tuple[SchemaDefinition, ...]:
             fields["depth_confirmation"] = _field("object")
         defs.append(SchemaDefinition(f"{operation}-request", "v1", _common(fields, required),
                                      _reparent_request))
+    # child-rename derives the new basename server-side: the request carries
+    # caller facts only (identity, reason, child and parent CAS, subtree count).
+    defs.append(SchemaDefinition("child-rename-request", "v1", _common({
+        "request_id": _ID, "child_task_id": _ID, "reason": _TEXT,
+        "expected_child_epoch": _field("integer"), "expected_child_revision": _field("integer"),
+        "expected_parent_epoch": _field("integer"), "expected_parent_revision": _field("integer"),
+        "subtree_confirmation": _field("integer"),
+    }, ("request_id", "child_task_id", "reason", "expected_child_epoch", "expected_child_revision",
+        "expected_parent_epoch", "expected_parent_revision")), _reparent_request))
     defs.append(SchemaDefinition("evidence", "v1", _common({
         "evidence_id": _ID, "task_id": _ID, "step_id": _ID, "epoch": _field("integer"),
         "kind": _field("string", enum=("artifact", "readback", "test", "review", "command")),

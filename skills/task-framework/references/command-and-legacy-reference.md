@@ -58,6 +58,7 @@ python -m phase3.cli --root "$CHILD" --authorized-root "$SOURCE_TASKS" reparent-
 - `child-move-request.json` — direct child to another parent.
 - `child-promote-request.json` — child to top-level.
 - `task-relocate-request.json` — top-level to top-level in a different root.
+- `child-rename-request.json` — child to the same parent under the server-derived basename (1.7.0; fields: `request_id`, `child_task_id`, `reason`, `expected_child_epoch/revision`, `expected_parent_epoch/revision`, optional `subtree_confirmation`; no basename).
 
 Supply actual IDs and CAS values. The JSON request cannot choose a destination path. When the response is `CONFIRMATION_REQUIRED`, inspect `details.descendant_count` before passing the count as `subtree_confirmation`. No depth permission is implied. `binding_preview` is informational: it contains all six server-derived fields for an attachment or an empty object for a top-level destination. The new parent revision is the observed revision before attachment. A request cannot supply any binding field, contract, or preview. The transaction must re-read the affected trees under exclusive leases and derive its own candidate; never install the preview.
 
@@ -69,7 +70,7 @@ With an actor, the internal transaction preparer derives the child event from th
 
 ## Existing task placement and reference migration
 
-Use the matching `child-adopt`, `child-move`, `child-promote` or `task-relocate` writer with the same request as the preflight. Each writer checks the operation, actor, versions and authorization again. `reparent-recovery-plan` is read-only; `reparent-resume` and `reparent-rollback` require approval of the exact plan. `reference-migration-plan` and `reference-migrate` are separate from task movement. See [the placement and recovery protocol](migration-and-archive.md) for arguments, confirmation semantics and failure handling.
+Use the matching `child-adopt`, `child-move`, `child-promote`, `task-relocate` or `child-rename` writer with the same request as the preflight. Each writer checks the operation, actor, versions and authorization again. `reparent-recovery-plan` is read-only; `reparent-resume` and `reparent-rollback` require approval of the exact plan. `reference-migration-plan` and `reference-migrate` are separate from task movement. See [the placement and recovery protocol](migration-and-archive.md) for arguments, confirmation semantics and failure handling.
 
 ## Refusal and registry-only surfaces
 

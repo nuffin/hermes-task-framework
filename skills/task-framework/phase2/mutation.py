@@ -29,6 +29,7 @@ from .runtime import (
     readback_runtime,
     readback_child_binding,
     RuntimeIntegrityError,
+    task_directory_name,
     _INDEX_RECOVERY_CAPABILITY,
     _INDEX_RECOVERY_REASON,
     _is_index_stale_reason,
@@ -231,7 +232,8 @@ def _canonical_child_task_id_exists(parent: Mapping[str, Any], root: Path,
 
 
 def _verify_child_receipt(receipt: Mapping[str, Any], parent_event: Mapping[str, Any],
-                          child_binding: Mapping[str, Any], binding_readback: Mapping[str, Any]) -> None:
+                          child_binding: Mapping[str, Any], binding_readback: Mapping[str, Any], *,
+                          allow_relocated: bool = False) -> None:
     result = receipt.get("result") or {}
     payload = parent_event.get("payload") or {}
     parent = payload.get("parent") or {}
@@ -252,7 +254,13 @@ def _verify_child_receipt(receipt: Mapping[str, Any], parent_event: Mapping[str,
             raise MutationRejected("BLOCKED", f"child-create receipt child binding mismatch: {key}")
     if result.get("readback", {}).get("binding_verified") is not True:
         raise MutationRejected("BLOCKED", "child-create receipt does not attest verified readback")
-    if result.get("readback", {}).get("parent_snapshot_id") != binding_readback.get("parent_snapshot_id") or result.get("readback", {}).get("child_snapshot_id") != binding_readback.get("child_snapshot_id"):
+    # A relocated child legitimately gained SUBTREE_RELOCATED events and a
+    # receipt after creation, so its whole-tree snapshot no longer equals the
+    # creation-time attestation. Its creation facts were verified by the
+    # binding readback; only the parent snapshot must still match exactly.
+    child_snapshot_ok = (allow_relocated
+                         or result.get("readback", {}).get("child_snapshot_id") == binding_readback.get("child_snapshot_id"))
+    if result.get("readback", {}).get("parent_snapshot_id") != binding_readback.get("parent_snapshot_id") or not child_snapshot_ok:
         raise MutationRejected("BLOCKED", "child-create receipt readback digest mismatch")
 
 
@@ -580,6 +588,15 @@ class MutationService:
                     raise MutationRejected("AUTHORIZATION_REQUIRED", "depth authorization was not accepted by the caller boundary")
             child_relpath = event_child.get("root_relpath")
             child_root = self.authorized_root / str(child_relpath)
+            relocated = False
+            if not child_root.exists():
+                # A guarded child-rename keeps the identity and changes only the
+                # basename: locate by identity, then let readback_child_binding
+                # verify the SUBTREE_RELOCATED chain before anything is trusted.
+                from .reparent import _matching_tasks
+                found = _matching_tasks(self.authorized_root, {child_id})
+                if len(found) == 1:
+                    child_root, relocated = found[0], True
             binding = {
                 "parent_task_id": event_parent.get("task_id"),
                 "parent_root_relpath": event_parent.get("root_relpath"),
@@ -599,7 +616,7 @@ class MutationService:
             receipt = next((item for item in parent.get("receipts", []) if item.get("kind") == "child-create" and item.get("result", {}).get("request_id") == request_value["request_id"]), None)
             if receipt is None:
                 raise MutationRejected("BLOCKED", "replay receipt is missing")
-            _verify_child_receipt(receipt, event, event_child, binding_readback)
+            _verify_child_receipt(receipt, event, event_child, binding_readback, allow_relocated=relocated)
             return {**parent, "event": event, "receipt": receipt, "child": readback_runtime(child_root), "binding": binding_readback, "replay": True}
         if request_value["expected_parent_epoch"] != state["epoch"]:
             raise MutationRejected("EPOCH_CONFLICT", "expected parent epoch is stale")
@@ -648,7 +665,7 @@ class MutationService:
             child_contract = validate_document("task-contract", child_contract)
         except Exception as exc:
             raise MutationRejected("SCHEMA_INVALID", f"derived child contract is invalid: {exc}") from exc
-        child_name = "child-" + child_contract["task_id"].replace("/", "-").replace("\\", "-") + "-" + link_id[-6:]
+        child_name = task_directory_name(child_contract["task_id"], link_id[-6:])
         child_root = self.root / "subtasks" / child_name
         try:
             assert_safe_path(self.root / "subtasks", root=self.root, allow_missing=True)

@@ -181,7 +181,7 @@ def test_authorization_source_is_required_for_deeper_replay_and_write(tmp_path):
     assert not (child_root / "subtasks").exists()
 
 
-def test_symlinked_authorized_root_parent_and_destination_are_refused(tmp_path):
+def test_symlinked_authorized_root_parent_and_destination_are_refused(tmp_path, monkeypatch):
     root = tmp_path / "parent"
     service = MutationService(root, authorized_root=tmp_path)
     service.bootstrap(contract("parent"), actor=ACTOR)
@@ -203,7 +203,13 @@ def test_symlinked_authorized_root_parent_and_destination_are_refused(tmp_path):
     link_id = "child-link-" + content_digest({
         "request_id": "request-child", "parent_task_id": "parent", "child_task_id": "child"
     })[:24]
-    destination = root / "subtasks" / ("child-child-" + link_id[-6:])
+    # The directory name carries the creation wall clock, so pin the rule to a
+    # fixed moment and pre-place the link exactly at the predicted destination.
+    import phase2.mutation as mutation_module
+    from phase2.runtime import task_directory_name
+    monkeypatch.setattr(mutation_module, "task_directory_name",
+                        lambda task_id, hash6, moment=None: task_directory_name(task_id, hash6, __import__("datetime").datetime(2026, 12, 29, 21, 22, 16)))
+    destination = root / "subtasks" / ("20261229-212216.child-" + link_id[-6:])
     (root / "subtasks").mkdir()
     os.symlink(outside, destination)
     with pytest.raises(MutationRejected) as failure:
