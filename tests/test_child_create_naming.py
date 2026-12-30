@@ -92,6 +92,13 @@ def test_child_tree_writes_no_readme_memory_changelog_and_matches_bootstrap_skel
 
 
 def test_top_level_create_rule_is_byte_identical(tmp_path, monkeypatch):
+    """④ manage_task.py wiring: the wrapper delegates to the same rule.
+
+    The wiring itself is not observable through cmd_create -- old and new rules
+    produce byte-identical names, so no output assertion can tell them apart.
+    The behavioural regression guard for ④ is tests/test_nested_subtasks.py:63
+    (the top-level name pattern); this test only pins the delegation.
+    """
     monkeypatch.setenv("HERMES_TASKS_ROOT", str(tmp_path))
     namespace = runpy.run_path(str(FRAMEWORK / "scripts" / "manage_task.py"))
     rule = namespace["_task_directory_name"]

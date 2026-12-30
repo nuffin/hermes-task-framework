@@ -423,6 +423,9 @@ def _rename_target_name(child, snap, report):
     name = task_directory_name(snap["contract"]["task_id"], tail.group(1), moment)
     if not _RENAME_NAME.fullmatch(name):
         raise MutationRejected("BLOCKED", "derived directory name is not well-formed")
+    # Unreachable while task_directory_name keeps its shape: a derived name
+    # always matches _RENAME_NAME, and the current name that failed the shape
+    # check above cannot equal it. Kept as a defensive guard only.
     if name == child.name:
         raise MutationRejected("REPARENT_PRECONDITION", "directory already follows the current naming rule")
     report["rename"] = {"old_name": child.name, "new_name": name, "created_at": created["occurred_at"]}
@@ -460,6 +463,8 @@ def _inspect(child, source_root, dest_root, target, req, report):
     elif rename:
         # Same parent, new basename, no edge change. The parent is a CAS
         # participant but never an event stream for this operation (D86 ⑨).
+        if not contract.get("parent_link_id"):
+            raise MutationRejected("REPARENT_PRECONDITION", "not a canonical child")
         _rename_guards(child, snap)
         old = _location(source_root / contract["parent_root_relpath"], source_root)
         prior = _snapshot(old, source_root)
