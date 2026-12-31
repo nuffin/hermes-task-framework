@@ -10,9 +10,11 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "skills" / "task-framework"))
 
-from phase2.mutation import MutationRejected, MutationService
+from phase2 import placement_journal
+from phase2 import runtime as rt
+from phase2.mutation import MutationRejected, MutationService, _event
 from phase2.repair import repair_check, repair_fill_plan
-from phase2.runtime import EventStore
+from phase2.runtime import EventStore, active_edges, readback_runtime, reduce_events
 from phase2.validator import content_digest
 from phase3.cli import build_parser
 from phase3.registry import COMMANDS
@@ -426,3 +428,84 @@ def test_parent_committed_resume_with_changed_request_is_blocked_on_digest(tmp_p
     assert failure.value.code == "BLOCKED"
     assert "fact 1/5 request digest" in str(failure.value)
     assert guarded_bytes(root) == guarded
+
+
+def detach_child_edge(root: Path) -> dict:
+    """Land a CHILD_DETACHED event on the parent the way ``placement._install`` does.
+
+    ``EventStore.append`` refuses placement events, so the event goes through
+    the placement journal's line appender and the parent's state projection is
+    re-derived from the stream.  Afterwards the parent folds to no active edge
+    for the child while every other ``parent_committed`` fact (CHILD_CREATED
+    event, child-create receipt, child tree) stays on disk.
+    """
+    parent = readback_runtime(root, allow_stale_index=True)
+    created = next(event for event in parent["events"] if event["event_type"] == "CHILD_CREATED")
+    payload = created["payload"]
+    task_id = parent["contract"]["task_id"]
+    epoch, revision = parent["state"]["epoch"], parent["state"]["revision"]
+    detached = _event(task_id, epoch, "CHILD_DETACHED", {
+        "operation": "child-promote", "request_id": "request-child-detach",
+        "reason": "child promoted out of the parent",
+        "moving_task_id": payload["child"]["task_id"],
+        "parent": {"task_id": task_id, "root_relpath": payload["parent"]["root_relpath"],
+                   "epoch": epoch, "revision_before": revision, "revision_after": revision + 1},
+        "child": {"task_id": payload["child"]["task_id"], "root_relpath": payload["child"]["root_relpath"],
+                  "depth": payload["child"]["depth"]},
+        "parent_link_id": payload["parent_link_id"],
+        "child_event_digest": content_digest(created),
+    }, ACTOR)
+    placement_journal.append_line(root / "runtime" / "state" / "events.jsonl", detached)
+    contract = rt._read_contract(root)
+    state = reduce_events(EventStore(root).read_events(),
+                          initial=rt._initial_state(contract["task_id"], contract["epoch"]))
+    rt._atomic_write(root / "runtime" / "state.yaml", rt._yaml_dump(state))
+    rt._write_state_projections(root, state)
+    return detached
+
+
+def test_parent_committed_resume_without_active_child_edge_is_blocked(tmp_path):
+    root, service, value = parent_committed_scene(tmp_path)
+    detach_child_edge(root)
+    # Scene precondition: the parent still reads back as a canonical tree and
+    # the CHILD_CREATED event is still there exactly once, but the child is no
+    # longer an active edge of the parent.
+    parent = readback_runtime(root, allow_stale_index=True)
+    assert sum(1 for event in parent["events"] if event["event_type"] == "CHILD_CREATED") == 1
+    assert "child" not in active_edges(parent["events"])
+    assert history_entries(root) == []
+    guarded = guarded_bytes(root)
+
+    with pytest.raises(MutationRejected) as failure:
+        service.child_create_resume(value, actor=ACTOR)
+
+    # Refused by name at fact 5/5, before the shared path's own binding
+    # readback, with nothing written: journal intact, no history record.
+    assert failure.value.code == "BLOCKED"
+    assert "fact 5/5 parent children binding" in str(failure.value)
+    assert guarded_bytes(root) == guarded
+    journal = json.loads((root / ".child-create-journal.json").read_text(encoding="utf-8"))
+    assert journal["phase"] == "parent_committed"
+    assert history_entries(root) == []
+
+
+def test_parent_committed_resume_keeps_the_active_edge_and_one_history_record(tmp_path):
+    root, service, value = parent_committed_scene(tmp_path)
+    edges_before = active_edges(readback_runtime(root, allow_stale_index=True)["events"])
+    assert set(edges_before) == {"child"}
+    assert edges_before["child"]["event_type"] == "CHILD_CREATED"
+    assert history_entries(root) == []
+
+    result = service.child_create_resume(value, actor=ACTOR)
+
+    assert result["resumed"] is True
+    # Exactly one recovery-history record: the finalized journal, committed.
+    history = history_entries(root)
+    assert len(history) == 1
+    assert history[0]["path"] == ".child-create-journal.json"
+    assert json.loads(base64.b64decode(history[0]["raw_base64"]))["phase"] == "committed"
+    # The resume only finalized the journal: the parent's children binding is
+    # the same single active edge to the same CHILD_CREATED event as before.
+    edges_after = active_edges(readback_runtime(root)["events"])
+    assert edges_after == edges_before
+    assert edges_after["child"]["event_type"] == "CHILD_CREATED"
