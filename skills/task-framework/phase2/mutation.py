@@ -293,6 +293,90 @@ def _verify_rename_only(child_snapshot: Mapping[str, Any] | None, binding_readba
         raise MutationRejected("BLOCKED", "relocated child changed after its rename")
 
 
+def _parent_committed_refused(fact: str, detail: str) -> MutationRejected:
+    return MutationRejected("BLOCKED", f"parent_committed journal refused, {fact}: {detail}")
+
+
+def _verify_parent_committed_facts(journal: Mapping[str, Any], request: Mapping[str, Any],
+                                   parent: Mapping[str, Any], *, parent_root: Path,
+                                   authorized_root: Path) -> None:
+    """Check, by name, every durable fact a ``parent_committed`` journal claims.
+
+    ``child_create`` writes that phase only after the CHILD_CREATED event is
+    durable and then lands the child-create receipt, the INDEX refresh and its
+    final readback with nothing left to mark either tree if the process is
+    killed: a journal found there has no recovery mark to attest what landed.
+    So the resume trusts the phase for nothing and looks for each fact on
+    disk -- the CHILD_CREATED event for this request and child, the child-create
+    receipt (as read back from the receipts directory) bound to the same
+    request and child, the child tree whose runtime state and contract bind it
+    to this parent, and the parent's active edge to that child (the parent
+    runtime state carries no children field; ``active_edges`` over the event
+    stream is the canonical binding).  The request digest is checked by the
+    caller.  The shared resume path re-verifies all of them in full afterwards.
+    """
+    from .runtime import active_edges
+    child_task_id = journal.get("child_task_id")
+    request_id = request["request_id"]
+    events = []
+    for candidate in parent.get("events", []):
+        payload = candidate.get("payload") or {}
+        if (candidate.get("event_type") == "CHILD_CREATED" and payload.get("request_id") == request_id
+                and (payload.get("child") or {}).get("task_id") == child_task_id):
+            events.append(candidate)
+    if len(events) != 1:
+        raise _parent_committed_refused(
+            "fact 3/5 CHILD_CREATED event",
+            f"expected exactly one CHILD_CREATED event for request {request_id!r} and child {child_task_id!r}, found {len(events)}")
+    event = events[0]
+    if active_edges(parent.get("events", [])).get(child_task_id) != event:
+        raise _parent_committed_refused(
+            "fact 5/5 parent children binding",
+            f"child {child_task_id!r} is not the active edge bound to that CHILD_CREATED event")
+    receipts = []
+    for item in parent.get("receipts", []):
+        if item.get("kind") == "child-create" and (item.get("result") or {}).get("request_id") == request_id:
+            receipts.append(item)
+    if len(receipts) != 1:
+        raise _parent_committed_refused(
+            "fact 2/5 child-create receipt",
+            f"expected exactly one child-create receipt for request {request_id!r}, found {len(receipts)}")
+    receipt_child = (receipts[0].get("result") or {}).get("child") or {}
+    if (receipt_child.get("task_id") != child_task_id
+            or receipts[0].get("task_id") != journal.get("parent_task_id")):
+        raise _parent_committed_refused(
+            "fact 2/5 child-create receipt",
+            f"receipt child {receipt_child.get('task_id')!r} / parent {receipts[0].get('task_id')!r} does not match the journal")
+    child_relpath = ((event.get("payload") or {}).get("child") or {}).get("root_relpath")
+    if not isinstance(child_relpath, str) or not child_relpath:
+        raise _parent_committed_refused("fact 4/5 child tree", "the CHILD_CREATED event carries no child root_relpath")
+    child_root = authorized_root / child_relpath
+    if journal.get("child_root") not in (None, str(child_root)):
+        raise _parent_committed_refused(
+            "fact 4/5 child tree",
+            f"journal child_root {journal.get('child_root')!r} contradicts the event location {str(child_root)!r}")
+    try:
+        _guarded_path(child_root, root=authorized_root, allow_missing=True)
+    except Exception as exc:
+        raise _parent_committed_refused("fact 4/5 child tree", f"child location is unsafe: {exc}") from exc
+    if not child_root.is_dir():
+        raise _parent_committed_refused("fact 4/5 child tree", f"child directory {str(child_root)!r} does not exist")
+    try:
+        child = readback_runtime(child_root, allow_stale_index=True)
+    except Exception as exc:
+        raise _parent_committed_refused("fact 4/5 child tree", f"child runtime state does not read back: {exc}") from exc
+    if (child.get("state", {}).get("task_id") != child_task_id
+            or child.get("contract", {}).get("task_id") != child_task_id):
+        raise _parent_committed_refused(
+            "fact 4/5 child tree", "child runtime state / contract task_id does not match the journal child_task_id")
+    child_contract = child.get("contract", {})
+    if (child_contract.get("parent_task_id") != journal.get("parent_task_id")
+            or child_contract.get("parent_root_relpath") != parent_root.relative_to(authorized_root).as_posix()
+            or child_contract.get("parent_link_id") != journal.get("parent_link_id")):
+        raise _parent_committed_refused(
+            "fact 4/5 child tree", "child parent binding does not point at this parent task")
+
+
 def _snapshot_bytes(root: Path) -> dict[str, bytes]:
     if root.is_symlink():
         raise RuntimeIntegrityError(f"symlink snapshot root refused: {root}")
@@ -811,6 +895,15 @@ class MutationService:
         preserved byte-for-byte in the recovery history, and deleted together
         with the two recovery marks.  Any failed verification, rebuild, or
         readback rejects with the pre-existing recovery state untouched.
+
+        A journal left in ``parent_committed`` is resumed by the same path:
+        the process died after the CHILD_CREATED event and the child-create
+        receipt landed but before the commit finalized, so no handler marked
+        either tree.  Nothing about the phase is trusted -- each fact it
+        claims must be found on disk by name (``_verify_parent_committed_facts``:
+        request digest, receipt, event, child tree with its parent binding,
+        parent active edge); any one missing rejects BLOCKED naming it, with
+        nothing written.
         """
         try:
             request_value = validate_document("child-create-request", dict(request))
@@ -829,9 +922,14 @@ class MutationService:
         journal = _read_child_journal(self.root)
         if journal is None:
             raise MutationRejected("BLOCKED", "no child-create recovery journal is open to resume")
-        if journal.get("operation") != "child-create" or journal.get("phase") not in {"needs_recovery", "committed"}:
+        phase = journal.get("phase")
+        if journal.get("operation") != "child-create" or phase not in {"needs_recovery", "committed", "parent_committed"}:
             raise MutationRejected("BLOCKED", "the open child-create journal is not an interrupted create")
+        parent_committed = phase == "parent_committed"
         if journal.get("request_digest") != content_digest(request_value):
+            if parent_committed:
+                raise _parent_committed_refused(
+                    "fact 1/5 request digest", "the journal request_digest does not match the resume request")
             raise MutationRejected("DIGEST_MISMATCH", "resume request does not match the journaled child-create request")
         # Canonical facts stay fully verified; only the possibly stale INDEX is
         # skipped here, the same narrow opt-out repair planning uses.
@@ -841,6 +939,12 @@ class MutationService:
             raise MutationRejected("BLOCKED", f"resume parent canonical readback failed: {exc}") from exc
         if request_value["parent_task_id"] != parent["contract"]["task_id"]:
             raise MutationRejected("IDENTITY_MISMATCH", "request parent_task_id does not match canonical parent")
+        if parent_committed:
+            # No handler marked either tree after that phase, so each fact it
+            # claims is looked up on disk by name before the shared
+            # verification and the zero-write finalization run.
+            _verify_parent_committed_facts(journal, request_value, parent,
+                                           parent_root=self.root, authorized_root=self.authorized_root)
         prior = [event for event in parent["events"]
                  if (event.get("payload") or {}).get("request_id") == request_value["request_id"]]
         if not prior:
