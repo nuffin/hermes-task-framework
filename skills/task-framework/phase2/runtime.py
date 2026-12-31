@@ -2132,10 +2132,25 @@ def _legacy_repair_receipt_binding(
                         # the stale INDEX before its own readback.  Once the
                         # before-failure journal attestation matches the
                         # legacy tuple, do not require the old repair evidence
-                        # to equal that newer INDEX.  Chained-era receipts keep
-                        # the stricter complete receipt_context attestation;
-                        # fresh-chain receipts have no such context by
-                        # construction and rely on the journal attestation.
+                        # to equal that newer INDEX.  Either attestation
+                        # suffices: a complete receipt_context for the same
+                        # tuple (a writer that persisted one), or the matching
+                        # journal record itself in either chain layout.
+                        # ``matching`` only ever carries the two fail-closed
+                        # layouts of ``_legacy_repair_receipt_context``:
+                        # ``fresh`` (no prior journal or marker existed, both
+                        # previous digests null) and ``chained`` (the written
+                        # journal chains to the exact raw digests of two
+                        # before-apply records preserved at earlier sequences).
+                        # Chained is the stronger witness, not the weaker: it
+                        # proves everything fresh does about the record's shape
+                        # and additionally binds it to preserved predecessor
+                        # bytes.  A pre-attempt-id writer that failed over an
+                        # older journal and marker -- the usual layout after an
+                        # earlier failed repair -- left exactly this record,
+                        # and refusing it rejected the task's own
+                        # create-or-replay receipt right after the repair had
+                        # rebuilt INDEX.
                         historical_attestation = any(
                             isinstance(context, Mapping)
                             and context.get("source_digest") == source_digest
@@ -2148,7 +2163,7 @@ def _legacy_repair_receipt_binding(
                             and content_digest(context.get("evidence")) == content_digest(evidence)
                             for context in contexts
                         ) or any(
-                            isinstance(item, Mapping) and item.get("chain") == "fresh"
+                            isinstance(item, Mapping) and item.get("chain") in {"fresh", "chained"}
                             for item in matching
                         )
                         if not historical_attestation:
