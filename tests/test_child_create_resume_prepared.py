@@ -488,8 +488,8 @@ def test_cli_repair_check_refusal_and_resume_on_a_prepared_journal(tmp_path, cap
     assert report["valid"] is False
     assert report["exit_code"] == 1
     assert any("child-create-resume" in finding for finding in report["findings"])
-    # TF-G5 is not this patch: the process exit code still ignores exit_code.
-    assert rc == 0
+    # Since v1.7.8 (TF-G5) the process exit code is the report's own exit_code.
+    assert rc == 1
 
     rc, refusal = run("status", "paused", "--expected-epoch", "0", "--result-id", "s1")
     assert rc == 13

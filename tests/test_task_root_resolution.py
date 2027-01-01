@@ -127,7 +127,8 @@ class TaskRootResolutionTests(unittest.TestCase):
                 [sys.executable, str(SCRIPT), "create", "duplicate-test", "--repository-policy", "create-authorized"],
                 check=False, env=env, capture_output=True, text=True,
             )
-            self.assertEqual(rejected.returncode, 70)
+            # v1.7.8 (TF-G13): CAS_CONFLICT is an invalid request (2), no longer an internal error (70).
+            self.assertEqual(rejected.returncode, 2)
             self.assertIn("already exists", rejected.stdout)
             allowed = subprocess.run(
                 [sys.executable, str(SCRIPT), "create", "duplicate-test", "--allow-duplicate",

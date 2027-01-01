@@ -15,7 +15,7 @@ EXIT_INTERNAL = 70
 
 _INVALID_CODES = frozenset({
     "SCHEMA_INVALID", "IDENTITY_MISMATCH", "DIGEST_MISMATCH", "PATH_ESCAPE",
-    "TARGET_NOT_AUTHORIZED", "REPLAY_CONFLICT", "EPOCH_CONFLICT",
+    "TARGET_NOT_AUTHORIZED", "REPLAY_CONFLICT", "EPOCH_CONFLICT", "CAS_CONFLICT",
     "REPOSITORY_POLICY_INVALID", "REPOSITORY_POLICY_REQUIRED", "REPOSITORY_REQUIRED",
 })
 _DOMAIN_CODES = frozenset({
@@ -23,7 +23,11 @@ _DOMAIN_CODES = frozenset({
     "PROVIDER_UNAVAILABLE", "REPARENT_CYCLE", "REPARENT_PRECONDITION", "PARENT_STATE_INELIGIBLE",
 })
 _NOT_IMPLEMENTED_CODES = frozenset({"NOT_IMPLEMENTED", "LEGACY_ONLY", "LEGACY_BYPASS"})
-_INTERNAL_CODES = frozenset({"RECOVERY", "INTERNAL_ERROR", "CAS_CONFLICT"})
+# ``CAS_CONFLICT`` is the request's own stale expectation (expected epoch /
+# revision / content / empty root versus the current state), the same class as
+# ``EPOCH_CONFLICT`` and ``REPLAY_CONFLICT``: the caller re-reads and retries.
+# It was grouped with the internal errors (exit 70) until v1.7.8 (TF-G13).
+_INTERNAL_CODES = frozenset({"RECOVERY", "INTERNAL_ERROR"})
 
 
 def exit_code_for(code: str | None, *, eligible: bool | None = None,
@@ -58,6 +62,15 @@ def result_exit(result: Mapping[str, Any]) -> int:
     # they intentionally omit mutation_applied and ok because no write ran.
     if result.get("error_code") is None and result.get("code") is None \
             and result.get("ok") is not False:
+        # ... unless the report itself says otherwise: ``repair-check`` with
+        # ``valid: false`` carries ``exit_code: 1`` and no ``code`` (no write
+        # was refused, the tree is simply not healthy).  The report's own exit
+        # code is the process status, so a shell guard (``repair-check &&
+        # <writer>``) does not take an unrecoverable task for a healthy one
+        # (TF-G5, v1.7.8).
+        requested = result.get("exit_code")
+        if isinstance(requested, int) and not isinstance(requested, bool) and requested != 11:
+            return int(requested)
         return EXIT_SUCCESS
     return exit_code_for(result.get("code") or result.get("error_code"),
                          eligible=result.get("eligible"),

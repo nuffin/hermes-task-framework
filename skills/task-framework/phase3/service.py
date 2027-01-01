@@ -254,6 +254,16 @@ def _quarantine(code: str, message: str, *, value: Mapping[str, Any], state: Map
                                      }, "durable": False}})
 
 
+_BOOTSTRAP_IGNORED = frozenset({".mutation-journal.json", "needs_recovery.json", ".git", ".gitignore"})
+
+
+def _root_occupied(root: Path) -> bool:
+    """``bootstrap``'s emptiness rule: a root is occupied when it holds anything but
+    the two recovery markers and Git's own files.  ``bootstrap`` and the
+    ``continue`` replay ask the same question, so they share the one rule."""
+    return root.exists() and any(p.name not in _BOOTSTRAP_IGNORED for p in root.iterdir())
+
+
 class GuardedMutationService:
     """Single guarded API for canonical task mutations and read-only queries."""
 
@@ -442,7 +452,7 @@ class GuardedMutationService:
                 source.resolve().relative_to(self.authorized_root)
             except ValueError as exc:
                 raise Phase3Error("TARGET_NOT_AUTHORIZED", "inbox source is outside the authorized root") from exc
-        if self.root.exists() and any(p.name not in {".mutation-journal.json", "needs_recovery.json", ".git", ".gitignore"} for p in self.root.iterdir()):
+        if _root_occupied(self.root):
             raise Phase3Error("CAS_CONFLICT", "task root is not empty")
         try:
             contract_value = validate_document("task-contract", dict(contract))
@@ -688,10 +698,82 @@ class GuardedMutationService:
         destination_service = GuardedMutationService(destination, authorized_root=self.authorized_root)
         destination_actor = dict(actor_value)
         destination_actor["task_root"] = str(destination)
+        if _root_occupied(destination):
+            # The continuation already landed (or something else occupies the
+            # root): answer the retry from what is on disk, writing nothing.
+            return self._continue_replay(destination_service, destination_actor, value=value,
+                                         source_epoch=state["epoch"], source_digest=source_digest,
+                                         result_id=result_id or "continuation")
         return destination_service.bootstrap(value, actor=destination_actor, steps=steps, result_id=result_id or "continuation") | {
             "command": "continue", "source_task": str(self.root), "new_root": str(destination),
             "continues_from": source["task_id"], "source_epoch": state["epoch"],
         }
+
+    def _continue_replay(self, destination_service: "GuardedMutationService", destination_actor: Mapping[str, Any], *,
+                         value: Mapping[str, Any], source_epoch: int, source_digest: str, result_id: str) -> dict[str, Any]:
+        """Answer a ``continue`` whose destination root is already occupied, writing nothing.
+
+        ``continue`` never goes through ``_transition`` (the source gets no
+        event; the write is the destination's ``bootstrap``), so the retry is
+        compared here with ``_transition``'s comparator (v1.7.7): the
+        destination's stored ``CREATED`` event must equal the candidate this
+        retry would write -- task, epoch, whole destination actor and payload
+        -- and the destination contract must bind it to this source at this
+        epoch with this digest.  The same continuation by the same actor under
+        the same ``result_id`` is ``REPLAY_IDEMPOTENT`` (exit 0).  The same
+        ``result_id`` with another actor or another binding is
+        ``REPLAY_CONFLICT``; a destination that is not this continuation is
+        ``CAS_CONFLICT`` naming the occupant (both exit 2).  Until v1.7.8
+        every retry answered ``CAS_CONFLICT task root is not empty`` (exit 70).
+        """
+        destination = destination_service.root
+        binding = {"continues_from": value["continues_from"], "source_task_id": value["source_task_id"],
+                   "source_epoch": source_epoch, "source_artifact_digest": source_digest,
+                   "task_id": value["task_id"]}
+        details = {"result_id": result_id, "new_root": str(destination),
+                   "continues_from": value["continues_from"], "source_epoch": source_epoch}
+        try:
+            snapshot = destination_service._read()
+        except (Phase3Error, RuntimeError, OSError, ValueError) as exc:
+            raise Phase3Error(
+                "CAS_CONFLICT",
+                f"continuation root is not empty and is not a canonical task: {exc}; "
+                "next: repair it (repair-check), or choose another --new-root",
+                details=details) from exc
+        contract = snapshot["contract"]
+        differing = [key for key, item in binding.items() if contract.get(key) != item]
+        created = [event for event in snapshot["events"]
+                   if event.get("event_type") == "CREATED"
+                   and (event.get("payload") or {}).get("result_id") == result_id]
+        if not created:
+            if differing:
+                raise Phase3Error(
+                    "CAS_CONFLICT",
+                    f"continuation root already holds another task (task_id {contract.get('task_id')!r}; "
+                    f"differs: {', '.join(differing)}); next: choose another --new-root",
+                    details={**details, "occupied_by": contract.get("task_id")})
+            occupant = next(((event.get("payload") or {}).get("result_id") for event in snapshot["events"]
+                             if event.get("event_type") == "CREATED"), None)
+            raise Phase3Error(
+                "CAS_CONFLICT",
+                f"continuation root already holds the continuation created under result_id {occupant!r} "
+                f"(this retry carries {result_id!r}); next: rerun with --result-id {occupant} to replay it, "
+                "or choose another --new-root",
+                details={**details, "occupied_by_result_id": occupant})
+        envelope = {"command": "continue", "source_task": str(self.root), "new_root": str(destination),
+                    "continues_from": value["continues_from"], "source_epoch": source_epoch}
+        payload = {"execution_state": value["execution_state"], "acceptance_state": value["acceptance_state"],
+                   "result_id": result_id}
+        if not differing and len(created) == 1 and _replay_matches(
+                created[0], task_id=contract["task_id"], epoch=value["epoch"], event_type="CREATED",
+                actor=destination_service._identity(destination_actor), payload=payload):
+            return error_result("REPLAY_IDEMPOTENT", "result_id was already committed", mutation_applied=False,
+                                exit_code=0, details={**details, "task_id": contract["task_id"]}) | envelope
+        raise Phase3Error(
+            "REPLAY_CONFLICT",
+            f"result_id already committed: {result_id} (the continuation at {destination} was created "
+            "by another actor or with another binding; treat it as done, or choose another --new-root)",
+            details={**details, "task_id": contract.get("task_id")})
 
     def supersede(self, *, actor: Mapping[str, Any], expected_epoch: int, result_id: str | None = None,
                   supersedes: str | None = None, successor_task_id: str | None = None,
