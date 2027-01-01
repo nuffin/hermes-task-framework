@@ -392,6 +392,143 @@ def _verify_parent_committed_facts(journal: Mapping[str, Any], request: Mapping[
             "fact 4/5 child tree", "child parent binding does not point at this parent task")
 
 
+def _child_committed_refused(fact: str, detail: str) -> MutationRejected:
+    return MutationRejected("BLOCKED", f"child_committed journal refused, {fact}: {detail}")
+
+
+def _verify_child_committed_facts(journal: Mapping[str, Any], request: Mapping[str, Any],
+                                  parent: Mapping[str, Any], *, parent_root: Path,
+                                  authorized_root: Path, actor_value: Mapping[str, Any],
+                                  authorization_verifier: Any = None) -> dict[str, Any]:
+    """Check, by name, every durable fact a ``child_committed`` journal claims.
+
+    ``child_create`` writes that phase right after the child ``CREATED`` event
+    is durable and before the child bootstrap receipt, the child INDEX refresh
+    and the whole parent side.  A process killed in that window ran no handler,
+    so no recovery mark attests what landed and the phase is trusted for
+    nothing.  The child side is looked up on disk -- the child tree under the
+    authorized root, a direct ``subtasks/`` member of this parent, bound to the
+    request and the journal, with exactly one ``CREATED`` event by the same
+    executor and exactly one bootstrap receipt for that event, and a clean
+    repair-check -- and the parent side must still be untouched: no
+    CHILD_CREATED event for this request or child, no active edge, and the
+    parent exactly at the expected epoch and revision.  Any one missing
+    rejects BLOCKED naming it (another executor or changed child content is
+    REPLAY_CONFLICT).  Returns what the parent-side commit needs.
+    """
+    from .runtime import active_edges
+    from .repair import repair_check
+    child_task_id = journal.get("child_task_id")
+    request_id = request["request_id"]
+    expected_epoch = request["expected_parent_epoch"]
+    expected_revision = request["expected_parent_revision"]
+    if (journal.get("parent_task_id") != request["parent_task_id"]
+            or journal.get("expected_parent_epoch") != expected_epoch
+            or journal.get("expected_parent_revision") != expected_revision
+            or child_task_id != request["child_contract"].get("task_id")
+            or journal.get("parent_root") != str(parent_root)):
+        raise _child_committed_refused(
+            "fact 1/7 journal bindings",
+            "journal parent_root / parent_task_id / child_task_id / epoch / revision do not match the resume request and parent root")
+    events = parent.get("events", [])
+    landed = [event for event in events if event.get("event_type") == "CHILD_CREATED"
+              and ((event.get("payload") or {}).get("child") or {}).get("task_id") == child_task_id]
+    if landed or any((event.get("payload") or {}).get("request_id") == request_id for event in events):
+        raise _child_committed_refused(
+            "fact 2/7 parent side not applied",
+            f"the parent already carries a CHILD_CREATED event for request {request_id!r} / child {child_task_id!r} ({len(landed)} found)")
+    if child_task_id in active_edges(events):
+        raise _child_committed_refused(
+            "fact 2/7 parent side not applied", f"child {child_task_id!r} is already an active edge of the parent")
+    state = parent.get("state") or {}
+    if state.get("epoch") != expected_epoch or state.get("revision") != expected_revision:
+        raise _child_committed_refused(
+            "fact 3/7 parent revision",
+            f"parent is at epoch {state.get('epoch')!r} revision {state.get('revision')!r}, "
+            f"the journal expects epoch {expected_epoch!r} revision {expected_revision!r}")
+    child_root_value = journal.get("child_root")
+    if not isinstance(child_root_value, str) or not child_root_value:
+        raise _child_committed_refused("fact 4/7 child tree", "the journal carries no child_root")
+    child_root = Path(child_root_value)
+    try:
+        child_root.relative_to(authorized_root)
+        _guarded_path(child_root, root=authorized_root, allow_missing=True)
+    except Exception as exc:
+        raise _child_committed_refused("fact 4/7 child tree", f"child location is unsafe: {exc}") from exc
+    if child_root.parent != parent_root / "subtasks" or not child_root.is_dir():
+        raise _child_committed_refused(
+            "fact 4/7 child tree",
+            f"child directory {child_root_value!r} is not a direct subtasks member of {str(parent_root)!r}")
+    try:
+        child = readback_runtime(child_root, allow_stale_index=True)
+    except Exception as exc:
+        raise _child_committed_refused("fact 4/7 child tree", f"child runtime state does not read back: {exc}") from exc
+    child_contract = child.get("contract") or {}
+    parent_relpath = parent_root.relative_to(authorized_root).as_posix()
+    binding = {"parent_task_id": journal.get("parent_task_id"), "parent_root_relpath": parent_relpath,
+               "parent_link_id": journal.get("parent_link_id"), "parent_epoch": expected_epoch,
+               "parent_revision": expected_revision, "depth": child_contract.get("depth")}
+    if (child.get("state", {}).get("task_id") != child_task_id
+            or child_contract.get("task_id") != child_task_id
+            or any(child_contract.get(key) != value for key, value in binding.items())):
+        raise _child_committed_refused(
+            "fact 4/7 child tree",
+            "child runtime state / contract identity or parent binding does not match the journal and this parent")
+    child_events = child.get("events", [])
+    created = [event for event in child_events if event.get("event_type") == "CREATED"]
+    if (len(child_events) != 1 or len(created) != 1 or created[0].get("task_id") != child_task_id
+            or created[0].get("epoch") != 0):
+        raise _child_committed_refused(
+            "fact 5/7 child CREATED event",
+            f"expected the child stream to be exactly one CREATED event for {child_task_id!r}, "
+            f"found {[event.get('event_type') for event in child_events]}")
+    child_event = created[0]
+    # The frozen actor carries the creating process's own identity, which no
+    # later process can present again: only the stable actor identity is
+    # compared here, as the shared resume path does for the parent event.
+    if _stable_actor_identity(child_event.get("actor")) != _stable_actor_identity(actor_value):
+        raise MutationRejected("REPLAY_CONFLICT", "the child CREATED event was committed by another executor (model / provider differ from the resume actor)")
+    payload = child_event.get("payload") or {}
+    if (payload.get("parent_task_id") != binding["parent_task_id"]
+            or payload.get("parent_root_relpath") != parent_relpath
+            or payload.get("parent_link_id") != binding["parent_link_id"]
+            or payload.get("parent_epoch") != expected_epoch
+            or payload.get("parent_revision") != expected_revision):
+        raise _child_committed_refused("fact 5/7 child CREATED event", "the CREATED event's parent binding does not match the journal")
+    receipts = child.get("receipts", [])
+    bootstrap = [item for item in receipts if item.get("kind") == "bootstrap"]
+    bootstrap_result = (bootstrap[0].get("result") or {}) if bootstrap else {}
+    if (len(receipts) != 1 or len(bootstrap) != 1 or bootstrap[0].get("task_id") != child_task_id
+            or bootstrap[0].get("source_digest") != content_digest(child_event)
+            or bootstrap_result.get("event_type") != "CREATED" or bootstrap_result.get("ok") is not True
+            or bootstrap_result.get("payload") != payload):
+        raise _child_committed_refused(
+            "fact 6/7 child bootstrap receipt",
+            f"expected exactly one bootstrap receipt bound to the child CREATED event, found {[item.get('kind') for item in receipts]}")
+    try:
+        report = repair_check(child_root)
+    except Exception as exc:
+        raise _child_committed_refused("fact 7/7 child tree repair-check", f"repair-check failed: {exc}") from exc
+    findings = list(report.get("findings") or [])
+    if findings:
+        raise _child_committed_refused(
+            "fact 7/7 child tree repair-check", "child tree has repair findings: " + "; ".join(str(item) for item in findings))
+    if not _request_matches_child(request, child_root, binding):
+        raise MutationRejected("REPLAY_CONFLICT", "the committed child content differs from the resume request")
+    depth = int(child_contract.get("depth") or 1)
+    if depth > 1:
+        if authorization_verifier is None:
+            raise MutationRejected("AUTHORIZATION_UNAVAILABLE", "no external authorization verifier is configured")
+        try:
+            authorized = authorization_verifier(dict(request.get("depth_confirmation") or {}))
+        except Exception as exc:
+            raise MutationRejected("AUTHORIZATION_REQUIRED", f"depth authorization could not be verified: {exc}") from exc
+        if authorized is not True:
+            raise MutationRejected("AUTHORIZATION_REQUIRED", "depth authorization was not accepted by the caller boundary")
+    return {"child_root": child_root, "child_contract": dict(child_contract),
+            "child_event": child_event, "child_receipt": bootstrap[0], "depth": depth}
+
+
 def _snapshot_bytes(root: Path) -> dict[str, bytes]:
     if root.is_symlink():
         raise RuntimeIntegrityError(f"symlink snapshot root refused: {root}")
@@ -658,6 +795,116 @@ class MutationService:
             raise MutationRejected("CHILD_BINDING_CONFLICT", "canonical child CAS binding does not match parent event")
         return int(contract["depth"])
 
+    def _commit_child_create_parent_side(self, *, request_value: Mapping[str, Any], state: Mapping[str, Any],
+                                         contract: Mapping[str, Any], child_root: Path, child_contract: Mapping[str, Any],
+                                         child_event: Mapping[str, Any], child_receipt: Mapping[str, Any],
+                                         journal: dict[str, Any], parent_relpath: str, link_id: str, depth: int,
+                                         confirmation: Any, actor_value: Mapping[str, Any],
+                                         progress: dict[str, bool], preserve_journal: bool = False) -> dict[str, Any]:
+        """The second half of a child-create commit, from the child INDEX refresh
+        to the journal's deletion: the parent CHILD_CREATED event, the journal's
+        ``parent_committed`` rewrite, the child-create receipt, the parent INDEX
+        refresh, the strict final readback and the ``committed`` finalization.
+        ``child_create`` runs it inside its own transaction right after its
+        child side; ``child_create_resume`` runs the same code for a
+        ``child_committed`` journal once the child side was found on disk.
+        ``journal`` is rewritten in place; ``progress["parent_fact"]`` turns
+        True once the parent event is durable.
+        """
+        _refresh_index(child_root)
+        contract_digest = content_digest((child_root / "task-contract.yaml").read_bytes())
+        child_binding = {"task_id": child_contract["task_id"], "root_relpath": child_root.relative_to(self.authorized_root).as_posix(), "epoch": 0, "depth": depth, "contract_digest": contract_digest, "created_event_digest": content_digest(child_event), "created_event_source_digest": child_event["source_digest"]}
+        parent_payload = {"operation": "child-create", "request_id": request_value["request_id"], "parent_link_id": link_id,
+            "parent": {"task_id": contract["task_id"], "root_relpath": parent_relpath, "epoch": state["epoch"], "revision_before": state["revision"], "revision_after": state["revision"] + 1},
+            "child": child_binding, "child_contract_digest": contract_digest, "depth_confirmation": dict(confirmation) if confirmation is not None else None}
+        parent_event = _event(contract["task_id"], state["epoch"], "CHILD_CREATED", parent_payload, actor_value)
+        parent_event = self.events.append(parent_event, expected_revision=state["revision"])
+        progress["parent_fact"] = True
+        journal["phase"] = "parent_committed"
+        _write_child_journal(self.root, journal)
+        binding_readback = readback_child_binding(
+            self.root, child_root, parent_event,
+            authorized_root=self.authorized_root, allow_stale_index=True
+        )
+        receipt_result = {"ok": True, "operation": "child-create", "event_type": "CHILD_CREATED", "request_id": request_value["request_id"],
+            "parent": {**parent_payload["parent"], "event_digest": content_digest(parent_event), "event_source_digest": parent_event["source_digest"]},
+            "child": {**child_binding, "bootstrap_receipt_id": child_receipt["receipt_id"]}, "parent_link_id": link_id,
+            "parent_cas": {"expected_epoch": state["epoch"], "expected_revision": state["revision"], "observed_epoch": state["epoch"], "observed_revision": state["revision"]},
+            "depth_confirmation": dict(confirmation) if confirmation is not None else None,
+            "readback": {"parent_snapshot_id": content_digest(parent_event), "child_snapshot_id": binding_readback["child_snapshot_id"], "binding_verified": True}}
+        receipt = build_receipt(task_id=contract["task_id"], epoch=state["epoch"], kind="child-create", result=receipt_result, source_digest=content_digest(parent_event), identity=actor_value)
+        receipt = self.receipts.write(receipt)
+        _verify_child_receipt(receipt, parent_event, child_binding, binding_readback)
+        _refresh_index(self.root)
+        result = {**self.readback(), "event": parent_event, "receipt": receipt, "child": readback_runtime(child_root), "binding": binding_readback}
+        journal["phase"] = "committed"
+        _write_child_journal(self.root, journal)
+        if preserve_journal:
+            # A resume finalizes an interrupted create: keep the committed
+            # bytes in the recovery history, as every other phase does.
+            from .repair import _preserve_recovery_record
+            _preserve_recovery_record(self.root, _CHILD_JOURNAL, stage="before-clear")
+        _child_journal_path(self.root).unlink(missing_ok=True)
+        return result
+
+    def _finalize_child_committed(self, journal: Mapping[str, Any], request_value: Mapping[str, Any],
+                                  child_side: Mapping[str, Any], actor_value: Mapping[str, Any]) -> dict[str, Any]:
+        """Land the parent side of a ``child_committed`` journal and finalize it.
+
+        Every child-side fact was found on disk by name and the parent side
+        was found untouched.  Under the lease the journal is re-read and the
+        parent CAS re-checked, then the same parent-side commit ``child_create``
+        runs after its child side lands the CHILD_CREATED event, the
+        child-create receipt, the parent INDEX and the journal's ``committed``
+        finalization.  The killed transaction's recovery marks on the parent
+        are cleared only after that strict readback passed, each preserved
+        first.  A failure marks the parent: a journal still in
+        ``child_committed`` retries this path, one the commit already moved to
+        ``parent_committed`` is resumed by the existing path.  The parent event
+        carries the child CREATED event's frozen actor -- the binding readback
+        requires both to agree -- while the resume process itself was admitted
+        by the stable actor comparison in the verification.
+        """
+        from .repair import _preserve_recovery_record
+        expected_epoch = request_value["expected_parent_epoch"]
+        expected_revision = request_value["expected_parent_revision"]
+        try:
+            with file_lock(self.root):
+                if _read_child_journal(self.root) != journal:
+                    raise MutationRejected("BLOCKED", "the child-create journal changed while the resume was verified")
+                current = readback_runtime(self.root, allow_stale_index=True)
+                if current["state"]["epoch"] != expected_epoch or current["state"]["revision"] != expected_revision:
+                    raise _child_committed_refused(
+                        "fact 3/7 parent revision",
+                        f"parent is at epoch {current['state']['epoch']!r} revision {current['state']['revision']!r}, "
+                        f"the journal expects epoch {expected_epoch!r} revision {expected_revision!r}")
+                result = self._commit_child_create_parent_side(
+                    request_value=request_value, state=current["state"], contract=current["contract"],
+                    child_root=child_side["child_root"], child_contract=child_side["child_contract"],
+                    child_event=child_side["child_event"], child_receipt=child_side["child_receipt"],
+                    journal=journal, parent_relpath=self.root.relative_to(self.authorized_root).as_posix(),
+                    link_id=journal["parent_link_id"], depth=child_side["depth"],
+                    confirmation=request_value.get("depth_confirmation"), actor_value=dict(child_side["child_event"]["actor"]),
+                    progress={"parent_fact": False}, preserve_journal=True,
+                )
+                for recovery_name in (_RECOVERY, _JOURNAL):
+                    recovery_path = self.root / recovery_name
+                    assert_safe_path(recovery_path, root=self.root, allow_missing=True, require_regular=True)
+                    if recovery_path.exists():
+                        _preserve_recovery_record(self.root, recovery_name, stage="before-clear")
+                        recovery_path.unlink()
+                final = readback_runtime(self.root)
+        except MutationRejected:
+            raise
+        except BaseException as exc:
+            try:
+                self.mark_recovery(exc)
+            except BaseException:
+                pass
+            raise
+        return {**final, "event": result["event"], "receipt": result["receipt"],
+                "child": result["child"], "binding": result["binding"], "resumed": True}
+
     def child_create(self, request: Mapping[str, Any], *, actor: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Canonical guarded child writer; no compatibility fallback is used."""
         try:
@@ -811,7 +1058,7 @@ class MutationService:
                 raise MutationRejected("CHILD_DESTINATION_CONFLICT", "child destination already exists")
             journal_written = False
             child_fact = False
-            parent_fact = False
+            progress = {"parent_fact": False}
             journal = {
                 "schema": "child-create-journal", "version": "v1", "operation": "child-create",
                 "phase": "prepared", "parent_root": str(self.root), "child_root": str(child_root),
@@ -832,41 +1079,20 @@ class MutationService:
                 _write_child_journal(self.root, journal)
                 child_receipt = build_receipt(task_id=child_contract["task_id"], epoch=0, kind="bootstrap", result={"ok": True, "event_type": "CREATED", "result_id": child_payload["result_id"], "payload": child_payload}, source_digest=content_digest(child_event), identity=actor_value)
                 ReceiptStore(child_root).write(child_receipt)
-                _refresh_index(child_root)
-                contract_digest = content_digest((child_root / "task-contract.yaml").read_bytes())
-                child_binding = {"task_id": child_contract["task_id"], "root_relpath": child_root.relative_to(self.authorized_root).as_posix(), "epoch": 0, "depth": depth, "contract_digest": contract_digest, "created_event_digest": content_digest(child_event), "created_event_source_digest": child_event["source_digest"]}
-                parent_payload = {"operation": "child-create", "request_id": request_value["request_id"], "parent_link_id": link_id,
-                    "parent": {"task_id": contract["task_id"], "root_relpath": parent_relpath, "epoch": state["epoch"], "revision_before": state["revision"], "revision_after": state["revision"] + 1},
-                    "child": child_binding, "child_contract_digest": contract_digest, "depth_confirmation": dict(confirmation) if confirmation is not None else None}
-                parent_event = _event(contract["task_id"], state["epoch"], "CHILD_CREATED", parent_payload, actor_value)
-                parent_event = self.events.append(parent_event, expected_revision=state["revision"])
-                parent_fact = True
-                journal["phase"] = "parent_committed"
-                _write_child_journal(self.root, journal)
-                binding_readback = readback_child_binding(
-                    self.root, child_root, parent_event,
-                    authorized_root=self.authorized_root, allow_stale_index=True
+                # A process killed from here on leaves the journal in
+                # child_committed: child_create_resume verifies the child side
+                # by name and runs this same parent-side commit.
+                return self._commit_child_create_parent_side(
+                    request_value=request_value, state=state, contract=contract, child_root=child_root,
+                    child_contract=child_contract, child_event=child_event, child_receipt=child_receipt,
+                    journal=journal, parent_relpath=parent_relpath, link_id=link_id, depth=depth,
+                    confirmation=confirmation, actor_value=actor_value, progress=progress,
                 )
-                receipt_result = {"ok": True, "operation": "child-create", "event_type": "CHILD_CREATED", "request_id": request_value["request_id"],
-                    "parent": {**parent_payload["parent"], "event_digest": content_digest(parent_event), "event_source_digest": parent_event["source_digest"]},
-                    "child": {**child_binding, "bootstrap_receipt_id": child_receipt["receipt_id"]}, "parent_link_id": link_id,
-                    "parent_cas": {"expected_epoch": state["epoch"], "expected_revision": state["revision"], "observed_epoch": state["epoch"], "observed_revision": state["revision"]},
-                    "depth_confirmation": dict(confirmation) if confirmation is not None else None,
-                    "readback": {"parent_snapshot_id": content_digest(parent_event), "child_snapshot_id": binding_readback["child_snapshot_id"], "binding_verified": True}}
-                receipt = build_receipt(task_id=contract["task_id"], epoch=state["epoch"], kind="child-create", result=receipt_result, source_digest=content_digest(parent_event), identity=actor_value)
-                receipt = self.receipts.write(receipt)
-                _verify_child_receipt(receipt, parent_event, child_binding, binding_readback)
-                _refresh_index(self.root)
-                result = {**self.readback(), "event": parent_event, "receipt": receipt, "child": readback_runtime(child_root), "binding": binding_readback}
-                journal["phase"] = "committed"
-                _write_child_journal(self.root, journal)
-                _child_journal_path(self.root).unlink(missing_ok=True)
-                return result
             except BaseException as exc:
                 child_event_path = child_root / "runtime" / "state" / "events.jsonl"
                 assert_safe_path(child_event_path, root=child_root, allow_missing=True, require_regular=True)
                 child_fact = child_fact or (child_event_path.exists() and bool(child_event_path.read_bytes()))
-                if journal_written and (child_fact or parent_fact):
+                if journal_written and (child_fact or progress["parent_fact"]):
                     journal["phase"] = "needs_recovery"
                     journal["error"] = str(exc)
                     try:
@@ -876,7 +1102,7 @@ class MutationService:
                     try:
                         if child_fact:
                             MutationService(child_root, authorized_root=self.authorized_root).mark_recovery(exc)
-                        if parent_fact:
+                        if progress["parent_fact"]:
                             self.mark_recovery(exc)
                     except BaseException:
                         pass
@@ -919,6 +1145,18 @@ class MutationService:
         request digest, receipt, event, child tree with its parent binding,
         parent active edge); any one missing rejects BLOCKED naming it, with
         nothing written.
+
+        A journal left in ``child_committed`` is the window before that one:
+        the child side landed (child tree, child CREATED event, bootstrap
+        receipt) and the journal was rewritten to that phase, but the process
+        died before the parent CHILD_CREATED event, so no handler ran and the
+        parent side is untouched.  Each child-side fact is looked up on disk
+        by name (``_verify_child_committed_facts``, 7 facts: journal
+        bindings, parent side not applied, parent revision, child tree, child
+        CREATED event frozen to the resume actor's stable identity, child
+        bootstrap receipt, child repair-check); any one missing rejects
+        BLOCKED naming it, with nothing written.  The parent side then lands
+        through the same commit ``child_create`` runs after its child side.
         """
         try:
             request_value = validate_document("child-create-request", dict(request))
@@ -938,13 +1176,17 @@ class MutationService:
         if journal is None:
             raise MutationRejected("BLOCKED", "no child-create recovery journal is open to resume")
         phase = journal.get("phase")
-        if journal.get("operation") != "child-create" or phase not in {"needs_recovery", "committed", "parent_committed"}:
+        if journal.get("operation") != "child-create" or phase not in {"needs_recovery", "committed", "parent_committed", "child_committed"}:
             raise MutationRejected("BLOCKED", "the open child-create journal is not an interrupted create")
         parent_committed = phase == "parent_committed"
+        child_committed = phase == "child_committed"
         if journal.get("request_digest") != content_digest(request_value):
             if parent_committed:
                 raise _parent_committed_refused(
                     "fact 1/5 request digest", "the journal request_digest does not match the resume request")
+            if child_committed:
+                raise _child_committed_refused(
+                    "fact 1/7 request digest", "the journal request_digest does not match the resume request")
             raise MutationRejected("DIGEST_MISMATCH", "resume request does not match the journaled child-create request")
         # Canonical facts stay fully verified; only the possibly stale INDEX is
         # skipped here, the same narrow opt-out repair planning uses.
@@ -960,6 +1202,16 @@ class MutationService:
             # verification and the zero-write finalization run.
             _verify_parent_committed_facts(journal, request_value, parent,
                                            parent_root=self.root, authorized_root=self.authorized_root)
+        if child_committed:
+            # Killed between the child_committed rewrite and the parent event:
+            # no handler ran, so the child side is looked up on disk by name
+            # and the parent side must still be untouched; then the same
+            # parent-side commit child_create runs lands under the lease.
+            child_side = _verify_child_committed_facts(
+                journal, request_value, parent, parent_root=self.root,
+                authorized_root=self.authorized_root, actor_value=actor_value,
+                authorization_verifier=self.authorization_verifier)
+            return self._finalize_child_committed(journal, request_value, child_side, actor_value)
         prior = [event for event in parent["events"]
                  if (event.get("payload") or {}).get("request_id") == request_value["request_id"]]
         if not prior:
