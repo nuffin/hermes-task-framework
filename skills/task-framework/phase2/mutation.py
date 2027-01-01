@@ -113,6 +113,50 @@ def _stable_actor_identity(actor: Mapping[str, Any] | None) -> dict[str, Any]:
     return {key: value.get(key) for key in _STABLE_ACTOR_FIELDS}
 
 
+def _resume_executor_mismatch(event_actor: Mapping[str, Any] | None, resume_actor: Mapping[str, Any] | None, *, event_label: str) -> MutationRejected:
+    """The refusal every resume path raises when the resume actor is not the executor that wrote the event.
+
+    Only the stable fields (``model`` / ``provider``) can differ here, so the
+    refusal names both fields on both sides and the exact flags that present
+    the original executor again.
+    """
+    origin = _stable_actor_identity(event_actor)
+    resume = _stable_actor_identity(resume_actor)
+    flags = f"--model {origin['model']} --provider {origin['provider']}"
+    return MutationRejected(
+        "REPLAY_CONFLICT",
+        f"model/provider mismatch: the {event_label} was written by model={origin['model']} provider={origin['provider']}, "
+        f"this resume presents model={resume['model']} provider={resume['provider']}; "
+        f"next: rerun child-create-resume <request.json> with {flags}",
+        details={"event_model": origin["model"], "event_provider": origin["provider"],
+                 "resume_model": resume["model"], "resume_provider": resume["provider"],
+                 "next": f"child-create-resume <request.json> {flags}"},
+    )
+
+
+def dispatch_attempt_binding(task_id: str, epoch: int, actor: Mapping[str, Any]) -> dict[str, Any]:
+    """The attempt binding phase2 freezes into a DISPATCHED payload that arrives without one.
+
+    Deterministic in task / epoch / executor.  The Phase 3 replay candidate
+    derives the same binding for its comparison (``_transition``) so a same
+    actor retry of a legacy ``status`` write compares equal to the stored
+    event; the ``dispatch`` writer supplies its own binding before the call
+    and is not affected.
+    """
+    attempt_id = "attempt-" + content_digest({
+        "task_id": task_id, "epoch": epoch,
+        "session_id": actor.get("session_id"),
+        "process_id": actor.get("process_id"),
+    })[:24]
+    attempt = {"attempt_id": attempt_id, "task_id": task_id,
+               "epoch": epoch, "session_id": actor.get("session_id"),
+               "process_id": actor.get("process_id"),
+               "actor": dict(actor)}
+    if actor.get("dispatch_id") is not None:
+        attempt["dispatch_id"] = actor["dispatch_id"]
+    return attempt
+
+
 def _event(task_id: str, epoch: int, kind: str, payload: Mapping[str, Any], actor: Mapping[str, Any], *, step_id: str | None = None, attempt_id: str | None = None, evidence: list[Any] | None = None) -> dict[str, Any]:
     value: dict[str, Any] = {
         "schema": "runtime-event", "version": "v1",
@@ -545,7 +589,7 @@ def _verify_child_committed_facts(journal: Mapping[str, Any], request: Mapping[s
     # later process can present again: only the stable actor identity is
     # compared here, as the shared resume path does for the parent event.
     if _stable_actor_identity(child_event.get("actor")) != _stable_actor_identity(actor_value):
-        raise MutationRejected("REPLAY_CONFLICT", "the child CREATED event was committed by another executor (model / provider differ from the resume actor)")
+        raise _resume_executor_mismatch(child_event.get("actor"), actor_value, event_label="child CREATED event")
     payload = child_event.get("payload") or {}
     if (payload.get("parent_task_id") != binding["parent_task_id"]
             or payload.get("parent_root_relpath") != parent_relpath
@@ -1126,10 +1170,7 @@ class MutationService:
                     raise _prepared_refused(
                         "fact 5/5 child event", "the child event is not the CREATED event the request derives")
                 if _stable_actor_identity(event.get("actor") or {}) != _stable_actor_identity(actor_value):
-                    raise MutationRejected(
-                        "REPLAY_CONFLICT",
-                        "the uncommitted child tree carries another executor's CREATED event; "
-                        "next: rerun child-create-resume with its --model / --provider")
+                    raise _resume_executor_mismatch(event.get("actor"), actor_value, event_label="uncommitted child CREATED event")
                 child_event_present = True
         return {"child_root": child_root, "child_present": child_present, "child_event_present": child_event_present}
 
@@ -1518,9 +1559,11 @@ class MutationService:
         # The frozen actor carries the creating process's own identity, which
         # no later process, session or reboot can present again: only the
         # stable actor identity is compared here (the child_create replay path
-        # still compares the whole actor).
+        # still compares the whole actor).  Its refusal names the two fields
+        # and the flags that present the original executor again.
+        if _stable_actor_identity(event.get("actor")) != _stable_actor_identity(actor_value):
+            raise _resume_executor_mismatch(event.get("actor"), actor_value, event_label="committed CHILD_CREATED event")
         if (child_id != requested_id
-                or _stable_actor_identity(event.get("actor")) != _stable_actor_identity(actor_value)
                 or request_value["expected_parent_epoch"] != event_parent.get("epoch")
                 or request_value["expected_parent_revision"] != event_parent.get("revision_before")
                 or request_value.get("depth_confirmation") != event_payload.get("depth_confirmation")):
@@ -1744,22 +1787,15 @@ class MutationService:
                 raise MutationRejected("EPOCH_CONFLICT", f"expected epoch {expected_epoch}, current {epoch}")
             payload_value = dict(payload)
             if kind == "DISPATCHED" and not payload_value.get("attempt_id"):
-                payload_value["attempt_id"] = "attempt-" + content_digest({
-                    "task_id": contract["task_id"], "epoch": epoch,
-                    "session_id": actor_value.get("session_id"),
-                    "process_id": actor_value.get("process_id"),
-                })[:24]
-                payload_value["attempt"] = {"attempt_id": payload_value["attempt_id"], "task_id": contract["task_id"],
-                                             "epoch": epoch, "session_id": actor_value.get("session_id"),
-                                             "process_id": actor_value.get("process_id"),
-                                             "actor": dict(actor_value)}
+                attempt = dispatch_attempt_binding(contract["task_id"], epoch, actor_value)
+                payload_value["attempt_id"] = attempt["attempt_id"]
+                payload_value["attempt"] = attempt
                 if actor_value.get("dispatch_id") is not None:
                     # Bind the dispatch id at the payload top level as well as
                     # in the nested attempt (the ``dispatch`` writer already
                     # does), so the reader's top-level/attempt agreement rule
                     # holds for every DISPATCHED event the framework writes.
                     payload_value["dispatch_id"] = actor_value["dispatch_id"]
-                    payload_value["attempt"]["dispatch_id"] = actor_value["dispatch_id"]
             if kind in {"EXECUTION_RECORDED", "REVIEW_RECORDED"} and not payload_value.get("attempt_id") and current["state"].get("attempt_id"):
                 payload_value["attempt_id"] = current["state"]["attempt_id"]
             if result_id:
