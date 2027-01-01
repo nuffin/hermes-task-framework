@@ -97,6 +97,21 @@ def _actor(value: Mapping[str, Any] | None) -> dict[str, Any]:
     return actor
 
 
+# The only actor fields a later process can present unchanged: the executor's
+# model and provider.  Everything else an actor carries is bound to one
+# invocation -- process_id, process_start_time, boot_generation, session_id,
+# invocation_provenance_id, the identity_id hashed over all of them, and the
+# per-invocation identity_source / provenance / budget_snapshot labels -- so
+# it can never match again from another process, session or reboot.
+_STABLE_ACTOR_FIELDS = ("model", "provider")
+
+
+def _stable_actor_identity(actor: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Project an actor onto its stable fields; a missing field reads as None."""
+    value = dict(actor or {})
+    return {key: value.get(key) for key in _STABLE_ACTOR_FIELDS}
+
+
 def _event(task_id: str, epoch: int, kind: str, payload: Mapping[str, Any], actor: Mapping[str, Any], *, step_id: str | None = None, attempt_id: str | None = None, evidence: list[Any] | None = None) -> dict[str, Any]:
     value: dict[str, Any] = {
         "schema": "runtime-event", "version": "v1",
@@ -957,8 +972,12 @@ class MutationService:
         event_child = event_payload.get("child") or {}
         child_id = event_child.get("task_id")
         requested_id = request_value["child_contract"].get("task_id")
+        # The frozen actor carries the creating process's own identity, which
+        # no later process, session or reboot can present again: only the
+        # stable actor identity is compared here (the child_create replay path
+        # still compares the whole actor).
         if (child_id != requested_id
-                or event.get("actor", {}) != actor_value
+                or _stable_actor_identity(event.get("actor")) != _stable_actor_identity(actor_value)
                 or request_value["expected_parent_epoch"] != event_parent.get("epoch")
                 or request_value["expected_parent_revision"] != event_parent.get("revision_before")
                 or request_value.get("depth_confirmation") != event_payload.get("depth_confirmation")):
