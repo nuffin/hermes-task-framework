@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from phase2.contracts import EXIT_DOMAIN, exit_code_for
-from phase2.mutation import EventCommittedError, MutationRejected, MutationService, _refresh_index
+from phase2.mutation import EventCommittedError, MutationRejected, MutationService, _refresh_index, dispatch_attempt_binding
 from phase2.repair import _canonical_snapshot, repair_apply as phase2_repair_apply, reindex as phase2_reindex
 from phase2.repair import _reindex_apply_guarded, _repair_apply_guarded
 from phase2.repair import repair_apply, repair_check, repair_dry_run, repair_fill_plan, reindex_query
@@ -763,8 +763,24 @@ class GuardedMutationService:
         if existing is not None:
             contract = snapshot["contract"]
             actor_value = self._identity(actor)
-            event_epoch = state["epoch"] + (1 if event_type in {"REOPENED", "CONTINUED"} else 0)
+            # The stored event carries the epoch it was written at.  A
+            # REOPENED / CONTINUED event lands at the then-current epoch + 1
+            # and is itself the write that advances the state to that epoch,
+            # so once it is committed ``state["epoch"]`` already equals the
+            # event's epoch (adding one again turned every same-actor reopen
+            # retry into REPLAY_CONFLICT).
+            event_epoch = state["epoch"]
             replay_payload = {**dict(payload), "result_id": result_id}
+            if event_type == "DISPATCHED" and not replay_payload.get("attempt_id"):
+                # The legacy ``status`` writers reach the DISPATCHED commit
+                # without a binding and phase2 freezes its own -- deterministic
+                # in task / epoch / executor -- into the stored payload.  Derive
+                # the same binding for the candidate so the comparison stays
+                # exact (``dispatch`` supplies its own before this call;
+                # ``dispatch_id`` is excluded from the comparison on both sides
+                # by ``strip_dispatch``).
+                attempt = dispatch_attempt_binding(contract["task_id"], event_epoch, actor_value)
+                replay_payload = {**replay_payload, "attempt_id": attempt["attempt_id"], "attempt": attempt}
             if _replay_matches(existing, task_id=contract["task_id"], epoch=event_epoch,
                                event_type=event_type, actor=actor_value, payload=replay_payload):
                 return error_result("REPLAY_IDEMPOTENT", "result_id was already committed", mutation_applied=False, exit_code=0, details={"result_id": result_id})
