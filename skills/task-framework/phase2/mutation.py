@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Callable
@@ -204,15 +205,68 @@ def _read_child_journal(root: Path) -> dict[str, Any] | None:
     return value
 
 
+def _read_json_object_or_none(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
 def _write_child_journal(root: Path, value: Mapping[str, Any]) -> None:
     path = _child_journal_path(root)
     _atomic_write(path, json.dumps(dict(value), sort_keys=True, separators=(",", ":")) + "\n")
 
 
+# What the child side of a child-create commit may have written while its
+# journal still reads ``prepared``: the output of ``bootstrap_task`` with its
+# INDEX / manifest refresh, and at most the child ``CREATED`` event.  The
+# bootstrap receipt is written only after the ``child_committed`` rewrite.
+_PREPARED_CHILD_FILES = frozenset({
+    "task-contract.yaml", "TASK.md", "metadata", ".hermes-task.json", "INDEX",
+    "runtime/INDEX.md", "runtime/state.yaml", "runtime/state/events.jsonl",
+    "runtime/state/projection-manifest.json", "runtime/state/source-manifest.json",
+})
+_PREPARED_CHILD_DIRS = frozenset({
+    "runtime", "runtime/state", "runtime/receipts", "runtime/evidence", "runtime/steps",
+    "input", "output", "output/docs", "output/logs", "cache", "scripts", "tmp",
+})
+
+
 def _assert_no_child_recovery(root: Path) -> None:
     journal = _read_child_journal(root)
     if journal is not None:
-        raise MutationRejected("BLOCKED", "child-create has unresolved multi-tree recovery")
+        # Name the one command that finishes the journal: every guarded
+        # writer on the parent refuses through this check.
+        raise MutationRejected(
+            "BLOCKED",
+            "child-create has unresolved multi-tree recovery; next: child-create-resume "
+            f"<the original request.json> (journal phase {journal.get('phase')!r})",
+        )
+
+
+def _remove_uncommitted_child_tree(child_root: Path) -> None:
+    """Delete an uncommitted child tree for the ``prepared`` rollback.
+
+    Scoped entries only, deepest first, and a symlink anywhere refuses before
+    anything is touched; then the empty volatile directories the scoped walk
+    prunes (``tmp/``, ``cache/``) and the root itself go.  A directory that is
+    not empty by then raises, so nothing outside the verified scope is ever
+    emptied blind.
+    """
+    if not child_root.exists():
+        return
+    for path in sorted(iter_scoped_paths(child_root), reverse=True):
+        _reject_scoped_symlink(path, operation="child rollback")
+        if path.is_file():
+            path.unlink()
+        elif path.is_dir():
+            path.rmdir()
+    for name in ("tmp", "cache"):
+        volatile = child_root / name
+        if volatile.exists() or volatile.is_symlink():
+            _reject_scoped_symlink(volatile, operation="child rollback")
+            volatile.rmdir()
+    child_root.rmdir()
 
 
 def _canonical_child_task_id_exists(parent: Mapping[str, Any], root: Path,
@@ -394,6 +448,10 @@ def _verify_parent_committed_facts(journal: Mapping[str, Any], request: Mapping[
 
 def _child_committed_refused(fact: str, detail: str) -> MutationRejected:
     return MutationRejected("BLOCKED", f"child_committed journal refused, {fact}: {detail}")
+
+
+def _prepared_refused(fact: str, detail: str) -> MutationRejected:
+    return MutationRejected("BLOCKED", f"prepared journal refused, {fact}: {detail}")
 
 
 def _verify_child_committed_facts(journal: Mapping[str, Any], request: Mapping[str, Any],
@@ -795,6 +853,32 @@ class MutationService:
             raise MutationRejected("CHILD_BINDING_CONFLICT", "canonical child CAS binding does not match parent event")
         return int(contract["depth"])
 
+    def _derive_child_create(self, request_value: Mapping[str, Any], contract: Mapping[str, Any],
+                             state: Mapping[str, Any], depth: int) -> tuple[dict[str, Any], str, str, dict[str, Any]]:
+        """Derive what a child-create commits for ``request_value`` against
+        ``contract`` at ``state`` (epoch / revision) and ``depth``: the child
+        contract with its canonical binding, the parent relpath, the link id
+        and the binding itself.  ``child_create`` and the ``prepared`` resume
+        verification share it, so both derive the same facts from the same
+        request (extracted from ``child_create`` without behavior change)."""
+        child_contract = dict(request_value["child_contract"])
+        parent_relpath = self.root.relative_to(self.authorized_root).as_posix()
+        if not parent_relpath or "\\" in parent_relpath or "\x00" in parent_relpath or any(part in {".", ".."} for part in parent_relpath.split("/")):
+            raise MutationRejected("PATH_ESCAPE", "derived parent relative path is unsafe")
+        link_id = "child-link-" + content_digest({"request_id": request_value["request_id"], "parent_task_id": contract["task_id"], "child_task_id": child_contract["task_id"]})[:24]
+        binding = {"parent_task_id": contract["task_id"], "parent_root_relpath": parent_relpath,
+                   "parent_link_id": link_id, "parent_epoch": state["epoch"],
+                   "parent_revision": state["revision"], "depth": depth}
+        supplied = {key: child_contract[key] for key in binding if key in child_contract}
+        if supplied and supplied != binding:
+            raise MutationRejected("CHILD_BINDING_CONFLICT", "child binding contradicts canonical derivation")
+        child_contract.update(binding)
+        try:
+            child_contract = validate_document("task-contract", child_contract)
+        except Exception as exc:
+            raise MutationRejected("SCHEMA_INVALID", f"derived child contract is invalid: {exc}") from exc
+        return child_contract, parent_relpath, link_id, binding
+
     def _commit_child_create_parent_side(self, *, request_value: Mapping[str, Any], state: Mapping[str, Any],
                                          contract: Mapping[str, Any], child_root: Path, child_contract: Mapping[str, Any],
                                          child_event: Mapping[str, Any], child_receipt: Mapping[str, Any],
@@ -904,6 +988,203 @@ class MutationService:
             raise
         return {**final, "event": result["event"], "receipt": result["receipt"],
                 "child": result["child"], "binding": result["binding"], "resumed": True}
+
+    def _verify_prepared_child_create(self, journal: Mapping[str, Any], request_value: Mapping[str, Any],
+                                      parent: Mapping[str, Any], actor_value: Mapping[str, Any]) -> dict[str, Any]:
+        """Check, by name, every fact a ``prepared`` journal claims before its rollback.
+
+        ``child_create`` writes that phase before its first child-side write
+        and rewrites it to ``child_committed`` once the child ``CREATED``
+        event is durable.  A process killed inside that window ran no
+        handler, so no mark attests what landed and the phase is trusted for
+        nothing.  With zero writes at stake: the journal binds to the request
+        and to this parent root (fact 1), the parent side is untouched (fact
+        2), the journal's ``child_root`` is a direct ``subtasks/`` member of
+        this parent under a safe path (fact 3), whatever is on disk there is
+        exactly what that window writes -- only bootstrap output and at most
+        the one child ``CREATED`` event, no symlink, no receipt, no recovery
+        mark, no other file, a readable ``task-contract.yaml`` equal to the
+        contract the request derives (fact 4) -- and a present event is the
+        derived ``CREATED`` event by the same executor (fact 5).  Any miss
+        rejects BLOCKED naming the fact (another executor is
+        REPLAY_CONFLICT) and writes nothing.  Returns what the rollback needs.
+        """
+        from .runtime import active_edges, _read_contract
+        contract = parent["contract"]
+        request_id = request_value["request_id"]
+        child_task_id = request_value["child_contract"]["task_id"]
+        expected_epoch = request_value["expected_parent_epoch"]
+        expected_revision = request_value["expected_parent_revision"]
+        if (journal.get("parent_root") != str(self.root)
+                or journal.get("parent_task_id") != request_value["parent_task_id"]
+                or journal.get("child_task_id") != child_task_id
+                or journal.get("expected_parent_epoch") != expected_epoch
+                or journal.get("expected_parent_revision") != expected_revision):
+            raise _prepared_refused(
+                "fact 1/5 journal bindings",
+                "journal parent_root / parent_task_id / child_task_id / epoch / revision do not match the resume request and parent root")
+        # The create derived these from the parent as it was when the journal
+        # was written: the request's own CAS values, not the current state.
+        child_contract, parent_relpath, link_id, binding = self._derive_child_create(
+            request_value, contract, {"epoch": expected_epoch, "revision": expected_revision},
+            self._canonical_parent_depth(contract, self.root) + 1)
+        if journal.get("parent_link_id") != link_id:
+            raise _prepared_refused(
+                "fact 1/5 journal bindings",
+                f"journal parent_link_id {journal.get('parent_link_id')!r} is not the link the request derives ({link_id!r})")
+        events = parent.get("events", [])
+        landed = [event for event in events if event.get("event_type") in {"CHILD_CREATED", "CHILD_ATTACHED"}
+                  and ((event.get("payload") or {}).get("child") or {}).get("task_id") == child_task_id]
+        if landed or any((event.get("payload") or {}).get("request_id") == request_id for event in events):
+            raise _prepared_refused(
+                "fact 2/5 parent side not applied",
+                f"the parent already carries an event for request {request_id!r} / child {child_task_id!r} "
+                f"({len(landed)} CHILD_CREATED / CHILD_ATTACHED found): this is not a prepared create")
+        if child_task_id in active_edges(events):
+            raise _prepared_refused(
+                "fact 2/5 parent side not applied", f"child {child_task_id!r} is already an active edge of the parent")
+        child_root_value = journal.get("child_root")
+        if not isinstance(child_root_value, str) or not child_root_value:
+            raise _prepared_refused("fact 3/5 child location", "the journal carries no child_root")
+        child_root = Path(child_root_value)
+        try:
+            child_root.relative_to(self.authorized_root)
+            assert_safe_path(child_root, root=self.root, allow_missing=True)
+        except Exception as exc:
+            raise _prepared_refused("fact 3/5 child location", f"child location is unsafe: {exc}") from exc
+        if child_root.parent != self.root / "subtasks":
+            raise _prepared_refused(
+                "fact 3/5 child location",
+                f"child directory {child_root_value!r} is not a direct subtasks member of {str(self.root)!r}")
+        child_present = child_root.exists()
+        child_event_present = False
+        if child_present:
+            if child_root.is_symlink() or not child_root.is_dir():
+                raise _prepared_refused(
+                    "fact 3/5 child location", f"child path {child_root_value!r} is not a real directory")
+            step_ids = {str(entry.get("step_id")) for entry in request_value.get("child_step_briefs") or []}
+            # os.walk, not the scoped iterator: the volatile directories the
+            # scoped walk prunes (tmp/, cache/) must be seen empty here.
+            for current, dirnames, filenames in os.walk(child_root, followlinks=False):
+                for name in dirnames + filenames:
+                    path = Path(current) / name
+                    if path.is_symlink():
+                        raise MutationRejected("PATH_ESCAPE", f"symlink in the uncommitted child tree refused: {path}")
+                    relative = path.relative_to(child_root).as_posix()
+                    if relative in {_JOURNAL, _RECOVERY}:
+                        raise _prepared_refused(
+                            "fact 4/5 child tree",
+                            f"{relative} is present in the child tree: the create was marked, this is not a prepared create")
+                    if path.is_file() and relative.startswith("runtime/receipts/"):
+                        raise _prepared_refused(
+                            "fact 4/5 child tree",
+                            f"{relative} is a receipt: receipts are written after the child_committed rewrite, this is not a prepared create")
+                    parts = relative.split("/")
+                    in_step_area = relative.startswith("runtime/steps/") and len(parts) >= 4 and parts[2] in step_ids
+                    if relative in {"tmp", "cache"}:
+                        continue
+                    if relative.startswith("tmp/") or relative.startswith("cache/"):
+                        allowed = False  # the bootstrap leaves both empty
+                    elif path.is_dir():
+                        allowed = (relative in _PREPARED_CHILD_DIRS
+                                   or (relative.startswith("runtime/steps/") and len(parts) >= 3 and parts[2] in step_ids))
+                    else:
+                        allowed = (relative in _PREPARED_CHILD_FILES
+                                   or (in_step_area and parts[-1] == "BRIEF.yaml")
+                                   or relative.endswith(".lock"))
+                    if not allowed:
+                        raise _prepared_refused(
+                            "fact 4/5 child tree", f"unexpected entry {relative!r} in the uncommitted child tree")
+            contract_path = child_root / "task-contract.yaml"
+            if contract_path.exists():
+                try:
+                    actual_contract = _read_contract(child_root)
+                except Exception as exc:
+                    raise _prepared_refused(
+                        "fact 4/5 child tree", f"child task-contract.yaml does not read as a task contract: {exc}") from exc
+                if actual_contract != child_contract:
+                    raise _prepared_refused(
+                        "fact 4/5 child tree", "child task-contract.yaml differs from the contract the request derives")
+            event_path = child_root / "runtime" / "state" / "events.jsonl"
+            if event_path.exists() and event_path.read_bytes().strip():
+                lines = [line for line in event_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+                if len(lines) != 1:
+                    raise _prepared_refused(
+                        "fact 5/5 child event",
+                        f"{len(lines)} events in the child tree: the prepared window writes at most the CREATED event")
+                try:
+                    event = json.loads(lines[0])
+                except json.JSONDecodeError as exc:
+                    raise _prepared_refused("fact 5/5 child event", f"child event is not readable JSON: {exc}") from exc
+                expected_payload = {"execution_state": "PENDING", "acceptance_state": "PENDING",
+                                    "result_id": "child-create:" + request_id,
+                                    "parent_root_relpath": parent_relpath, **binding}
+                payload = event.get("payload") or {}
+                if (not isinstance(event, dict) or event.get("event_type") != "CREATED"
+                        or event.get("task_id") != child_task_id or event.get("epoch") != 0
+                        or any(payload.get(key) != value for key, value in expected_payload.items())):
+                    raise _prepared_refused(
+                        "fact 5/5 child event", "the child event is not the CREATED event the request derives")
+                if _stable_actor_identity(event.get("actor") or {}) != _stable_actor_identity(actor_value):
+                    raise MutationRejected(
+                        "REPLAY_CONFLICT",
+                        "the uncommitted child tree carries another executor's CREATED event; "
+                        "next: rerun child-create-resume with its --model / --provider")
+                child_event_present = True
+        return {"child_root": child_root, "child_present": child_present, "child_event_present": child_event_present}
+
+    def _rollback_prepared_child_create(self, journal: Mapping[str, Any], request_value: Mapping[str, Any],
+                                        facts: Mapping[str, Any]) -> dict[str, Any]:
+        """Roll back a verified ``prepared`` journal.
+
+        Under the lease, with the journal re-read first, the uncommitted child
+        tree is deleted entry by entry (the create's own, now empty
+        ``subtasks/`` directory with it), then the journal and the killed
+        transaction's own ``prepared`` ``.mutation-journal.json`` on the parent
+        are preserved byte-for-byte in the recovery history (stage
+        ``before-clear``) and deleted.  Nothing else changes: no
+        event, no receipt, no recovery mark is written or cleared -- a marker
+        another failure left stays for ``repair-apply``.  A failure after the
+        first deletion marks the parent, as every resume path does.
+        """
+        from .repair import _preserve_recovery_record
+        child_root = facts["child_root"]
+        try:
+            with file_lock(self.root):
+                if _read_child_journal(self.root) != journal:
+                    raise MutationRejected("BLOCKED", "the child-create journal changed while the resume was verified")
+                if child_root.exists():
+                    _remove_uncommitted_child_tree(child_root)
+                subtasks = child_root.parent
+                try:
+                    subtasks.rmdir()
+                except OSError:
+                    pass
+                _preserve_recovery_record(self.root, _CHILD_JOURNAL, stage="before-clear")
+                _child_journal_path(self.root).unlink(missing_ok=True)
+                mutation_journal = self.root / _JOURNAL
+                assert_safe_path(mutation_journal, root=self.root, allow_missing=True, require_regular=True)
+                if mutation_journal.exists():
+                    value = _read_json_object_or_none(mutation_journal)
+                    if (isinstance(value, dict) and value.get("schema") == "mutation-journal"
+                            and value.get("version") == "v1" and value.get("phase") == "prepared"
+                            and value.get("root") in (None, str(self.root))):
+                        _preserve_recovery_record(self.root, _JOURNAL, stage="before-clear")
+                        mutation_journal.unlink()
+                final = readback_runtime(self.root)
+        except MutationRejected:
+            raise
+        except BaseException as exc:
+            try:
+                self.mark_recovery(exc)
+            except BaseException:
+                pass
+            raise
+        return {**final, "event": None, "receipt": None, "child": None, "binding": None,
+                "resumed": True, "rolled_back": True,
+                "child_task_id": request_value["child_contract"]["task_id"],
+                "child_root": str(child_root), "child_removed": facts["child_present"],
+                "child_event_removed": facts["child_event_present"]}
 
     def child_create(self, request: Mapping[str, Any], *, actor: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Canonical guarded child writer; no compatibility fallback is used."""
@@ -1026,22 +1307,7 @@ class MutationService:
                 raise MutationRejected("AUTHORIZATION_REQUIRED", "depth authorization was not accepted by the caller boundary")
         elif confirmation is not None:
             raise MutationRejected("CONFIRMATION_STALE", "depth confirmation is invalid at depth one")
-        child_contract = dict(request_value["child_contract"])
-        parent_relpath = self.root.relative_to(self.authorized_root).as_posix()
-        if not parent_relpath or "\\" in parent_relpath or "\x00" in parent_relpath or any(part in {".", ".."} for part in parent_relpath.split("/")):
-            raise MutationRejected("PATH_ESCAPE", "derived parent relative path is unsafe")
-        link_id = "child-link-" + content_digest({"request_id": request_value["request_id"], "parent_task_id": contract["task_id"], "child_task_id": child_contract["task_id"]})[:24]
-        binding = {"parent_task_id": contract["task_id"], "parent_root_relpath": parent_relpath,
-                   "parent_link_id": link_id, "parent_epoch": state["epoch"],
-                   "parent_revision": state["revision"], "depth": depth}
-        supplied = {key: child_contract[key] for key in binding if key in child_contract}
-        if supplied and supplied != binding:
-            raise MutationRejected("CHILD_BINDING_CONFLICT", "child binding contradicts canonical derivation")
-        child_contract.update(binding)
-        try:
-            child_contract = validate_document("task-contract", child_contract)
-        except Exception as exc:
-            raise MutationRejected("SCHEMA_INVALID", f"derived child contract is invalid: {exc}") from exc
+        child_contract, parent_relpath, link_id, binding = self._derive_child_create(request_value, contract, state, depth)
         child_name = task_directory_name(child_contract["task_id"], link_id[-6:])
         child_root = self.root / "subtasks" / child_name
         try:
@@ -1157,6 +1423,20 @@ class MutationService:
         bootstrap receipt, child repair-check); any one missing rejects
         BLOCKED naming it, with nothing written.  The parent side then lands
         through the same commit ``child_create`` runs after its child side.
+
+        A journal left in ``prepared`` (the process was killed after the
+        journal was written and before the child ``CREATED`` event was
+        durable: nothing landed on the parent side, no handler ran, and the
+        parent's own ``.mutation-journal.json`` is the killed transaction's
+        ``prepared`` document) is rolled back, not resumed forward
+        (``_verify_prepared_child_create`` then ``_rollback_prepared_child_create``):
+        the journal must bind to the request and this parent root, the parent
+        side must be untouched, the journal's ``child_root`` must be a direct
+        ``subtasks/`` member of this parent holding exactly what that window
+        writes (bootstrap output and at most the one child ``CREATED`` event
+        by the same executor), and only then is the uncommitted child tree
+        deleted and the journal -- preserved in the recovery history --
+        removed, with no event, receipt or mark written or cleared.
         """
         try:
             request_value = validate_document("child-create-request", dict(request))
@@ -1176,8 +1456,13 @@ class MutationService:
         if journal is None:
             raise MutationRejected("BLOCKED", "no child-create recovery journal is open to resume")
         phase = journal.get("phase")
-        if journal.get("operation") != "child-create" or phase not in {"needs_recovery", "committed", "parent_committed", "child_committed"}:
-            raise MutationRejected("BLOCKED", "the open child-create journal is not an interrupted create")
+        if journal.get("operation") != "child-create" or phase not in {"prepared", "needs_recovery", "committed", "parent_committed", "child_committed"}:
+            raise MutationRejected(
+                "BLOCKED",
+                "the open child-create journal is not an interrupted create: "
+                f"operation={journal.get('operation')!r} phase={phase!r} (accepted: operation child-create "
+                "in phases prepared, needs_recovery, child_committed, parent_committed, committed); "
+                "next: no guarded command resumes this document, inspect it by hand before any cleanup")
         parent_committed = phase == "parent_committed"
         child_committed = phase == "child_committed"
         if journal.get("request_digest") != content_digest(request_value):
@@ -1196,6 +1481,12 @@ class MutationService:
             raise MutationRejected("BLOCKED", f"resume parent canonical readback failed: {exc}") from exc
         if request_value["parent_task_id"] != parent["contract"]["task_id"]:
             raise MutationRejected("IDENTITY_MISMATCH", "request parent_task_id does not match canonical parent")
+        if phase == "prepared":
+            # Killed before the child CREATED event was durable: nothing
+            # landed on the parent side, so the create is rolled back after
+            # every fact the journal claims was found on disk by name.
+            facts = self._verify_prepared_child_create(journal, request_value, parent, actor_value)
+            return self._rollback_prepared_child_create(journal, request_value, facts)
         if parent_committed:
             # No handler marked either tree after that phase, so each fact it
             # claims is looked up on disk by name before the shared
