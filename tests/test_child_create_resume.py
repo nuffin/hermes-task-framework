@@ -51,16 +51,18 @@ def child_dir(root: Path) -> Path:
     return next((root / "subtasks").iterdir())
 
 
-def interrupted_scene(tmp_path, *, request_id: str = "request-child"):
+def interrupted_scene(tmp_path, *, request_id: str = "request-child", actor: dict = ACTOR):
     """Build the real-failure shape: every child-create fact on disk, the
     child-create journal stopped in needs_recovery, both recovery marks set.
 
     The commit is interrupted at its own final readback (the production failure
     site), after the child tree, both events, and both receipts landed.
+    ``actor`` is the identity of the creating process (the module ACTOR by
+    default).
     """
     root = tmp_path / "parent"
     service = MutationService(root, authorized_root=tmp_path)
-    service.bootstrap(contract("parent"), actor=ACTOR)
+    service.bootstrap(contract("parent"), actor=actor)
     value = request("parent", "child", 1, request_id=request_id)
 
     def interrupted(self, *args, **kwargs):
@@ -70,7 +72,7 @@ def interrupted_scene(tmp_path, *, request_id: str = "request-child"):
     monkeypatch.setattr(MutationService, "readback", interrupted)
     try:
         with pytest.raises(Exception):
-            service.child_create(value, actor=ACTOR)
+            service.child_create(value, actor=actor)
     finally:
         monkeypatch.undo()
 
@@ -250,16 +252,16 @@ def test_child_create_resume_is_registered_for_the_cli():
     assert args.request_json == "/tmp/request.json"
 
 
-def parent_committed_scene(tmp_path, *, request_id: str = "request-child"):
+def parent_committed_scene(tmp_path, *, request_id: str = "request-child", actor: dict = ACTOR):
     """Build the hard-kill shape on top of ``interrupted_scene``.
 
     Every durable fact the ``parent_committed`` phase claims is on disk (child
     tree, both events, child-create receipt), the journal is rewritten to that
     phase, and no recovery mark remains on either tree: the commit's handler
     never ran.  The parent INDEX is stale, as a kill before the commit's own
-    refresh would leave it.
+    refresh would leave it.  ``actor`` is the identity of the creating process.
     """
-    root, service, value = interrupted_scene(tmp_path, request_id=request_id)
+    root, service, value = interrupted_scene(tmp_path, request_id=request_id, actor=actor)
     journal_path = root / ".child-create-journal.json"
     journal = json.loads(journal_path.read_text(encoding="utf-8"))
     journal.pop("error", None)
@@ -509,3 +511,125 @@ def test_parent_committed_resume_keeps_the_active_edge_and_one_history_record(tm
     edges_after = active_edges(readback_runtime(root)["events"])
     assert edges_after == edges_before
     assert edges_after["child"]["event_type"] == "CHILD_CREATED"
+
+
+ORIGIN_ACTOR = {
+    "session_id": "session-origin", "process_id": "424242",
+    "process_start_time": "1798720652527949109", "boot_generation": "boot-origin",
+    "identity_id": "identity-origin", "invocation_provenance_id": "session-origin",
+    "provider": "zai", "model": "glm-5.4", "resolver": "config-env",
+}
+# Another process, another conversation, another boot: the same executor.
+RESUME_ACTOR = {
+    "session_id": "session-resume", "process_id": "987654",
+    "process_start_time": "1800000000000000000", "boot_generation": "boot-resume",
+    "identity_id": "identity-resume", "invocation_provenance_id": "session-resume",
+    "provider": "zai", "model": "glm-5.4", "resolver": "config-env",
+}
+PROCESS_FIELDS = ("process_id", "process_start_time", "session_id", "boot_generation",
+                  "identity_id", "invocation_provenance_id")
+
+
+def committed_scene(tmp_path, *, request_id: str = "request-child", actor: dict = ACTOR):
+    """The kill window between the journal's ``committed`` rewrite and its
+    deletion: every fact landed and no handler marked either tree."""
+    root, service, value = parent_committed_scene(tmp_path, request_id=request_id, actor=actor)
+    journal_path = root / ".child-create-journal.json"
+    journal = json.loads(journal_path.read_text(encoding="utf-8"))
+    journal["phase"] = "committed"
+    journal_path.write_text(json.dumps(journal, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+    return root, service, value
+
+
+RESUME_SCENES = {
+    "needs_recovery": interrupted_scene,
+    "committed": committed_scene,
+    "parent_committed": parent_committed_scene,
+}
+
+
+def frozen_child_created_actor(root: Path) -> dict:
+    events = [json.loads(line) for line in
+              (root / "runtime" / "state" / "events.jsonl").read_text(encoding="utf-8").splitlines()
+              if line.strip()]
+    return next(event for event in events if event.get("event_type") == "CHILD_CREATED")["actor"]
+
+
+def journal_history(root: Path) -> list[dict]:
+    return [entry for entry in history_entries(root) if entry.get("path") == ".child-create-journal.json"]
+
+
+def test_child_create_resume_accepts_another_process_actor_with_the_same_stable_fields(tmp_path):
+    root, service, value = interrupted_scene(tmp_path, actor=ORIGIN_ACTOR)
+    # The committed event really froze the creating process's own identity.
+    frozen = frozen_child_created_actor(root)
+    for key in PROCESS_FIELDS:
+        assert frozen[key] == ORIGIN_ACTOR[key]
+        assert frozen[key] != RESUME_ACTOR[key]
+    assert frozen["model"] == RESUME_ACTOR["model"] == "glm-5.4"
+    assert frozen["provider"] == RESUME_ACTOR["provider"] == "zai"
+    assert frozen != RESUME_ACTOR
+    assert json.loads((root / ".child-create-journal.json").read_text(encoding="utf-8"))["phase"] == "needs_recovery"
+
+    result = service.child_create_resume(value, actor=RESUME_ACTOR)
+
+    assert result["resumed"] is True
+    # The journal is cleared, its committed bytes preserved as exactly one record.
+    assert not (root / ".child-create-journal.json").exists()
+    records = journal_history(root)
+    assert len(records) == 1
+    assert json.loads(base64.b64decode(records[0]["raw_base64"]))["phase"] == "committed"
+    # The parent's two recovery marks are cleared.  The child tree's own marks
+    # (this scene only) are not touched by this command, as in the existing
+    # needs_recovery case.
+    assert not (root / "needs_recovery.json").exists()
+    assert not (root / ".mutation-journal.json").exists()
+    assert service.validate()["snapshot_id"] == result["snapshot_id"]
+    assert repair_check(root)["valid"] is True
+
+
+def test_child_create_resume_rejects_another_stable_actor_identity_with_zero_writes(tmp_path):
+    root, service, value = parent_committed_scene(tmp_path, actor=ORIGIN_ACTOR)
+    before = guarded_bytes(root)
+    history_before = history_entries(root)
+
+    for changed in ({"model": "glm-5.4-other"}, {"provider": "other-provider"}, {"model": None}):
+        with pytest.raises(MutationRejected) as info:
+            service.child_create_resume(value, actor={**RESUME_ACTOR, **changed})
+        assert info.value.code == "REPLAY_CONFLICT"
+
+    assert guarded_bytes(root) == before
+    assert history_entries(root) == history_before
+
+
+@pytest.mark.parametrize("phase", sorted(RESUME_SCENES))
+def test_child_create_resume_crosses_processes_in_every_admitted_phase(tmp_path, phase):
+    root, service, value = RESUME_SCENES[phase](tmp_path, actor=ORIGIN_ACTOR)
+    journal_path = root / ".child-create-journal.json"
+    assert json.loads(journal_path.read_text(encoding="utf-8"))["phase"] == phase
+    assert frozen_child_created_actor(root)["process_id"] == ORIGIN_ACTOR["process_id"]
+    landed = {
+        "parent_events": (root / "runtime" / "state" / "events.jsonl").read_bytes(),
+        "receipt": child_create_receipt_path(root).read_bytes(),
+    }
+
+    result = service.child_create_resume(value, actor=RESUME_ACTOR)
+
+    assert result["resumed"] is True
+    assert result["event"]["event_type"] == "CHILD_CREATED"
+    assert not journal_path.exists()
+    records = journal_history(root)
+    assert len(records) == 1
+    assert json.loads(base64.b64decode(records[0]["raw_base64"]))["phase"] == "committed"
+    # The parent's two recovery marks are cleared.  The needs_recovery scene
+    # also left marks on the child tree, which this command never touches (as
+    # in the existing needs_recovery case); the other two phases have none.
+    assert not (root / "needs_recovery.json").exists()
+    assert not (root / ".mutation-journal.json").exists()
+    if phase != "needs_recovery":
+        for tree in (root, child_dir(root)):
+            assert not (tree / "needs_recovery.json").exists()
+            assert not (tree / ".mutation-journal.json").exists()
+    assert landed["parent_events"] == (root / "runtime" / "state" / "events.jsonl").read_bytes()
+    assert landed["receipt"] == child_create_receipt_path(root).read_bytes()
+    assert service.validate()["index_valid"] is True
