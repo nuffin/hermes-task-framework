@@ -789,9 +789,28 @@ class GuardedMutationService:
             raise Phase3Error("BLOCKED", "supersede is prohibited for running, succeeded, or passed tasks")
         if not successor_task_id or not successor_root:
             raise Phase3Error("SCHEMA_INVALID", "supersede requires successor_task_id and successor_root")
-        successor_service = GuardedMutationService(successor_root, authorized_root=self.authorized_root)
-        successor = successor_service._mutation_read()
+        successor_path = Path(successor_root).expanduser()
         source_digest = content_digest({"contract": current["contract"], "events": current["events"]})
+        # The successor is only inspected here, never written.  Refuse before
+        # the guarded reader runs: on a root that is not a task it would leave
+        # a journal and a recovery marker behind under mutation_applied=false.
+        next_step = (f"bootstrap the successor at {successor_path} with a contract carrying continues_from={current_id}, "
+                     f"source_task_id={current_id} and source_artifact_digest={source_digest}, "
+                     "then rerun supersede with the same --result-id")
+        refusal_details = {"supersedes": current_id, "successor_task_id": successor_task_id,
+                           "successor_root": str(successor_path), "source_artifact_digest": source_digest,
+                           "next": next_step}
+        if not successor_path.is_dir():
+            raise Phase3Error("BLOCKED", f"successor root does not exist: {successor_path}; supersede refused before any "
+                                        f"write; next: {next_step}", details=refusal_details)
+        successor_service = GuardedMutationService(successor_path, authorized_root=self.authorized_root)
+        try:
+            successor_service._require_canonical()
+        except Phase3Error as exc:
+            raise Phase3Error("BLOCKED", f"successor root has no Phase 3 canonical task: {successor_path} ({exc}); "
+                                          f"supersede refused before any write; next: {next_step}",
+                              details=refusal_details) from exc
+        successor = successor_service._mutation_read()
         if successor["contract"].get("task_id") != successor_task_id:
             raise Phase3Error("IDENTITY_MISMATCH", "successor_task_id does not match successor contract")
         if successor["contract"].get("source_task_id") != current_id or successor["contract"].get("continues_from") != current_id:

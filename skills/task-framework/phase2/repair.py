@@ -691,6 +691,62 @@ def _approval_ok(approval: Mapping[str, Any] | None, plan_digest: str, actor: Ma
     return True
 
 
+_APPROVAL_KEYS = ("approved", "plan_digest", "actor_identity_digest", "authorized_root", "scope")
+
+
+def _approval_template(plan_digest: str, actor: Mapping[str, Any], authorized_root: str, scope: str) -> dict[str, Any]:
+    """The exact approval object ``_approval_ok`` accepts for this plan, actor, root and scope.
+
+    ``actor_identity_digest`` is ``content_digest(actor)``: the SHA-256 of the
+    canonical JSON encoding (``phase2.validator.canonicalize``) of the executor
+    identity object exactly as the guarded service built it for this call — the
+    same value the CLI prints in the ``--approval -`` request.
+    """
+    return {"approved": True, "plan_digest": plan_digest,
+            "actor_identity_digest": content_digest(dict(actor)),
+            "authorized_root": authorized_root, "scope": scope}
+
+
+def _approval_refusal(operation: str, approval: Mapping[str, Any] | None, plan_digest: str,
+                      actor: Mapping[str, Any], authorized_root: str, scope: str) -> tuple[str, dict[str, Any]]:
+    """Name every way ``approval`` falls short of ``_approval_ok`` and hand back the object that passes.
+
+    The refusal is a discoverable path, not a secret check: the digest binds the
+    approval to this executor, and ``approved`` is the external decision.
+    """
+    template = _approval_template(plan_digest, actor, authorized_root, scope)
+    missing: list[str] = []
+    unexpected: list[str] = []
+    mismatched: list[str] = []
+    if not isinstance(approval, Mapping):
+        reasons = ["the approval is not a JSON object"]
+    else:
+        present = set(approval)
+        missing = [key for key in _APPROVAL_KEYS if key not in present]
+        unexpected = sorted(present - set(_APPROVAL_KEYS))
+        mismatched = [key for key in _APPROVAL_KEYS if key in present and (
+            approval[key] is not True if key == "approved" else approval[key] != template[key])]
+        reasons = []
+        if missing:
+            reasons.append("missing keys: " + ", ".join(missing))
+        if unexpected:
+            reasons.append("unexpected keys: " + ", ".join(unexpected))
+        if mismatched:
+            reasons.append("keys that do not match this plan or actor: " + ", ".join(mismatched))
+    next_step = ("write that object to a file outside the task and rerun with --approval <file>, or rerun with "
+                 "--approval - to have the CLI print the same request on stderr and read the decision JSON from stdin")
+    message = (
+        f"{operation} approval refused ({'; '.join(reasons)}): the approval file must be a JSON object with exactly the "
+        "five keys approved, plan_digest, actor_identity_digest, authorized_root, scope — approved is true, plan_digest is "
+        "this plan's digest, authorized_root and scope are the plan's, and actor_identity_digest is content_digest(actor), "
+        "the SHA-256 of the canonical JSON of the executor identity object as the CLI built it for this call ("
+        f"{template['actor_identity_digest']}); example: {json.dumps(template, sort_keys=True)}; next: {next_step}")
+    details = {"operation": operation, "required_keys": list(_APPROVAL_KEYS), "missing_keys": missing,
+               "unexpected_keys": unexpected, "mismatched_keys": mismatched, "approval_template": template,
+               "actor_identity_digest": template["actor_identity_digest"], "next": next_step}
+    return message, details
+
+
 def _actor_complete(actor: Mapping[str, Any] | None) -> bool:
     if not isinstance(actor, Mapping):
         return False
@@ -901,8 +957,16 @@ def _apply_plan(
         return {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "mutation_applied": False, "readback": False, "write_set": []}
     if operation == "repair-apply" and candidate["scope"] != "task-root":
         return {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "mutation_applied": False, "readback": False, "write_set": []}
-    if not candidate["source_valid"] or not _approval_ok(approval, plan_digest, actor, candidate["authorized_root"], candidate["scope"]):
-        return {"ok": False, "code": "TARGET_NOT_AUTHORIZED" if candidate["source_valid"] else "RECOVERY_REQUIRED", "mutation_applied": False, "readback": False, "write_set": []}
+    if not candidate["source_valid"]:
+        return {"ok": False, "code": "RECOVERY_REQUIRED", "mutation_applied": False, "readback": False, "write_set": []}
+    if not _approval_ok(approval, plan_digest, actor, candidate["authorized_root"], candidate["scope"]):
+        # A refused approval is the one way out of a stale INDEX, so the refusal
+        # itself names the exact object that passes (five keys, this call's
+        # actor digest, an example) instead of a bare code.
+        message, details = _approval_refusal(operation, approval, plan_digest, actor,
+                                             candidate["authorized_root"], candidate["scope"])
+        return {"ok": False, "code": "TARGET_NOT_AUTHORIZED", "message": message, "details": details,
+                "mutation_applied": False, "readback": False, "write_set": []}
     try:
         write_set = [_validate_action(item, system=False, operation=operation) for item in candidate["write_set"]]
         system_set = [_validate_action(item, system=True, operation=operation) for item in candidate["system_set"]]
