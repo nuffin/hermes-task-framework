@@ -24,6 +24,50 @@ except ImportError:  # direct script execution compatibility
     from phase3.service import GuardedMutationService, Phase3Error, error_result, invoke
 
 
+def _accepted_kwargs(method: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Keep only the keyword arguments ``method``'s own signature accepts.
+
+    ``invoke`` reports a ``TypeError`` from an unexpected keyword as
+    ``SCHEMA_INVALID``, so a CLI branch shared by several verbs must not offer
+    a verb an argument it does not take: ``dispatch`` / ``accept`` have neither
+    ``continues_from`` nor ``new_root``, ``continue_task`` has both.
+    """
+    import inspect
+    parameters = inspect.signature(method).parameters
+    if any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
+        return kwargs
+    return {key: value for key, value in kwargs.items() if key in parameters}
+
+
+def _evidence_requirement() -> tuple[tuple[str, ...], dict[str, Any]]:
+    """Required evidence keys read from the schema, plus a redacted example.
+
+    ``execution_record`` fills ``schema``, ``version`` and ``readback_digest``
+    itself, so the CLI names only what the caller has to supply. The example
+    carries the key set of a passing evidence item with placeholder values.
+    """
+    from schema import get_schema
+    filled_by_service = {"schema", "version", "readback_digest"}
+    required = tuple(name for name, field in get_schema("evidence/v1").fields.items()
+                     if field.required and name not in filled_by_service)
+    example = {"evidence_id": "<id>", "task_id": "<task-id>", "step_id": "<step-id>", "epoch": 0,
+               "kind": "readback", "path": "runtime/evidence/<file>",
+               "digest": "<sha256>", "readback_digest": "<sha256>"}
+    return required, example
+
+
+def _check_evidence_keys(evidence: list[dict[str, Any]]) -> None:
+    """Refuse an evidence item that lacks a required key, naming the keys and an example."""
+    required, example = _evidence_requirement()
+    for item in evidence:
+        missing = [key for key in required if key not in item]
+        if missing:
+            raise ValueError("evidence item missing " + ", ".join(missing)
+                             + "; required: " + ", ".join(required)
+                             + " (schema, version and readback_digest are filled in when absent)"
+                             + "; example: " + json.dumps(example, sort_keys=True))
+
+
 def _actor(args: argparse.Namespace) -> dict[str, Any]:
     """Build the same identity used by manage_task.py and service callers."""
     explicit = (args.session_id, args.dispatch_id, args.process_id,
@@ -327,7 +371,11 @@ def main(argv: list[str] | None = None) -> int:
                     mode = args.command.removeprefix("repair-")
                     result = invoke(service, f"repair-{mode}", plan=plan, plan_digest=getattr(args, "plan_digest", None), approval=approval, actor=actor_value)
         elif args.command in {"dispatch", "accept", "continue"}:
-            result = invoke(service, args.command, actor=actor_value, expected_epoch=args.expected_epoch, result_id=args.result_id, continues_from=getattr(args, "continues_from", None), new_root=getattr(args, "new_root", None))
+            # One branch, three signatures: only continue_task takes continues_from / new_root.
+            method = getattr(service, "continue_task" if args.command == "continue" else args.command)
+            result = invoke(service, args.command, **_accepted_kwargs(method, dict(
+                actor=actor_value, expected_epoch=args.expected_epoch, result_id=args.result_id,
+                continues_from=getattr(args, "continues_from", None), new_root=getattr(args, "new_root", None))))
         elif args.command == "abandon":
             result = invoke(service, "abandon", actor=actor_value, expected_epoch=args.expected_epoch, result_id=args.result_id, reason=args.reason)
         elif args.command == "reopen":
@@ -335,6 +383,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "execution-record":
             try:
                 evidence = _typed_evidence(args.evidence)
+                _check_evidence_keys(evidence)
             except (TypeError, ValueError) as exc:
                 result = error_result("SCHEMA_INVALID", str(exc))
             else:
