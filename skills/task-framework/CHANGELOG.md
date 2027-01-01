@@ -1,5 +1,13 @@
 # Changelog — task-framework
 
+## 2027-01-01 — v1.7.4
+
+### fix: the shared `dispatch` / `accept` / `continue` CLI branch passes a verb only the keyword arguments its signature accepts; `execution-record` names the missing evidence keys
+
+`phase3/cli.py` routed `dispatch`, `accept` and `continue` through one branch that always passed `continues_from` and `new_root` to `invoke`. Only `continue_task` takes those two; `dispatch()` and `accept()` take neither, and `invoke` turns the resulting `TypeError` into `SCHEMA_INVALID`, so neither verb could ever run from the CLI: exit code 2, `write_set=[]`, `GuardedMutationService.dispatch() got an unexpected keyword argument 'continues_from'`. The branch now resolves the target method and offers it only the keywords in that method's own signature (`_accepted_kwargs`; a `**kwargs` method receives everything), so `continue` still gets `continues_from` and `new_root`, and `reopen` / `review-record` are untouched. No service signature, mutation, identity or resume path changes. Separately, an `execution-record --evidence` item without `evidence_id` used to fail inside the schema with `$.evidence_id: required`, which does not say what a well-formed item looks like; the CLI now checks the item first and refuses with the missing keys, the full required list read from the evidence schema (`evidence_id`, `task_id`, `epoch`, `kind`, `path`, `digest` — `schema`, `version` and `readback_digest` are filled in by the service when absent) and a redacted example. Nothing is filled in on the caller's behalf (`evidence_id` is the caller's identity) and the service-side validation is unchanged.
+
+- Tests: `tests/test_cli_invoke_smoke.py` — a zero-write stand-in service binds every call against the real method's signature. `test_every_cli_verb_reaches_invoke_with_arguments_it_accepts` walks the full verb table of `build_parser()` (38 verbs) with argparse defaults; `test_continuation_arguments_reach_only_the_verbs_that_accept_them` pins that `continue` / `reopen` still receive `continues_from` and `dispatch` does not; `test_execution_record_without_evidence_id_names_required_keys_and_an_example` and `test_execution_record_with_a_complete_item_still_reaches_the_service` pin the CLI-layer refusal and the pass-through. Red before the fix: `[dispatch]`, `[accept]`, the continuation pin and the `evidence_id` pin (4 failed, 37 passed); green after. Full suite at this version: 1444 passed + 7 subtests passed, 0 failed (baseline v1.7.3: 1403 passed + 7 subtests passed, 0 failed).
+
 ## 2026-01-01 — v1.7.3
 
 ### fix: `child-create-resume` compares the actor on its stable fields only, so the resume can run from another process, another conversation or after a reboot

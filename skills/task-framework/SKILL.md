@@ -45,7 +45,7 @@ tags:
 - operations
 - logging
 - pdf
-version: 1.7.3
+version: 1.7.4
 ---
 
 # Task Framework
@@ -154,7 +154,7 @@ For the full command/event/receipt inventory and legacy wrapper distinction, loa
 
 ## 7. Completion, final review, and continuation
 
-`completion-check` determines eligibility from the verified contract/state and is read-only. `final-review` requires a final artifact path, artifact digest, readback digest, scope, review receipt, and reviewer identity; an artifact not read back and bound to the receipt is not accepted. `reopen` and `continue` advance epoch and bind `continues_from` only when their guarded preconditions pass. Revision/rework binds the prior attempt and the evidenced brief/source artifact/reviewer fields where the contract requires them. Broader review-round, late-result, and continuation policy is `PENDING`/`UNKNOWN` unless the exact contract is cited.
+`completion-check` determines eligibility from the verified contract/state and is read-only. `final-review` requires a final artifact path, artifact digest, readback digest, scope, review receipt, and reviewer identity; an artifact not read back and bound to the receipt is not accepted. `reopen` and `continue` advance epoch and bind `continues_from` only when their guarded preconditions pass. Revision/rework binds the prior attempt and the evidenced brief/source artifact/reviewer fields where the contract requires them. Broader review-round, late-result, and continuation policy is `PENDING`/`UNKNOWN` unless the exact contract is cited. `execution-record --evidence` items are written by the caller and must carry `evidence_id` together with `task_id`, `epoch`, `kind`, `path` and `digest` (`schema`, `version` and `readback_digest` are filled in when absent), for example `{"evidence_id": "<id>", "task_id": "<task-id>", "step_id": "<step-id>", "epoch": 0, "kind": "readback", "path": "runtime/evidence/<file>", "digest": "<sha256>", "readback_digest": "<sha256>"}`; the CLI refuses an item without a required key before any service call and names the missing keys, and never invents an `evidence_id`.
 
 ## 8. Legacy prohibitions
 
