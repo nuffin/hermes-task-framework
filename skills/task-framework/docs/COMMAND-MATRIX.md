@@ -2,6 +2,8 @@
 
 The task contract and replayed `runtime/state/events.jsonl` own state. `TASK.md`, `metadata`, `INDEX`, receipts, and evidence are projections/readbacks; no legacy index is a state authority.
 
+Exit column = the process exit code (the one public contract, `phase2/contracts.py`): **0** success (also `REPLAY_IDEMPOTENT`, `mutation_applied: false`); **2** invalid request — `SCHEMA_INVALID`, `IDENTITY_MISMATCH`, `DIGEST_MISMATCH`, `PATH_ESCAPE`, `TARGET_NOT_AUTHORIZED`, `REPLAY_CONFLICT`, `EPOCH_CONFLICT`, `CAS_CONFLICT` (since v1.7.8: a stale expected epoch / revision / content or a non-empty root — re-read and retry), the repository-policy codes; **13** domain refusal — `BLOCKED`, `REWORK_REQUIRED`, `CLOSED_TASK`, `QUARANTINED`, `PROVIDER_UNAVAILABLE`, the reparent preconditions; **69** not implemented — `NOT_IMPLEMENTED`, `LEGACY_ONLY`, `LEGACY_BYPASS`; **70** internal — `RECOVERY`, `INTERNAL_ERROR`. A Q report that carries no `code` exits with its own `exit_code` (v1.7.8): `repair-check` is 1 whenever `valid: false`, 0 only when the tree is valid.
+
 | Command | Mode | Writes | Event | Receipt | Exit | Legacy | Readback |
 |---|---|---|---|---|---|---|---|
 | `reparent-check` | Q | none | none | none | 0 / refusal | forward | affected trees and CAS |
@@ -14,7 +16,7 @@ The task contract and replayed `runtime/state/events.jsonl` own state. `TASK.md`
 | `reference-migrate` | W | approved text targets only | none | original placement receipt as input | 0 / refusal | refuse | per-file digest |
 | `completion-check` | Q | none | none | none | 0 eligible / 13 blocked | forward | coherent `snapshot_id` |
 | `describe` | Q | none | none | none | 0 / nonzero on refusal | forward | coherent snapshot |
-| `repair-check` | Q | none | none | none | 0 valid / 13 blocked | forward | report + `snapshot_id` |
+| `repair-check` | Q | none | none | none | 0 valid / 1 when `valid: false` (`needs_recovery`, INDEX / projection drift, a missing root, an open child-create journal); the process exit follows the report, so `repair-check && <writer>` fails closed | forward | report + `snapshot_id` |
 | `repair-fill-plan` | Q | none | none | none | 0 / nonzero on refusal | forward | plan bound to report snapshot |
 | `repair-dry-run` | Q | none | none | none | 0 / nonzero on refusal | forward | current snapshot/readback |
 | `reindex Q` | Q | none | none | none | 0 valid / nonzero on refusal | forward | report + `snapshot_id` |
