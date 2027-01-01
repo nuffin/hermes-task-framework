@@ -421,6 +421,35 @@ def _recovery_value(root: Path, name: str) -> tuple[dict[str, Any] | None, str |
     return value, None
 
 
+def _child_journal_finding(root: Path) -> dict[str, Any] | None:
+    """Report another guarded writer's open child-create journal.
+
+    Every guarded write on this task is refused while it is open and no
+    repair clears it, so the finding is inspect-only (no repair write is
+    authorized by it) and names the one command that finishes the journal.
+    """
+    path = root / _CHILD_JOURNAL
+    try:
+        _guarded_path(path, root=root, allow_missing=True, require_regular=True)
+        if not path.exists():
+            return None
+        value = _read_json_object(path)
+    except (OSError, PathSecurityError, RuntimeIntegrityError) as exc:
+        return _finding(
+            "CHILD_JOURNAL_PRESENT", _CHILD_JOURNAL,
+            f"child-create journal cannot be inspected ({exc}); every guarded write on this task is refused; "
+            "next: inspect it by hand, then child-create-resume <the original request.json>", inspect_only=True)
+    if not isinstance(value, dict) or value.get("schema") != "child-create-journal" or value.get("version") != "v1":
+        return _finding(
+            "CHILD_JOURNAL_PRESENT", _CHILD_JOURNAL,
+            "child-create journal is not a readable v1 journal; every guarded write on this task is refused; "
+            "next: inspect it by hand, then child-create-resume <the original request.json>", inspect_only=True)
+    return _finding(
+        "CHILD_JOURNAL_PRESENT", _CHILD_JOURNAL,
+        f"open child-create journal (phase {value.get('phase')!r}) blocks every guarded write on this task; "
+        "next: child-create-resume <the original request.json>", inspect_only=True)
+
+
 def repair_check(root: str | Path) -> dict[str, Any]:
     path = Path(root).expanduser()
     findings: list[dict[str, Any]] = []
@@ -461,6 +490,9 @@ def repair_check(root: str | Path) -> dict[str, Any]:
                 findings.append(_finding("RECOVERY_REQUIRED", _RECOVERY, marker_error, inspect_only=True))
             if journal_error:
                 findings.append(_finding("RECOVERY_REQUIRED", _JOURNAL, journal_error, inspect_only=True))
+            child_finding = _child_journal_finding(path)
+            if child_finding is not None:
+                findings.append(child_finding)
             source_valid = not marker_error and not journal_error
         valid = not findings
     except (OSError, RuntimeIntegrityError, ValueError, TypeError, KeyError) as exc:

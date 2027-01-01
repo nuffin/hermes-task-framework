@@ -396,21 +396,28 @@ class GuardedMutationService:
                 readback = self._read()
                 event = result.get("event")
                 receipt = result.get("receipt")
-                if not isinstance(event, Mapping) or not isinstance(receipt, Mapping):
-                    raise Phase3Error("BLOCKED", "mutation result is missing canonical event or receipt")
-                receipt_id = receipt.get("receipt_id")
-                if not isinstance(receipt_id, str) or not receipt_id:
-                    raise Phase3Error("BLOCKED", "mutation result is missing receipt identity")
-                stored = self.core.receipts.read(receipt_id)
-                if content_digest(stored) != content_digest(receipt):
-                    raise Phase3Error("BLOCKED", "receipt readback does not match mutation result")
-                if (stored.get("task_id") != readback["contract"]["task_id"]
-                        or stored.get("epoch") != event.get("epoch")
-                        or stored.get("source_digest") != content_digest(event)
-                        or stored.get("identity") != event.get("actor", {})):
-                    raise Phase3Error("BLOCKED", "receipt is not bound to the canonical event")
-                if stored.get("readback_digest") != stored.get("digest"):
-                    raise Phase3Error("BLOCKED", "receipt readback digest is invalid")
+                if result.get("rolled_back") is True:
+                    # A rolled-back ``prepared`` child-create lands no event and
+                    # no receipt: the strict readback above and the journal's
+                    # absence are its verification.
+                    if (self.root / ".child-create-journal.json").exists():
+                        raise Phase3Error("BLOCKED", "rolled-back child-create journal is still open after the resume")
+                else:
+                    if not isinstance(event, Mapping) or not isinstance(receipt, Mapping):
+                        raise Phase3Error("BLOCKED", "mutation result is missing canonical event or receipt")
+                    receipt_id = receipt.get("receipt_id")
+                    if not isinstance(receipt_id, str) or not receipt_id:
+                        raise Phase3Error("BLOCKED", "mutation result is missing receipt identity")
+                    stored = self.core.receipts.read(receipt_id)
+                    if content_digest(stored) != content_digest(receipt):
+                        raise Phase3Error("BLOCKED", "receipt readback does not match mutation result")
+                    if (stored.get("task_id") != readback["contract"]["task_id"]
+                            or stored.get("epoch") != event.get("epoch")
+                            or stored.get("source_digest") != content_digest(event)
+                            or stored.get("identity") != event.get("actor", {})):
+                        raise Phase3Error("BLOCKED", "receipt is not bound to the canonical event")
+                    if stored.get("readback_digest") != stored.get("digest"):
+                        raise Phase3Error("BLOCKED", "receipt readback digest is invalid")
             except (Phase3Error, OSError, RuntimeError, ValueError, KeyError) as exc:
                 try:
                     self._mark_recovery(exc)
